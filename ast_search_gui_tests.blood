@@ -1,0 +1,3124 @@
+namespace glintdiff.ast_search_gui_tests
+
+// =============================================================================
+// Private Test Helpers (priv fn so blood lint never flags unwired_export)
+// =============================================================================
+
+priv fn find_sym(
+    syms: [glintdiff.model.AstSymbol],
+    name: str,
+) -> Option<glintdiff.model.AstSymbol> {
+    for sym in syms {
+        if sym.name == name {
+            return .Some(sym.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_sym_by_kind(
+    syms: [glintdiff.model.AstSymbol],
+    name: str,
+    kind: glintdiff.model.SymbolKind,
+) -> Option<glintdiff.model.AstSymbol> {
+    for sym in syms {
+        if sym.name == name && sym.kind == kind {
+            return .Some(sym.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_stat(
+    files: [glintdiff.model.FileChangeStat],
+    path: str,
+) -> Option<glintdiff.model.FileChangeStat> {
+    for st in files {
+        if st.path == path {
+            return .Some(st.clone())
+        }
+    }
+    .None
+}
+
+priv fn write_test_file(
+    root: str,
+    rel: str,
+    content: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(root, rel)
+    if (try std.path.parent(full)).ok() is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(full, content)?
+}
+
+priv fn write_test_bytes(
+    root: str,
+    rel: str,
+    bytes: Vec<u8>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(root, rel)
+    if (try std.path.parent(full)).ok() is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(full, bytes)?
+}
+
+priv fn run_git_ok(dir: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    match glintdiff.git_ops.run_git_ro(dir, args) {
+        .Ok(out) => out.trim()
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn init_test_repo(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = run_git_ok(dir, ["init", "-b", "main"])
+    let _ = run_git_ok(dir, ["config", "user.name", "Test Reviewer"])
+    let _ = run_git_ok(dir, ["config", "user.email", "reviewer@glintdiff.dev"])
+    let _ = run_git_ok(dir, ["config", "commit.gpgsign", "false"])
+}
+
+priv fn make_png_2x2(
+    p0: (u8, u8, u8, u8),
+    p1: (u8, u8, u8, u8),
+    p2: (u8, u8, u8, u8),
+    p3: (u8, u8, u8, u8),
+) -> Vec<u8> {
+    let pixels: Vec<u8> = [
+        p0.0, p0.1, p0.2, p0.3,
+        p1.0, p1.1, p1.2, p1.3,
+        p2.0, p2.1, p2.2, p2.3,
+        p3.0, p3.1, p3.2, p3.3,
+    ]
+    let img = image.Image { w: 2u32, h: 2u32, pixels }
+    match try image.png_encode(img) {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
+}
+
+priv fn make_png_3x2_solid(px: (u8, u8, u8, u8)) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(24u64)
+    for _i in 0u64..6u64 {
+        pixels.push(px.0)
+        pixels.push(px.1)
+        pixels.push(px.2)
+        pixels.push(px.3)
+    }
+    let img = image.Image { w: 3u32, h: 2u32, pixels }
+    match try image.png_encode(img) {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
+}
+
+priv fn color_dist(a: ui.Color, b: ui.Color) -> f32 {
+    let dr = if a.r > b.r { a.r - b.r } else { b.r - a.r }
+    let dg = if a.g > b.g { a.g - b.g } else { b.g - a.g }
+    let db = if a.b > b.b { a.b - b.b } else { b.b - a.b }
+    let da = if a.a > b.a { a.a - b.a } else { b.a - a.a }
+    dr + dg + db + da
+}
+
+priv fn color_luma(c: ui.Color) -> f32 {
+    0.2126f32 * c.r + 0.7152f32 * c.g + 0.0722f32 * c.b
+}
+
+priv fn contrast_ratio(a: ui.Color, b: ui.Color) -> f32 {
+    let la = color_luma(a)
+    let lb = color_luma(b)
+    let hi = if la >= lb { la } else { lb }
+    let lo = if la <= lb { la } else { lb }
+    (hi + 0.05f32) / (lo + 0.05f32)
+}
+
+priv fn pure_on_noop(
+    mut s: glintdiff.model.AppState,
+    move msg: glintdiff.model.Msg,
+    move cmds: ui.Cmds<glintdiff.model.Msg>,
+) -> ui.Cmds<glintdiff.model.Msg> {
+    let _ = glintdiff.state.reduce(mut s, move msg)
+    move cmds
+}
+
+priv fn build_rich_gui_state() -> glintdiff.model.AppState {
+    let s = glintdiff.state.initial_state("/demo/glintdiff-repo")
+    let snap = glintdiff.model.Msg.RepoLoaded {
+        repo_root: "/demo/glintdiff-repo"
+        repo_name: "glintdiff-repo"
+        git_common_dir: "/demo/glintdiff-repo/.git"
+        branch_name: "feat/review-polish"
+        base_ref: "main"
+        head_oid: "1234567890abcdef1234567890abcdef12345678"
+        merge_base_oid: "abcdef1234567890abcdef1234567890abcdef12"
+        session_id: 1i64
+        changed_files: [
+            glintdiff.model.FileChangeStat {
+                path: "src/pricing.rs"
+                kind: .Modified
+                additions: 4u64
+                deletions: 2u64
+                status: .Stale
+                base_bucket: .Source
+                hunk_progress: glintdiff.model.FileHunkProgress {
+                    total_hunks: 1u64
+                    stale_hunks: 1u64
+                }
+                open_comments: 1u64
+            },
+            glintdiff.model.FileChangeStat {
+                path: "README.md"
+                kind: .Modified
+                additions: 6u64
+                deletions: 1u64
+                status: .Reviewed
+                base_bucket: .Docs
+            },
+            glintdiff.model.FileChangeStat {
+                path: "assets/badge.png"
+                kind: .Modified
+                is_binary: true
+                status: .Unreviewed
+                base_bucket: .GeneratedOrBinary
+            },
+        ]
+        repo_files: [
+            glintdiff.model.RepoFileEntry {
+                path: "src/pricing.rs"
+                language: "Rust"
+                is_changed: true
+                change_kind: .Modified
+                additions: 4u64
+                deletions: 2u64
+            },
+            glintdiff.model.RepoFileEntry {
+                path: "README.md"
+                language: "Markdown"
+                is_changed: true
+                change_kind: .Modified
+            },
+            glintdiff.model.RepoFileEntry {
+                path: "assets/badge.png"
+                language: "Binary"
+                is_generated: true
+                is_changed: true
+            },
+        ]
+        comments: [
+            glintdiff.model.ReviewComment {
+                id: 1i64
+                session_id: 1i64
+                path: "src/pricing.rs"
+                anchor_kind: .Line
+                side: .New
+                start_line: 3u64
+                end_line: 3u64
+                label: "change"
+                blocking: true
+                state: .Open
+                body: "Guard against integer overflow on large quantities."
+                snippet: "    a.saturating_add(b)"
+                created_at: "2026-06-01T12:00:00Z"
+                replies: [
+                    glintdiff.model.CommentReply {
+                        id: 10i64
+                        comment_id: 1i64
+                        author_kind: .Agent
+                        author_name: "coding-agent"
+                        body: "Switched to saturating_add."
+                        created_at: "2026-06-01T12:05:00Z"
+                    }
+                ]
+            }
+        ]
+        commits: [
+            glintdiff.model.CommitSummary {
+                oid: "1234567890abcdef1234567890abcdef12345678"
+                short_oid: "12345678"
+                subject: "feat(pricing): use saturating addition"
+                author: "Niklas"
+                author_email: "niklas@glintdiff.dev"
+                timestamp: 1_767_225_600i64
+                age_label: "2h ago"
+                parents: ["abcdef1234567890abcdef1234567890abcdef12"]
+                refs: ["HEAD", "feat/review-polish"]
+            }
+        ]
+        refs: [
+            glintdiff.model.RefEntry {
+                full_name: "refs/heads/feat/review-polish"
+                short_name: "feat/review-polish"
+                section: .LocalBranch
+                oid: "1234567890abcdef1234567890abcdef12345678"
+                short_oid: "12345678"
+                subject: "feat(pricing): use saturating addition"
+                age_label: "2h ago"
+                is_head: true
+                ahead: 1i64
+                behind: 0i64
+            },
+            glintdiff.model.RefEntry {
+                full_name: "refs/tags/v0.5.0"
+                short_name: "v0.5.0"
+                section: .Tag
+                oid: "abcdef1234567890abcdef1234567890abcdef12"
+                short_oid: "abcdef12"
+                subject: "release v0.5.0"
+                age_label: "3d ago"
+            },
+        ]
+        worktrees: [
+            glintdiff.model.WorktreeEntry {
+                id: "wt-0"
+                path: "/demo/glintdiff-repo"
+                branch: "feat/review-polish"
+                head_oid: "1234567890abcdef1234567890abcdef12345678"
+                is_main: true
+                is_current: true
+                glance: glintdiff.model.ReviewGlance { reviewed_files: 1u64, open_comments: 1u64 }
+            },
+            glintdiff.model.WorktreeEntry {
+                id: "wt-1"
+                path: "/demo/glintdiff-repo-hotfix"
+                branch: "hotfix/tax"
+                head_oid: "abcdef1234567890abcdef1234567890abcdef12"
+                is_main: false
+                is_current: false
+                is_locked: true
+            },
+        ]
+    }
+    let _ = glintdiff.state.reduce(mut s, move snap)
+
+    let old_rs = "pub struct Totals {\n    pub cents: i64,\n}\n\npub fn add_cents(a: i64, b: i64) -> i64 {\n    a + b\n}\n"
+    let new_rs = "pub struct Totals {\n    pub cents: i64,\n}\n\npub fn add_cents(a: i64, b: i64) -> i64 {\n    // Safe arithmetic\n    a.saturating_add(b)\n}\n"
+    let empty_h: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    let fd = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/pricing.rs"
+            old_path: ""
+            old_text: old_rs
+            new_text: new_rs.clone()
+        },
+        glintdiff.model.DiffOptions {},
+        empty_h,
+        true,
+    )
+    let syms = glintdiff.ast.diff_symbols("src/pricing.rs", fd.old_text, fd.new_text, fd)
+    let src = glintdiff.diff_engine.build_source_lines("src/pricing.rs", fd.new_text, fd, s.comments.view_of())
+    let ov = glintdiff.overview_rail.build_diff_overview(fd, .Split, s.comments.view_of())
+    let dossier = glintdiff.model.FileDossier {
+        path: "src/pricing.rs"
+        language: "Rust"
+        triage: .Source
+        line_count: src.len()
+        byte_size: new_rs.len()
+        recent_commits: s.commits.clone()
+        contributors: [glintdiff.model.ContributorStat { name: "Niklas", commits: 4u64 }]
+    }
+    let _ = glintdiff.state.reduce(mut s, .FileDiffLoaded {
+        diff: move fd
+        source_lines: move src
+        symbols: move syms
+        overview: move ov
+        dossier: move dossier
+        md_preview: []
+        md_images: []
+        image_preview: glintdiff.model.ImagePreviewData {}
+    })
+    move s
+}
+
+// =============================================================================
+// 1. AST Extraction: Blood & Rust with Nested Impl/Method Containers
+// =============================================================================
+
+test "ast extracts symbols from Blood and Rust with nested impl/method containers" {
+    let blood_src = """
+        pub const MAX_ITEMS: u64 = 100
+        pub type Cents = i64
+
+        pub struct Order {
+            pub amount: Cents = 0
+        }
+
+        pub enum Status {
+            Open
+            Closed
+        }
+
+        pub trait Pricer {
+            fn quote(self) -> Cents
+        }
+
+        pub service Billing.Clock {
+            fn now() -> i64
+        }
+
+        pub layer LiveClock {
+            fn now() -> i64 {
+                0
+            }
+        }
+
+        pub fn Order.total(o: Order) -> Cents {
+            o.amount
+        }
+
+        pub fn compute_tax(c: Cents) -> Cents {
+            c / 10
+        }
+
+        test "order total smoke" {
+            assert true
+        }
+        """
+    let b_syms = glintdiff.ast.extract_symbols("src/order.blood", blood_src)
+    let bs_const = find_sym(b_syms.view_of(), "MAX_ITEMS")
+    assert bs_const is .Some(_)
+    if bs_const is .Some(sym) { assert sym.kind is .Const }
+
+    let bs_alias = find_sym(b_syms.view_of(), "Cents")
+    assert bs_alias is .Some(_)
+    if bs_alias is .Some(sym) { assert sym.kind is .TypeAlias }
+
+    let bs_struct = find_sym(b_syms.view_of(), "Order")
+    assert bs_struct is .Some(_)
+    if bs_struct is .Some(sym) {
+        assert sym.kind is .Struct
+        assert sym.end_line > sym.start_line
+    }
+
+    let bs_enum = find_sym(b_syms.view_of(), "Status")
+    assert bs_enum is .Some(_)
+    if bs_enum is .Some(sym) { assert sym.kind is .Enum }
+
+    let bs_trait = find_sym(b_syms.view_of(), "Pricer")
+    assert bs_trait is .Some(_)
+    if bs_trait is .Some(sym) { assert sym.kind is .Trait }
+
+    let bs_svc = find_sym(b_syms.view_of(), "Billing.Clock")
+    assert bs_svc is .Some(_)
+    if bs_svc is .Some(sym) { assert sym.kind is .Interface }
+
+    let bs_layer = find_sym(b_syms.view_of(), "LiveClock")
+    assert bs_layer is .Some(_)
+    if bs_layer is .Some(sym) { assert sym.kind is .Impl }
+
+    // Dotted Blood method sets explicit_container and indent >= 1
+    let bs_meth = find_sym(b_syms.view_of(), "total")
+    assert bs_meth is .Some(_)
+    if bs_meth is .Some(sym) {
+        assert sym.kind is .Method
+        assert sym.container == "Order"
+        assert sym.indent == 1u64
+        assert sym.end_line > sym.start_line
+    }
+
+    let bs_fn = find_sym(b_syms.view_of(), "compute_tax")
+    assert bs_fn is .Some(_)
+    if bs_fn is .Some(sym) {
+        assert sym.kind is .Function
+        assert sym.container == ""
+        assert sym.indent == 0u64
+    }
+
+    let bs_test = find_sym(b_syms.view_of(), "order total smoke")
+    assert bs_test is .Some(_)
+    if bs_test is .Some(sym) { assert sym.kind is .Test }
+
+    // Rust with nested mod -> impl -> method, trait, macro, #[test], const, type
+    let rust_src = """
+        pub const TAX_BPS: u32 = 800;
+        pub type Money = i64;
+
+        macro_rules! make_money {
+            ($$x:expr) => { $$x };
+        }
+
+        pub mod billing {
+            pub struct Invoice {
+                pub cents: i64,
+            }
+
+            pub enum Tier {
+                Basic,
+                Pro,
+            }
+
+            pub trait Discountable {
+                fn rate(&self) -> i64;
+            }
+
+            impl Invoice {
+                pub fn subtotal(&self) -> i64 {
+                    self.cents
+                }
+            }
+
+            #[test]
+            fn invoice_smoke() {
+                let _ = 1;
+            }
+        }
+        """
+    let r_syms = glintdiff.ast.extract_symbols("src/billing.rs", rust_src)
+    let rs_mod = find_sym_by_kind(r_syms.view_of(), "billing", .Module)
+    assert rs_mod is .Some(_)
+    if rs_mod is .Some(sym) {
+        assert sym.indent == 0u64
+        assert sym.end_line > sym.start_line
+    }
+
+    let rs_impl = find_sym_by_kind(r_syms.view_of(), "Invoice", .Impl)
+    assert rs_impl is .Some(_)
+    if rs_impl is .Some(sym) {
+        assert sym.container == "billing"
+        assert sym.indent == 1u64
+    }
+
+    let rs_sub = find_sym_by_kind(r_syms.view_of(), "subtotal", .Method)
+    assert rs_sub is .Some(_)
+    if rs_sub is .Some(sym) {
+        assert sym.container == "Invoice"
+        assert sym.indent == 2u64
+        assert sym.end_line > sym.start_line
+    }
+
+    assert find_sym_by_kind(r_syms.view_of(), "invoice_smoke", .Test) is .Some(_)
+    assert find_sym_by_kind(r_syms.view_of(), "make_money", .Macro) is .Some(_)
+    assert find_sym_by_kind(r_syms.view_of(), "TAX_BPS", .Const) is .Some(_)
+    assert find_sym_by_kind(r_syms.view_of(), "Money", .TypeAlias) is .Some(_)
+    assert find_sym_by_kind(r_syms.view_of(), "Discountable", .Trait) is .Some(_)
+    assert find_sym_by_kind(r_syms.view_of(), "Tier", .Enum) is .Some(_)
+}
+
+// =============================================================================
+// 2. AST Extraction: TypeScript, JavaScript, Python, and Go
+// =============================================================================
+
+test "ast extracts symbols from TypeScript, JavaScript, Python, and Go" {
+    // TypeScript
+    let ts_src = """
+        export interface CartItem {
+          sku: string;
+        }
+        export type Currency = "USD" | "EUR";
+        export enum TaxMode {
+          Inclusive,
+          Exclusive,
+        }
+        export const DEFAULT_TAX = 800;
+        export const calcTotal = (x: number) => {
+          return x;
+        };
+        export class CartStore {
+          constructor() {
+          }
+          get count() {
+            return 0;
+          }
+          addItem(item: CartItem) {
+            return item;
+          }
+        }
+        export function formatPrice(n: number): string {
+          return "";
+        }
+        """
+    let ts_syms = glintdiff.ast.extract_symbols("web/cart.ts", ts_src)
+    assert find_sym_by_kind(ts_syms.view_of(), "CartItem", .Interface) is .Some(_)
+    assert find_sym_by_kind(ts_syms.view_of(), "Currency", .TypeAlias) is .Some(_)
+    assert find_sym_by_kind(ts_syms.view_of(), "TaxMode", .Enum) is .Some(_)
+    assert find_sym_by_kind(ts_syms.view_of(), "DEFAULT_TAX", .Const) is .Some(_)
+    assert find_sym_by_kind(ts_syms.view_of(), "calcTotal", .Function) is .Some(_)
+    assert find_sym_by_kind(ts_syms.view_of(), "formatPrice", .Function) is .Some(_)
+    let ts_ctor = find_sym_by_kind(ts_syms.view_of(), "constructor", .Constructor)
+    assert ts_ctor is .Some(_)
+    if ts_ctor is .Some(sym) { assert sym.container == "CartStore" }
+    let ts_prop = find_sym_by_kind(ts_syms.view_of(), "count", .Property)
+    assert ts_prop is .Some(_)
+    if ts_prop is .Some(sym) { assert sym.container == "CartStore" }
+    let ts_meth = find_sym_by_kind(ts_syms.view_of(), "addItem", .Method)
+    assert ts_meth is .Some(_)
+    if ts_meth is .Some(sym) { assert sym.container == "CartStore" }
+
+    // JavaScript (shares "ts" language family)
+    let js_src = """
+        class Formatter {
+          format(val) {
+            return val;
+          }
+        }
+        function parseCents(raw) {
+          return 0;
+        }
+        """
+    let js_syms = glintdiff.ast.extract_symbols("web/fmt.js", js_src)
+    assert find_sym_by_kind(js_syms.view_of(), "Formatter", .Class) is .Some(_)
+    let js_meth = find_sym_by_kind(js_syms.view_of(), "format", .Method)
+    assert js_meth is .Some(_)
+    if js_meth is .Some(sym) { assert sym.container == "Formatter" }
+    assert find_sym_by_kind(js_syms.view_of(), "parseCents", .Function) is .Some(_)
+
+    // Python (indent-scoped)
+    let py_src = """
+        MAX_RETRIES = 3
+
+        class Ledger:
+            def __init__(self):
+                self.rows = []
+
+            def __del__(self):
+                self.rows = []
+
+            @property
+            def balance(self):
+                return 0
+
+            def reconcile(self, items):
+                return len(items)
+
+        def test_reconcile():
+            assert True
+
+        async def load_rows():
+            return []
+        """
+    let py_syms = glintdiff.ast.extract_symbols("scripts/ledger.py", py_src)
+    assert find_sym_by_kind(py_syms.view_of(), "MAX_RETRIES", .Const) is .Some(_)
+    assert find_sym_by_kind(py_syms.view_of(), "Ledger", .Class) is .Some(_)
+    let py_init = find_sym_by_kind(py_syms.view_of(), "__init__", .Constructor)
+    assert py_init is .Some(_)
+    if py_init is .Some(sym) { assert sym.container == "Ledger" }
+    let py_del = find_sym_by_kind(py_syms.view_of(), "__del__", .Destructor)
+    assert py_del is .Some(_)
+    if py_del is .Some(sym) { assert sym.container == "Ledger" }
+    let py_prop = find_sym_by_kind(py_syms.view_of(), "balance", .Property)
+    assert py_prop is .Some(_)
+    if py_prop is .Some(sym) { assert sym.container == "Ledger" }
+    let py_meth = find_sym_by_kind(py_syms.view_of(), "reconcile", .Method)
+    assert py_meth is .Some(_)
+    if py_meth is .Some(sym) { assert sym.container == "Ledger" }
+    assert find_sym_by_kind(py_syms.view_of(), "test_reconcile", .Test) is .Some(_)
+    assert find_sym_by_kind(py_syms.view_of(), "load_rows", .Function) is .Some(_)
+
+    // Go
+    let go_src = """
+        package billing
+
+        const DefaultRate = 10
+
+        type Cents int64
+
+        type Engine struct {
+            Rate int
+        }
+
+        type Reader interface {
+            Read() int
+        }
+
+        func (e *Engine) Run(x int) int {
+            return x * e.Rate
+        }
+
+        func Helper() int {
+            return 1
+        }
+
+        func TestEngine(t *testing.T) {
+            _ = t
+        }
+        """
+    let go_syms = glintdiff.ast.extract_symbols("pkg/engine.go", go_src)
+    assert find_sym_by_kind(go_syms.view_of(), "DefaultRate", .Const) is .Some(_)
+    assert find_sym_by_kind(go_syms.view_of(), "Cents", .TypeAlias) is .Some(_)
+    assert find_sym_by_kind(go_syms.view_of(), "Engine", .Struct) is .Some(_)
+    assert find_sym_by_kind(go_syms.view_of(), "Reader", .Interface) is .Some(_)
+    let go_run = find_sym_by_kind(go_syms.view_of(), "Run", .Method)
+    assert go_run is .Some(_)
+    if go_run is .Some(sym) { assert sym.container == "Engine" }
+    assert find_sym_by_kind(go_syms.view_of(), "Helper", .Function) is .Some(_)
+    assert find_sym_by_kind(go_syms.view_of(), "TestEngine", .Test) is .Some(_)
+}
+
+// =============================================================================
+// 3. AST Extraction: C/C++, Java, C#, Ruby, and Bash
+// =============================================================================
+
+test "ast extracts symbols from C/C++, Java, C#, Ruby, and Bash" {
+    // C / C++
+    let cpp_src = """
+        #define MAX_BUF 1024
+        #define SQR(x) ((x) * (x))
+
+        namespace core {
+        class Buffer {
+            int size;
+        };
+        }
+
+        struct Span {
+            int start;
+        };
+
+        enum class Mode {
+            Fast
+        };
+
+        Buffer::Buffer() {
+        }
+
+        Buffer::~Buffer() {
+        }
+
+        int compute_sum(int a, int b) {
+            return a + b;
+        }
+        """
+    let cpp_syms = glintdiff.ast.extract_symbols("native/buf.cpp", cpp_src)
+    assert find_sym_by_kind(cpp_syms.view_of(), "MAX_BUF", .Const) is .Some(_)
+    assert find_sym_by_kind(cpp_syms.view_of(), "SQR", .Macro) is .Some(_)
+    assert find_sym_by_kind(cpp_syms.view_of(), "core", .Module) is .Some(_)
+    let cpp_cls = find_sym_by_kind(cpp_syms.view_of(), "Buffer", .Class)
+    assert cpp_cls is .Some(_)
+    if cpp_cls is .Some(sym) { assert sym.container == "core" }
+    assert find_sym_by_kind(cpp_syms.view_of(), "Span", .Struct) is .Some(_)
+    assert find_sym_by_kind(cpp_syms.view_of(), "Mode", .Enum) is .Some(_)
+    let cpp_ctor = find_sym_by_kind(cpp_syms.view_of(), "Buffer", .Constructor)
+    assert cpp_ctor is .Some(_)
+    if cpp_ctor is .Some(sym) { assert sym.container == "Buffer" }
+    let cpp_dtor = find_sym_by_kind(cpp_syms.view_of(), "Buffer", .Destructor)
+    assert cpp_dtor is .Some(_)
+    if cpp_dtor is .Some(sym) { assert sym.container == "Buffer" }
+    assert find_sym_by_kind(cpp_syms.view_of(), "compute_sum", .Function) is .Some(_)
+
+    // Java
+    let java_src = """
+        public interface Service {
+            void run();
+        }
+        public class Account {
+            public Account() {
+            }
+            @Test
+            public void checksBalance() {
+            }
+            public int deposit(int x) {
+                return x;
+            }
+        }
+        """
+    let java_syms = glintdiff.ast.extract_symbols("src/Account.java", java_src)
+    assert find_sym_by_kind(java_syms.view_of(), "Service", .Interface) is .Some(_)
+    assert find_sym_by_kind(java_syms.view_of(), "Account", .Class) is .Some(_)
+    let j_ctor = find_sym_by_kind(java_syms.view_of(), "Account", .Constructor)
+    assert j_ctor is .Some(_)
+    if j_ctor is .Some(sym) { assert sym.container == "Account" }
+    let j_test = find_sym_by_kind(java_syms.view_of(), "checksBalance", .Test)
+    assert j_test is .Some(_)
+    if j_test is .Some(sym) { assert sym.container == "Account" }
+    let j_meth = find_sym_by_kind(java_syms.view_of(), "deposit", .Method)
+    assert j_meth is .Some(_)
+    if j_meth is .Some(sym) { assert sym.container == "Account" }
+
+    // C#
+    let cs_src = """
+        namespace Billing {
+            public class Invoice {
+                public int Total { get; set; }
+                [Fact]
+                public void RoundsCents() {
+                }
+                public int Compute() {
+                    return 1;
+                }
+            }
+        }
+        """
+    let cs_syms = glintdiff.ast.extract_symbols("src/Invoice.cs", cs_src)
+    assert find_sym_by_kind(cs_syms.view_of(), "Billing", .Module) is .Some(_)
+    let cs_cls = find_sym_by_kind(cs_syms.view_of(), "Invoice", .Class)
+    assert cs_cls is .Some(_)
+    if cs_cls is .Some(sym) { assert sym.container == "Billing" }
+    let cs_prop = find_sym_by_kind(cs_syms.view_of(), "Total", .Property)
+    assert cs_prop is .Some(_)
+    if cs_prop is .Some(sym) { assert sym.container == "Invoice" }
+    assert find_sym_by_kind(cs_syms.view_of(), "RoundsCents", .Test) is .Some(_)
+    assert find_sym_by_kind(cs_syms.view_of(), "Compute", .Method) is .Some(_)
+
+    // Ruby (keyword/end-scoped, nested if..end does not close def prematurely)
+    let rb_src = """
+        module Billing
+          class Invoice
+            def initialize(total)
+              @total = total
+            end
+
+            def compute
+              if @total > 0
+                @total
+              end
+            end
+          end
+        end
+
+        def top_helper
+          42
+        end
+        """
+    let rb_syms = glintdiff.ast.extract_symbols("lib/invoice.rb", rb_src)
+    assert find_sym_by_kind(rb_syms.view_of(), "Billing", .Module) is .Some(_)
+    let rb_cls = find_sym_by_kind(rb_syms.view_of(), "Invoice", .Class)
+    assert rb_cls is .Some(_)
+    if rb_cls is .Some(sym) { assert sym.container == "Billing" }
+    let rb_init = find_sym_by_kind(rb_syms.view_of(), "initialize", .Constructor)
+    assert rb_init is .Some(_)
+    if rb_init is .Some(sym) { assert sym.container == "Invoice" }
+    let rb_comp = find_sym_by_kind(rb_syms.view_of(), "compute", .Method)
+    assert rb_comp is .Some(_)
+    if rb_comp is .Some(sym) {
+        assert sym.container == "Invoice"
+        assert sym.end_line == 11u64
+    }
+    assert find_sym_by_kind(rb_syms.view_of(), "top_helper", .Function) is .Some(_)
+
+    // Bash
+    let sh_src = """
+        #!/usr/bin/env bash
+        function deploy_app() {
+          echo ok
+        }
+        cleanup_tmp() {
+          rm -rf /tmp/x
+        }
+        """
+    let sh_syms = glintdiff.ast.extract_symbols("scripts/deploy.sh", sh_src)
+    assert find_sym_by_kind(sh_syms.view_of(), "deploy_app", .Function) is .Some(_)
+    assert find_sym_by_kind(sh_syms.view_of(), "cleanup_tmp", .Function) is .Some(_)
+}
+
+// =============================================================================
+// 4. AST diff_symbols Classification
+// =============================================================================
+
+test "ast diff_symbols classifies Added, Modified, Removed (Old side), and Unchanged" {
+    let old_rs = """
+        pub fn unchanged_fn() -> i64 {
+            1
+        }
+
+        pub fn modified_body_fn(x: i64) -> i64 {
+            x + 1
+        }
+
+        pub fn modified_sig_fn(a: i64) -> i64 {
+            a
+        }
+
+        pub fn removed_fn() -> i64 {
+            99
+        }
+        """
+    let new_rs = """
+        pub fn unchanged_fn() -> i64 {
+            1
+        }
+
+        pub fn modified_body_fn(x: i64) -> i64 {
+            x + 42
+        }
+
+        pub fn modified_sig_fn(a: i64, b: i64) -> i64 {
+            a + b
+        }
+
+        pub fn added_fn() -> i64 {
+            7
+        }
+        """
+    let empty_h: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    let fd = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/ops.rs"
+            old_path: ""
+            old_text: old_rs.clone()
+            new_text: new_rs.clone()
+        },
+        glintdiff.model.DiffOptions {},
+        empty_h,
+        false,
+    )
+    let diffed = glintdiff.ast.diff_symbols("src/ops.rs", old_rs, new_rs, fd)
+
+    let s_unch = find_sym(diffed.view_of(), "unchanged_fn")
+    assert s_unch is .Some(_)
+    if s_unch is .Some(sym) {
+        assert sym.change is .Unchanged
+        assert sym.side is .New
+        assert sym.change.badge() == " "
+    }
+
+    let s_mod_body = find_sym(diffed.view_of(), "modified_body_fn")
+    assert s_mod_body is .Some(_)
+    if s_mod_body is .Some(sym) {
+        assert sym.change is .Modified
+        assert sym.side is .New
+        assert sym.change.badge() == "~"
+    }
+
+    let s_mod_sig = find_sym(diffed.view_of(), "modified_sig_fn")
+    assert s_mod_sig is .Some(_)
+    if s_mod_sig is .Some(sym) {
+        assert sym.change is .Modified
+        assert sym.side is .New
+    }
+
+    let s_add = find_sym(diffed.view_of(), "added_fn")
+    assert s_add is .Some(_)
+    if s_add is .Some(sym) {
+        assert sym.change is .Added
+        assert sym.side is .New
+        assert sym.change.badge() == "+"
+    }
+
+    let s_rem = find_sym(diffed.view_of(), "removed_fn")
+    assert s_rem is .Some(_)
+    if s_rem is .Some(sym) {
+        assert sym.change is .Removed
+        assert sym.side is .Old
+        assert sym.change.badge() == "-"
+        assert sym.start_line == 13u64
+    }
+}
+
+// =============================================================================
+// 5. AST split_kind_prefix All 19 Symbol Kinds & Fallbacks
+// =============================================================================
+
+test "ast split_kind_prefix recognizes all 19 symbol kinds and falls back on unknown prefixes" {
+    let cases: Vec<(str, glintdiff.model.SymbolKind, str)> = [
+        ("fn:compute", .Function, "compute"),
+        ("method:run", .Method, "run"),
+        ("struct:Order", .Struct, "Order"),
+        ("enum:Mode", .Enum, "Mode"),
+        ("trait:Pricer", .Trait, "Pricer"),
+        ("iface:Clock", .Interface, "Clock"),
+        ("class:Store", .Class, "Store"),
+        ("impl:Order", .Impl, "Order"),
+        ("mod:billing", .Module, "billing"),
+        ("const:MAX", .Const, "MAX"),
+        ("type:Cents", .TypeAlias, "Cents"),
+        ("test:smoke", .Test, "smoke"),
+        ("macro:dbg", .Macro, "dbg"),
+        ("ctor:init", .Constructor, "init"),
+        ("dtor:drop", .Destructor, "drop"),
+        ("prop:total", .Property, "total"),
+        ("variant:Open", .Variant, "Open"),
+        ("field:sku", .Field, "sku"),
+        ("var:count", .Variable, "count"),
+    ]
+    assert cases.len() == 19u64
+    for i in 0u64..cases.len() {
+        let (got_k, got_rest) = glintdiff.ast.split_kind_prefix(cases[i].0)
+        assert got_k is .Some(_)
+        if got_k is .Some(k) {
+            assert k == cases[i].1
+        }
+        assert got_rest == cases[i].2
+    }
+
+    // Aliases and uppercase prefixes
+    let (ak1, ar1) = glintdiff.ast.split_kind_prefix("  FUNCTION:  alpha  ")
+    assert ak1 is .Some(.Function) && ar1 == "alpha"
+    let (ak2, ar2) = glintdiff.ast.split_kind_prefix("service:Clock")
+    assert ak2 is .Some(.Interface) && ar2 == "Clock"
+    let (ak3, ar3) = glintdiff.ast.split_kind_prefix("constructor:")
+    assert ak3 is .Some(.Constructor) && ar3 == ""
+
+    // Unknown prefix, bare identifier, and space before colon fall back to .None
+    let (uk1, ur1) = glintdiff.ast.split_kind_prefix("unknown:foo")
+    assert uk1 is .None && ur1 == "unknown:foo"
+    let (uk2, ur2) = glintdiff.ast.split_kind_prefix("foo::bar")
+    assert uk2 is .None && ur2 == "foo::bar"
+    let (uk3, ur3) = glintdiff.ast.split_kind_prefix("compute_total")
+    assert uk3 is .None && ur3 == "compute_total"
+    let (uk4, ur4) = glintdiff.ast.split_kind_prefix("fn :bar")
+    assert uk4 is .None && ur4 == "fn :bar"
+}
+
+// =============================================================================
+// 6. AST fuzzy_match_positions Contiguous Preference & Case-Insensitivity
+// =============================================================================
+
+test "ast fuzzy_match_positions prefers contiguous match over subsequence and ignores case" {
+    // Empty needle matches with empty positions
+    let empty_pos = glintdiff.ast.fuzzy_match_positions("anything", "")
+    assert empty_pos is .Some(_)
+    if empty_pos is .Some(ps) { assert ps.len() == 0u64 }
+
+    // Contiguous match at [4, 5] must beat earlier subsequence [0, 5]
+    let pref = glintdiff.ast.fuzzy_match_positions("a_x_ab", "ab")
+    assert pref is .Some(_)
+    if pref is .Some(ps) {
+        assert ps.len() == 2u64
+        assert ps[0u64] == 4u64 && ps[1u64] == 5u64
+    }
+
+    // Case-insensitive contiguous match
+    let ci = glintdiff.ast.fuzzy_match_positions("ComputeSubTotal", "SUB")
+    assert ci is .Some(_)
+    if ci is .Some(ps) {
+        assert ps.len() == 3u64
+        assert ps[0u64] == 7u64 && ps[1u64] == 8u64 && ps[2u64] == 9u64
+    }
+
+    // Earliest subsequence fallback (case-insensitive)
+    let sub = glintdiff.ast.fuzzy_match_positions("compute_subtotal", "CSB")
+    assert sub is .Some(_)
+    if sub is .Some(ps) {
+        assert ps.len() == 3u64
+        assert ps[0u64] == 0u64 && ps[1u64] == 8u64 && ps[2u64] == 10u64
+    }
+
+    // Non-matches & needle longer than haystack
+    assert glintdiff.ast.fuzzy_match_positions("abc", "abcd") is .None
+    assert glintdiff.ast.fuzzy_match_positions("subtotal", "xyz") is .None
+
+    // filter_symbols supports qualified container.name fuzzy search + kind prefix
+    let syms: Vec<glintdiff.model.AstSymbol> = [
+        glintdiff.model.AstSymbol { name: "total", container: "Invoice", kind: .Method, start_line: 10u64, end_line: 15u64 },
+        glintdiff.model.AstSymbol { name: "Invoice", container: "", kind: .Struct, start_line: 1u64, end_line: 5u64 },
+    ]
+    let m1 = glintdiff.ast.filter_symbols(syms.view_of(), "method:invtot")
+    assert m1.len() == 1u64 && m1[0u64] == 0u64
+    let m2 = glintdiff.ast.filter_symbols(syms.view_of(), "struct:INV")
+    assert m2.len() == 1u64 && m2[0u64] == 1u64
+}
+
+// =============================================================================
+// 7. AST current_symbol_index Innermost Resolution in Source and Diff
+// =============================================================================
+
+test "ast current_symbol_index resolves innermost enclosing symbol in Source and nearest in Diff" {
+    let syms: Vec<glintdiff.model.AstSymbol> = [
+        glintdiff.model.AstSymbol {
+            name: "billing"
+            kind: .Module
+            start_line: 1u64
+            end_line: 20u64
+            side: .New
+            indent: 0u64
+        },
+        glintdiff.model.AstSymbol {
+            name: "Invoice"
+            container: "billing"
+            kind: .Impl
+            start_line: 3u64
+            end_line: 14u64
+            side: .New
+            indent: 1u64
+        },
+        glintdiff.model.AstSymbol {
+            name: "subtotal"
+            container: "Invoice"
+            kind: .Method
+            start_line: 5u64
+            end_line: 9u64
+            side: .New
+            indent: 2u64
+        },
+        glintdiff.model.AstSymbol {
+            name: "legacy_calc"
+            kind: .Function
+            start_line: 5u64
+            end_line: 10u64
+            change: .Removed
+            side: .Old
+            indent: 0u64
+        },
+    ]
+
+    // Line 0 always returns .None
+    assert glintdiff.ast.current_symbol_index(syms.view_of(), 0u64, .New, false) is .None
+
+    // Source mode (is_diff = false): picks innermost .New symbol regardless of side arg
+    assert glintdiff.ast.current_symbol_index(syms.view_of(), 7u64, .New, false) is .Some(2u64)
+    assert glintdiff.ast.current_symbol_index(syms.view_of(), 12u64, .New, false) is .Some(1u64)
+    assert glintdiff.ast.current_symbol_index(syms.view_of(), 18u64, .New, false) is .Some(0u64)
+    assert glintdiff.ast.current_symbol_index(syms.view_of(), 25u64, .New, false) is .None
+    // Source mode ignores .Old-only symbols even when side == .Old
+    assert glintdiff.ast.current_symbol_index(syms.view_of(), 7u64, .Old, false) is .Some(2u64)
+
+    // Diff mode (is_diff = true): strictly respects DiffSide
+    assert glintdiff.ast.current_symbol_index(syms.view_of(), 7u64, .New, true) is .Some(2u64)
+    assert glintdiff.ast.current_symbol_index(syms.view_of(), 7u64, .Old, true) is .Some(3u64)
+    assert glintdiff.ast.current_symbol_index(syms.view_of(), 15u64, .Old, true) is .None
+}
+
+// =============================================================================
+// 8. AST identifier_at_line Extraction
+// =============================================================================
+
+test "ast identifier_at_line extracts primary identifier from calls, signatures, and assignments" {
+    // Function / method / class signatures
+    assert glintdiff.ast.identifier_at_line("pub fn compute_invoice_total(items: &[LineItem]) -> InvoiceTotal {") == "compute_invoice_total"
+    assert glintdiff.ast.identifier_at_line("pub fn Order.apply_discount(mut o: Order) -> i64 {") == "apply_discount"
+    assert glintdiff.ast.identifier_at_line("export class CartStore {") == "CartStore"
+    assert glintdiff.ast.identifier_at_line("def reconcile_ledger(rows):") == "reconcile_ledger"
+
+    // Call expressions (skipping control keywords, string literals, and generic args)
+    assert glintdiff.ast.identifier_at_line("    let tax = round_half_up(taxable * rate, 10000);") == "round_half_up"
+    let generic_call = "    let msg = \"ignored_call()\"; let y = parse_value<u64>(raw);"
+    assert glintdiff.ast.identifier_at_line(generic_call) == "parse_value"
+
+    // Uppercase type annotation beats lowercase variable when no call is present
+    assert glintdiff.ast.identifier_at_line("    let item: LineItem = value;") == "LineItem"
+
+    // Plain variable assignment fallback
+    assert glintdiff.ast.identifier_at_line("    let subtotal = base_amount + fee;") == "subtotal"
+
+    // Comments and whitespace return empty string
+    assert glintdiff.ast.identifier_at_line("// fake_fn(123)") == ""
+    assert glintdiff.ast.identifier_at_line("   \t  ") == ""
+}
+
+// =============================================================================
+// 9. AST find_definitions Ranking & Snippets
+// =============================================================================
+
+test "ast find_definitions ranks SameFile > ChangedFile > RepoFile and attaches code snippets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-defs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(tmp.path())
+
+        let focus_txt = "// focus header\npub fn compute_price(a: i64) -> i64 {\n    a * 2\n}\n"
+        let changed_txt = "// changed header\npub fn compute_price(a: i64) -> i64 {\n    a * 3\n}\n"
+        let repo_rs_txt = "// repo rust header\npub fn compute_price(a: i64) -> i64 {\n    a * 4\n}\n"
+        let repo_py_txt = "# python helper\ndef compute_price(a):\n    return a * 5\n"
+
+        write_test_file(root, "src/focus.rs", focus_txt)?
+        write_test_file(root, "src/changed.rs", changed_txt)?
+        write_test_file(root, "src/repo_other.rs", repo_rs_txt)?
+        write_test_file(root, "scripts/other.py", repo_py_txt)?
+
+        let changed_paths: Vec<str> = ["src/changed.rs"]
+        let repo_files: Vec<glintdiff.model.RepoFileEntry> = [
+            glintdiff.model.RepoFileEntry { path: "src/focus.rs", language: "Rust", is_changed: false },
+            glintdiff.model.RepoFileEntry { path: "src/changed.rs", language: "Rust", is_changed: true },
+            glintdiff.model.RepoFileEntry { path: "src/repo_other.rs", language: "Rust", is_changed: false },
+            glintdiff.model.RepoFileEntry { path: "scripts/other.py", language: "Python", is_changed: false },
+        ]
+
+        let matches = glintdiff.ast.find_definitions(
+            glintdiff.ast.DefQuery {
+                symbol_name: "compute_price"
+                focus_path: "src/focus.rs"
+                focus_text: focus_txt
+                repo_root: root.clone()
+            },
+            changed_paths.view_of(),
+            repo_files.view_of(),
+        )
+        assert matches.len() == 4u64
+        // Strict ranking: SameFile > ChangedFile > RepoFile (same family) > RepoFile (other family)
+        assert matches[0u64].path == "src/focus.rs"
+        assert matches[1u64].path == "src/changed.rs"
+        assert matches[2u64].path == "src/repo_other.rs"
+        assert matches[3u64].path == "scripts/other.py"
+        assert matches[0u64].score > matches[1u64].score
+        assert matches[1u64].score > matches[2u64].score
+        assert matches[2u64].score > matches[3u64].score
+        assert matches[1u64].is_changed_file
+        assert !matches[2u64].is_changed_file
+
+        // Every match carries a populated snippet and signature
+        for m in matches {
+            assert m.line == 2u64
+            assert m.snippet.len() >= 3u64
+            assert m.signature.contains("compute_price")
+        }
+
+        // Empty query returns no matches
+        let empty = glintdiff.ast.find_definitions(
+            glintdiff.ast.DefQuery {
+                symbol_name: "   "
+                focus_path: "src/focus.rs"
+                focus_text: ""
+                repo_root: root
+            },
+            changed_paths.view_of(),
+            repo_files.view_of(),
+        )
+        assert empty.len() == 0u64
+    }
+}
+
+// =============================================================================
+// 10. search_in_file Literal & Regex Engine
+// =============================================================================
+
+test "search_in_file supports case-sensitive, case-insensitive, regex anchors/classes/alternation" {
+    let lines: Vec<glintdiff.model.SourceLine> = [
+        glintdiff.model.SourceLine { line_no: 1u64, content: "pub fn ComputePrice(price: i64) -> i64 {" },
+        glintdiff.model.SourceLine { line_no: 2u64, content: "    let prices = price + 42;" },
+        glintdiff.model.SourceLine { line_no: 3u64, content: "    let item_09 = color + colour;" },
+        glintdiff.model.SourceLine { line_no: 4u64, content: "    return foo_bar;" },
+    ]
+
+    // Empty query
+    assert glintdiff.search.search_in_file(lines.view_of(), "", glintdiff.search.SearchOpts {}).len() == 0u64
+
+    // Case-sensitive vs case-insensitive literal
+    let cs = glintdiff.search.search_in_file(lines.view_of(), "price", glintdiff.search.SearchOpts { is_regex: false, case_sensitive: true })
+    assert cs.len() == 3u64
+    let ci = glintdiff.search.search_in_file(lines.view_of(), "price", glintdiff.search.SearchOpts { is_regex: false, case_sensitive: false })
+    assert ci.len() == 4u64
+    assert ci[0u64].line == 1u64 && ci[0u64].col_start == 14u64 && ci[0u64].col_end == 19u64
+
+    // Start anchor ^ and end anchor $
+    let anc_start = glintdiff.search.search_in_file(lines.view_of(), r"^pub fn", glintdiff.search.SearchOpts { is_regex: true, case_sensitive: true })
+    assert anc_start.len() == 1u64 && anc_start[0u64].line == 1u64 && anc_start[0u64].col_start == 0u64
+
+    let anc_end = glintdiff.search.search_in_file(lines.view_of(), r";$", glintdiff.search.SearchOpts { is_regex: true, case_sensitive: true })
+    assert anc_end.len() == 3u64
+
+    // Character classes & quantifiers
+    let cls = glintdiff.search.search_in_file(lines.view_of(), r"[a-z]+_[0-9]+", glintdiff.search.SearchOpts { is_regex: true, case_sensitive: true })
+    assert cls.len() == 1u64 && cls[0u64].line == 3u64
+
+    // Optional quantifier colou?r
+    let opt = glintdiff.search.search_in_file(lines.view_of(), r"colou?r", glintdiff.search.SearchOpts { is_regex: true, case_sensitive: true })
+    assert opt.len() == 2u64 && opt[0u64].line == 3u64 && opt[1u64].line == 3u64
+
+    // Word boundary \b skips "prices" while matching exact "price"
+    let wb = glintdiff.search.search_in_file(lines.view_of(), r"\bprice\b", glintdiff.search.SearchOpts { is_regex: true, case_sensitive: true })
+    assert wb.len() == 2u64
+
+    // Alternation
+    let alt = glintdiff.search.search_in_file(lines.view_of(), r"foo_bar|42|ComputePrice", glintdiff.search.SearchOpts { is_regex: true, case_sensitive: true })
+    assert alt.len() == 3u64
+}
+
+// =============================================================================
+// 11. search_repository Binary Skipping & 20-Per-File Cap
+// =============================================================================
+
+test "search_repository scans temp directory, skips binary NUL files, and enforces 20-per-file cap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-search-repo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(tmp.path())
+
+        // File with 35 matching lines -> must cap at MAX_MATCHES_PER_FILE (20)
+        let many = ""
+        for i in 1u64..=35u64 {
+            many.push("let row_${i} = NEEDLE_TOKEN;\n")
+        }
+        write_test_file(root, "src/many.rs", many)?
+        write_test_file(root, "src/second.rs", "let a = needle_token;\nlet b = NEEDLE_TOKEN_TWO;\n")?
+
+        // Binary file with NUL byte followed by matching ASCII text -> must be skipped
+        let bin = std.bytes.Bytes.new()
+        bin.push_byte(0x89u8)
+        bin.push_byte(0u8)
+        bin.push_str("NEEDLE_TOKEN")
+        write_test_bytes(root, "assets/blob.bin", std.bytes.Bytes.into_vec(move bin))?
+
+        let repo_files: Vec<glintdiff.model.RepoFileEntry> = [
+            glintdiff.model.RepoFileEntry { path: "src/many.rs", language: "Rust" },
+            glintdiff.model.RepoFileEntry { path: "src/second.rs", language: "Rust" },
+            glintdiff.model.RepoFileEntry { path: "assets/blob.bin", language: "Binary" },
+        ]
+
+        // Case-sensitive: 20 capped in many.rs + 1 in second.rs = 21; blob.bin skipped
+        let (res_cs, status_cs) = glintdiff.search.search_repository(
+            root,
+            repo_files.view_of(),
+            "NEEDLE_TOKEN",
+            glintdiff.search.SearchOpts { is_regex: false, case_sensitive: true },
+        )
+        let many_hits: u64 = 0u64
+        let bin_hits: u64 = 0u64
+        for m in res_cs {
+            if m.path == "src/many.rs" { many_hits += 1u64 }
+            if m.path == "assets/blob.bin" { bin_hits += 1u64 }
+        }
+        assert many_hits == glintdiff.model.MAX_MATCHES_PER_FILE
+        assert bin_hits == 0u64
+        assert res_cs.len() == 21u64
+        assert status_cs.contains("1 skipped")
+
+        // Case-insensitive: 20 in many.rs + 2 in second.rs = 22
+        let (res_ci, _) = glintdiff.search.search_repository(
+            root,
+            repo_files.view_of(),
+            "needle_token",
+            glintdiff.search.SearchOpts { is_regex: false, case_sensitive: false },
+        )
+        assert res_ci.len() == 22u64
+
+        // Empty query returns prompt status
+        let (res_empty, st_empty) = glintdiff.search.search_repository(
+            root,
+            repo_files.view_of(),
+            "",
+            glintdiff.search.SearchOpts {},
+        )
+        assert res_empty.len() == 0u64
+        assert st_empty.contains("query")
+    }
+}
+
+// =============================================================================
+// 12. find_textual_references Language Family, Whole-Word, Focus-First
+// =============================================================================
+
+test "find_textual_references restricts to same language family, matches whole words, puts focus file first" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(tmp.path())
+
+        write_test_file(
+            root,
+            "web/cart.ts",
+            "export function calcRate(x: number) {\n  return x;\n}\nconst a = calcRate(10);\nconst b = calcRateExtra(20);\nconst c = my_calcRate(30);\n",
+        )?
+        write_test_file(
+            root,
+            "web/helper.js",
+            "const total = calcRate(99);\n",
+        )?
+        write_test_file(
+            root,
+            "src/calc.rs",
+            "pub fn calcRate(x: i64) -> i64 { x }\n",
+        )?
+
+        // Intentionally list web/helper.js and src/calc.rs BEFORE the focus file web/cart.ts
+        let repo_files: Vec<glintdiff.model.RepoFileEntry> = [
+            glintdiff.model.RepoFileEntry { path: "web/helper.js", language: "JavaScript" },
+            glintdiff.model.RepoFileEntry { path: "src/calc.rs", language: "Rust" },
+            glintdiff.model.RepoFileEntry { path: "web/cart.ts", language: "TypeScript" },
+        ]
+
+        let (refs, status) = glintdiff.search.find_textual_references(
+            root,
+            "web/cart.ts",
+            repo_files.view_of(),
+            "calcRate",
+        )
+        assert status.contains("same language family")
+        // Expected: 2 matches in web/cart.ts (lines 1 and 4; NOT lines 5/6) + 1 match in web/helper.js; 0 in src/calc.rs
+        assert refs.len() == 3u64
+        assert refs[0u64].path == "web/cart.ts" && refs[0u64].line == 1u64 && refs[0u64].is_def
+        assert refs[1u64].path == "web/cart.ts" && refs[1u64].line == 4u64 && !refs[1u64].is_def
+        assert refs[2u64].path == "web/helper.js" && refs[2u64].line == 1u64 && !refs[2u64].is_def
+    }
+}
+
+// =============================================================================
+// 13. Preview File Extension Detection
+// =============================================================================
+
+test "preview detects Markdown, image, and non-previewable file extensions" {
+    // Markdown paths (case-insensitive)
+    let md_paths: Vec<str> = ["README.md", "docs/SPEC.MD", "notes.markdown", "guide.MDX"]
+    for p in md_paths {
+        assert glintdiff.preview.is_markdown_path(p)
+        assert !glintdiff.preview.is_image_path(p)
+        assert glintdiff.preview.is_previewable_path(p)
+    }
+
+    // Image paths (all 7 supported extensions, mixed case)
+    let img_paths: Vec<str> = [
+        "a.png", "B.JPG", "photo.jpeg", "anim.GIF", "hero.webp", "raw.BMP", "favicon.ico"
+    ]
+    for p in img_paths {
+        assert !glintdiff.preview.is_markdown_path(p)
+        assert glintdiff.preview.is_image_path(p)
+        assert glintdiff.preview.is_previewable_path(p)
+    }
+
+    // Non-previewable paths (code, config, extensionless, dot in parent directory)
+    let plain_paths: Vec<str> = [
+        "src/main.blood", "src/lib.rs", "Cargo.toml", "Makefile", "docs.md/notes.txt", "file."
+    ]
+    for p in plain_paths {
+        assert !glintdiff.preview.is_markdown_path(p)
+        assert !glintdiff.preview.is_image_path(p)
+        assert !glintdiff.preview.is_previewable_path(p)
+    }
+}
+
+// =============================================================================
+// 14. Markdown Preview Parser (All 5 Alerts, Headings, Fences, Tables, Mermaid)
+// =============================================================================
+
+test "preview parse_markdown_preview parses all 5 GitHub alerts, headings, fences, tables, and Mermaid" {
+    let doc = """
+        # Title H1
+
+        ## Section H2
+
+        > [!NOTE]
+        > Note detail.
+
+        > [!TIP]
+        > Tip detail.
+
+        > [!IMPORTANT]
+        > Important detail.
+
+        > [!WARNING]
+        > Warning detail.
+
+        > [!CAUTION]
+        > Caution detail.
+
+        > Plain quotation line.
+
+        ---
+
+        ```rust
+        let total = 42;
+        ```
+
+        | Module | Status |
+        | --- | --- |
+        | pricing | ok |
+        | search | ok |
+
+        - [x] Finished item
+        - [ ] Open item
+        1. Ordered step
+
+        ```mermaid
+        flowchart LR
+            A --> B
+            B --> C
+        ```
+
+        ```mermaid
+        not_a_valid_diagram @@@
+        ```
+
+        Final paragraph text.
+        """
+    let blocks = glintdiff.preview.parse_markdown_preview(doc)
+    assert blocks.len() >= 15u64
+
+    let saw_h1 = false
+    let saw_h2 = false
+    let saw_note = false
+    let saw_tip = false
+    let saw_imp = false
+    let saw_warn = false
+    let saw_caut = false
+    let saw_quote = false
+    let saw_rule = false
+    let saw_code = false
+    let tbl_hdrs: u64 = 0u64
+    let tbl_rows: u64 = 0u64
+    let list_items: u64 = 0u64
+    let saw_mmd_ok = false
+    let saw_mmd_err = false
+    let saw_para = false
+
+    for b in blocks {
+        match b.kind {
+            .FrontMatter => {}
+            .Image => {}
+            .Heading => {
+                if b.level == 1u64 && b.text == "Title H1" { saw_h1 = true }
+                if b.level == 2u64 && b.text == "Section H2" { saw_h2 = true }
+            }
+            .Alert => {
+                match b.alert_kind {
+                    .Note => { if b.text.contains("Note detail") { saw_note = true } }
+                    .Tip => { if b.text.contains("Tip detail") { saw_tip = true } }
+                    .Important => { if b.text.contains("Important detail") { saw_imp = true } }
+                    .Warning => { if b.text.contains("Warning detail") { saw_warn = true } }
+                    .Caution => { if b.text.contains("Caution detail") { saw_caut = true } }
+                }
+            }
+            .Quote => { if b.text.contains("Plain quotation") { saw_quote = true } }
+            .Rule => { saw_rule = true }
+            .Code => { if b.lang == "rust" && b.code_lines.len() == 1u64 { saw_code = true } }
+            .TableRow => {
+                if b.level == 1u64 && b.cells.len() == 2u64 { tbl_hdrs += 1u64 }
+                if b.level == 0u64 && b.cells.len() == 2u64 { tbl_rows += 1u64 }
+            }
+            .ListItem => { list_items += 1u64 }
+            .Mermaid => {
+                if b.mermaid_nodes >= 3u64 && b.mermaid_edges >= 2u64 {
+                    saw_mmd_ok = true
+                } else if b.text.contains("Mermaid syntax error") && b.mermaid_nodes == 0u64 {
+                    saw_mmd_err = true
+                }
+            }
+            .Paragraph => { if b.text.contains("Final paragraph") { saw_para = true } }
+        }
+    }
+
+    assert saw_h1 && saw_h2
+    assert saw_note && saw_tip && saw_imp && saw_warn && saw_caut
+    assert saw_quote && saw_rule && saw_code
+    assert tbl_hdrs == 1u64 && tbl_rows == 2u64
+    assert list_items == 3u64
+    assert saw_mmd_ok && saw_mmd_err && saw_para
+}
+
+// =============================================================================
+// 15. Image Preview Zero Diff & Exact Pixel Diff
+// =============================================================================
+
+test "preview build_image_preview computes zero diff on identical PNGs and exact pixel diff on changed PNGs" {
+    let base_px = (30u8, 60u8, 90u8, 255u8)
+    let alt_px = (240u8, 120u8, 20u8, 255u8)
+    let png_a = make_png_2x2(base_px, base_px, base_px, base_px)
+    let png_b = make_png_2x2(base_px, alt_px, base_px, alt_px)
+    assert png_a.len() > 0u64 && png_b.len() > 0u64
+
+    // Identical PNGs -> 0 diff pixels and faded grayscale unchanged RGBA output
+    let same = glintdiff.preview.build_image_preview("a.png", png_a.view_of(), png_a.view_of())
+    assert same.error == ""
+    assert same.has_old && same.has_new
+    assert same.diff_w == 2u32 && same.diff_h == 2u32
+    assert same.total_pixels == 4u64
+    assert same.diff_pixels == 0u64
+    assert same.diff_rgba[0u64] == same.diff_rgba[1u64] && same.diff_rgba[1u64] == same.diff_rgba[2u64] && same.diff_rgba[3u64] == 255u8
+
+    // Changed PNGs -> exactly 2 changed pixels highlighted (236, 56, 152, 255)
+    let diff = glintdiff.preview.build_image_preview("a.png", png_a.view_of(), png_b.view_of())
+    assert diff.error == ""
+    assert diff.diff_pixels == 2u64
+    assert diff.total_pixels == 4u64
+    // Pixel 0 unchanged (faded grayscale), Pixel 1 changed (bright magenta)
+    assert diff.diff_rgba[0u64] == diff.diff_rgba[1u64] && diff.diff_rgba[1u64] == diff.diff_rgba[2u64]
+    assert diff.diff_rgba[4u64] == 236u8 && diff.diff_rgba[5u64] == 56u8 && diff.diff_rgba[6u64] == 152u8 && diff.diff_rgba[7u64] == 255u8
+
+    // Mismatched dimensions (2x2 old vs 3x2 new) -> 2 out-of-bounds pixels count as changed
+    let png_3x2 = make_png_3x2_solid(base_px)
+    let resized = glintdiff.preview.build_image_preview("a.png", png_a.view_of(), png_3x2.view_of())
+    assert resized.error == ""
+    assert resized.diff_w == 3u32 && resized.diff_h == 2u32
+    assert resized.total_pixels == 6u64
+    assert resized.diff_pixels == 2u64
+}
+
+// =============================================================================
+// 16. Image Preview Single-Sided & Corrupt Bytes
+// =============================================================================
+
+test "preview build_image_preview handles single-sided added/deleted PNGs and corrupt bytes gracefully" {
+    let px = (80u8, 160u8, 220u8, 255u8)
+    let valid = make_png_2x2(px, px, px, px)
+    let empty: Vec<u8> = []
+
+    // Added image (new only)
+    let added = glintdiff.preview.build_image_preview("new.png", empty.view_of(), valid.view_of())
+    assert added.error == ""
+    assert !added.has_old && added.has_new
+    assert added.diff_w == 2u32 && added.diff_h == 2u32
+    assert added.total_pixels == 4u64 && added.diff_pixels == 4u64
+    assert added.diff_rgba.len() == 16u64
+
+    // Deleted image (old only)
+    let deleted = glintdiff.preview.build_image_preview("old.png", valid.view_of(), empty.view_of())
+    assert deleted.error == ""
+    assert deleted.has_old && !deleted.has_new
+    assert deleted.total_pixels == 4u64 && deleted.diff_pixels == 4u64
+
+    // Both empty
+    let none_img = glintdiff.preview.build_image_preview("empty.png", empty.view_of(), empty.view_of())
+    assert !none_img.has_old && !none_img.has_new
+    assert none_img.error == "No image data to preview"
+
+    // Corrupt bytes on both sides -> non-empty error, zero crash
+    let garbage = std.bytes.of_str("not-a-valid-png-payload")
+    let corrupt = glintdiff.preview.build_image_preview("bad.png", garbage.view_of(), garbage.view_of())
+    assert !corrupt.has_old && !corrupt.has_new
+    assert corrupt.error.contains("Failed to decode")
+}
+
+// =============================================================================
+// 17. git_ops All 6 DiffTarget Modes on Real TempDir Git Repo
+// =============================================================================
+
+test "git_ops supports all 6 DiffTarget modes (Branch+WT, Committed, Uncommitted, SinceLastReview, SingleCommit, Range)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-targets")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        init_test_repo(repo)?
+
+        // C1 on main
+        write_test_file(repo, "base.txt", "base\n")?
+        write_test_file(repo, "shared.txt", "v1\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "-m", "c1: base"])
+        let c1_oid = run_git_ok(repo, ["rev-parse", "HEAD"])
+
+        // Branch feat/modes -> C2
+        let _ = run_git_ok(repo, ["checkout", "-b", "feat/modes"])
+        write_test_file(repo, "shared.txt", "v2\n")?
+        write_test_file(repo, "committed_only.txt", "c2\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "-m", "c2: branch commit"])
+        let c2_oid = run_git_ok(repo, ["rev-parse", "HEAD"])
+
+        // C3 on feat/modes
+        write_test_file(repo, "second_commit.txt", "c3\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "-m", "c3: second commit"])
+        let c3_oid = run_git_ok(repo, ["rev-parse", "HEAD"])
+
+        // Working tree edits (uncommitted tracked + untracked)
+        write_test_file(repo, "shared.txt", "v3-wt\n")?
+        write_test_file(repo, "untracked_wt.txt", "wt\n")?
+
+        // 1. BranchAndWorkingTree: sees committed + uncommitted + untracked
+        let app_bwt = glintdiff.state.initial_state(repo)
+        let _ = glintdiff.state.reduce(mut app_bwt, glintdiff.git_ops.load_repo_msg(repo, .BranchAndWorkingTree, "main"))
+        assert app_bwt.repo_open
+        assert find_stat(app_bwt.changed_files.view_of(), "shared.txt") is .Some(_)
+        assert find_stat(app_bwt.changed_files.view_of(), "committed_only.txt") is .Some(_)
+        assert find_stat(app_bwt.changed_files.view_of(), "second_commit.txt") is .Some(_)
+        assert find_stat(app_bwt.changed_files.view_of(), "untracked_wt.txt") is .Some(_)
+
+        // 2. CommittedOnly: excludes untracked working tree file
+        let app_com = glintdiff.state.initial_state(repo)
+        let _ = glintdiff.state.reduce(mut app_com, glintdiff.git_ops.load_repo_msg(repo, .CommittedOnly, "main"))
+        assert find_stat(app_com.changed_files.view_of(), "committed_only.txt") is .Some(_)
+        assert find_stat(app_com.changed_files.view_of(), "second_commit.txt") is .Some(_)
+        assert find_stat(app_com.changed_files.view_of(), "untracked_wt.txt") is .None
+
+        // 3. UncommittedOnly: only working-tree changes vs HEAD
+        let app_unc = glintdiff.state.initial_state(repo)
+        let _ = glintdiff.state.reduce(mut app_unc, glintdiff.git_ops.load_repo_msg(repo, .UncommittedOnly, "main"))
+        assert find_stat(app_unc.changed_files.view_of(), "shared.txt") is .Some(_)
+        assert find_stat(app_unc.changed_files.view_of(), "untracked_wt.txt") is .Some(_)
+        assert find_stat(app_unc.changed_files.view_of(), "committed_only.txt") is .None
+        assert find_stat(app_unc.changed_files.view_of(), "second_commit.txt") is .None
+
+        // 4. SinceLastReview: save reviewed snapshots for committed_only.txt (identical) and shared.txt (older "v2\n")
+        let db_path = glintdiff.store.db_path_for(app_bwt.git_common_dir)
+        let empty_h: Vec<str> = []
+        let snap_com = std.bytes.of_str("c2\n")
+        let snap_shared = std.bytes.of_str("v2\n")
+        let now_iso = glintdiff.git_ops.now_iso_utc()
+        assert glintdiff.store.save_file_review(
+            db_path, app_bwt.session_id, "committed_only.txt", .Reviewed, "h1", snap_com.view_of(), true, empty_h.view_of(), now_iso
+        )
+        assert glintdiff.store.save_file_review(
+            db_path, app_bwt.session_id, "shared.txt", .Reviewed, "h2", snap_shared.view_of(), true, empty_h.view_of(), now_iso
+        )
+        let app_slr = glintdiff.state.initial_state(repo)
+        let _ = glintdiff.state.reduce(mut app_slr, glintdiff.git_ops.load_repo_msg(repo, .SinceLastReview, "main"))
+        assert find_stat(app_slr.changed_files.view_of(), "shared.txt") is .Some(_)
+        assert find_stat(app_slr.changed_files.view_of(), "committed_only.txt") is .None
+
+        // 5. SingleCommit (C3): only second_commit.txt
+        let app_sc = glintdiff.state.initial_state(repo)
+        let _ = glintdiff.state.reduce(mut app_sc, glintdiff.git_ops.load_repo_msg(repo, .SingleCommit { rev: c3_oid }, "main"))
+        assert app_sc.changed_files.len() == 1u64
+        assert find_stat(app_sc.changed_files.view_of(), "second_commit.txt") is .Some(_)
+
+        // 6. Range (C1..C2): shared.txt and committed_only.txt, excluding C3 and WT
+        let app_rng = glintdiff.state.initial_state(repo)
+        let _ = glintdiff.state.reduce(
+            mut app_rng,
+            glintdiff.git_ops.load_repo_msg(repo, .Range { base: c1_oid, head: c2_oid, name: "C1..C2" }, "main"),
+        )
+        assert find_stat(app_rng.changed_files.view_of(), "shared.txt") is .Some(_)
+        assert find_stat(app_rng.changed_files.view_of(), "committed_only.txt") is .Some(_)
+        assert find_stat(app_rng.changed_files.view_of(), "second_commit.txt") is .None
+        assert find_stat(app_rng.changed_files.view_of(), "untracked_wt.txt") is .None
+    }
+}
+
+// =============================================================================
+// 18. git_ops Linked Worktrees Share Single .git/glintdiff.db
+// =============================================================================
+
+test "git_ops linked worktrees share single .git/glintdiff.db review state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-wt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let main_repo = std.path.join(tmp.path(), "main-repo")
+        let linked_wt = std.path.join(tmp.path(), "linked-wt")
+        init_test_repo(main_repo)?
+
+        write_test_file(main_repo, "app.rs", "pub fn v() -> u64 { 1 }\n")?
+        let _ = run_git_ok(main_repo, ["add", "."])
+        let _ = run_git_ok(main_repo, ["commit", "-m", "init"])
+
+        // Create feature branch with a change, then switch main_repo back to main
+        let _ = run_git_ok(main_repo, ["checkout", "-b", "feat/wt-review"])
+        write_test_file(main_repo, "app.rs", "pub fn v() -> u64 { 2 }\n")?
+        let _ = run_git_ok(main_repo, ["add", "."])
+        let _ = run_git_ok(main_repo, ["commit", "-m", "feat: bump v"])
+        let _ = run_git_ok(main_repo, ["checkout", "main"])
+
+        // Add linked worktree checked out on feat/wt-review
+        let _ = run_git_ok(main_repo, ["worktree", "add", linked_wt.clone(), "feat/wt-review"])
+
+        // Load from linked worktree and save a review + comment in shared .git/glintdiff.db
+        let wt_app = glintdiff.state.initial_state(linked_wt)
+        let _ = glintdiff.state.reduce(mut wt_app, glintdiff.git_ops.load_repo_msg(linked_wt, .BranchAndWorkingTree, "main"))
+        assert wt_app.repo_open
+        assert wt_app.branch_name == "feat/wt-review"
+        assert wt_app.worktrees.len() == 2u64
+
+        let shared_db = glintdiff.store.db_path_for(wt_app.git_common_dir)
+        let empty_h: Vec<str> = []
+        let snap = std.bytes.of_str("pub fn v() -> u64 { 2 }\n")
+        let now_iso = glintdiff.git_ops.now_iso_utc()
+        let app_stat = find_stat(wt_app.changed_files.view_of(), "app.rs")
+        assert app_stat is .Some(_)
+        if app_stat is .Some(st) {
+            assert glintdiff.store.save_file_review(
+                shared_db, wt_app.session_id, "app.rs", .Reviewed, st.net_diff_hash, snap.view_of(), true, empty_h.view_of(), now_iso
+            )
+        }
+        let cid = glintdiff.store.save_comment(
+            shared_db,
+            wt_app.session_id,
+            glintdiff.model.CommentDraft {
+                path: "app.rs"
+                anchor_kind: .Line
+                side: .New
+                start_line: 1u64
+                end_line: 1u64
+                label: "question"
+                body: "Confirm version bump."
+            },
+            now_iso,
+        )
+        assert cid > 0i64
+
+        // Load from main worktree: must resolve the exact same git_common_dir and see linked worktree's glance
+        let main_app = glintdiff.state.initial_state(main_repo)
+        let _ = glintdiff.state.reduce(mut main_app, glintdiff.git_ops.load_repo_msg(main_repo, .BranchAndWorkingTree, "main"))
+        assert main_app.repo_open
+        assert main_app.git_common_dir == wt_app.git_common_dir
+        assert main_app.worktrees.len() == 2u64
+
+        let saw_linked_glance = false
+        for wt in main_app.worktrees {
+            if wt.branch == "feat/wt-review" {
+                assert wt.glance.reviewed_files == 1u64
+                assert wt.glance.open_comments == 1u64
+                saw_linked_glance = true
+            }
+        }
+        assert saw_linked_glance
+    }
+}
+
+// =============================================================================
+// 19. git_ops Commit Detail Trailers, Parents, Refs, and Merge Flag
+// =============================================================================
+
+test "git_ops commit detail parses trailers, parents, refs, and merge commit flag" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-commit-detail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        init_test_repo(repo)?
+
+        write_test_file(repo, "a.txt", "alpha\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "-m", "chore: initial"])
+
+        // Create topic branch with body + 3 trailers + tag
+        let _ = run_git_ok(repo, ["checkout", "-b", "topic"])
+        write_test_file(repo, "b.txt", "beta line 1\nbeta line 2\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let msg = "feat: add topic module\n\nDetailed explanation of changes.\n\nSigned-off-by: Alice <alice@example.com>\nReviewed-by: Bob <bob@example.com>\nFixes: ISSUE-42"
+        let _ = run_git_ok(repo, ["commit", "-m", msg])
+        let topic_oid = run_git_ok(repo, ["rev-parse", "HEAD"])
+        let _ = run_git_ok(repo, ["tag", "v1.0.0"])
+
+        // Advance main and create a 2-parent merge commit
+        let _ = run_git_ok(repo, ["checkout", "main"])
+        write_test_file(repo, "c.txt", "gamma\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "-m", "chore: advance main"])
+        let _ = run_git_ok(repo, ["merge", "--no-ff", "topic", "-m", "Merge branch 'topic'"])
+        let merge_oid = run_git_ok(repo, ["rev-parse", "HEAD"])
+
+        // Inspect topic commit
+        let app = glintdiff.state.initial_state(repo)
+        let _ = glintdiff.state.reduce(mut app, glintdiff.git_ops.load_commit_detail_msg(repo, topic_oid))
+        assert !app.selected_commit.is_merge
+        assert app.selected_commit.summary.subject == "feat: add topic module"
+        assert app.selected_commit.summary.body.contains("Detailed explanation")
+        assert app.selected_commit.summary.parents.len() == 1u64
+        assert app.selected_commit.trailers.len() == 3u64
+        assert app.selected_commit.trailers[0u64].key == "Signed-off-by"
+        assert app.selected_commit.trailers[1u64].key == "Reviewed-by"
+        assert app.selected_commit.trailers[2u64].key == "Fixes" && app.selected_commit.trailers[2u64].value == "ISSUE-42"
+        assert app.selected_commit.summary.refs.contains("tag:v1.0.0")
+        assert app.selected_commit.summary.refs.contains("topic")
+        assert app.selected_commit.files.len() == 1u64
+        assert app.selected_commit.files[0u64].path == "b.txt" && (app.selected_commit.files[0u64].kind is .Added)
+        assert app.selected_commit.files[0u64].additions == 2u64
+
+        // Inspect merge commit
+        let _ = glintdiff.state.reduce(mut app, glintdiff.git_ops.load_commit_detail_msg(repo, merge_oid))
+        assert app.selected_commit.is_merge
+        assert app.selected_commit.summary.parents.len() == 2u64
+        assert app.selected_commit.summary.refs.contains("HEAD")
+        assert app.selected_commit.summary.refs.contains("main")
+    }
+}
+
+// =============================================================================
+// 20. git_ops Blame Age Buckets, Run Collapsing & Uncommitted Overlay
+// =============================================================================
+
+test "git_ops blame assigns age buckets, run collapsing, and marks working-tree edits uncommitted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-blame")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        init_test_repo(repo)?
+
+        let wall_ns = std.sys.Clock.wall().ns
+        let now_s = if wall_ns > 0i64 { wall_ns / 1_000_000_000i64 } else { 1_767_225_600i64 }
+        let d_older = "@${now_s - 500i64 * 86_400i64} +0000"
+        let d_year = "@${now_s - 180i64 * 86_400i64} +0000"
+        let d_month = "@${now_s - 45i64 * 86_400i64} +0000"
+        let d_recent = "@${now_s - 15i64 * 86_400i64} +0000"
+        let d_fresh = "@${now_s - 2i64 * 86_400i64} +0000"
+
+        // Lines 1..2: Older (> 365d) — consecutive lines from same commit test run collapsing
+        write_test_file(repo, "history.txt", "line 1 older\nline 2 older\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "--date", d_older, "-m", "c1 older"])
+
+        // Line 3: Year (91..365d)
+        write_test_file(repo, "history.txt", "line 1 older\nline 2 older\nline 3 year\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "--date", d_year, "-m", "c2 year"])
+
+        // Line 4: Month (31..90d)
+        write_test_file(repo, "history.txt", "line 1 older\nline 2 older\nline 3 year\nline 4 month\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "--date", d_month, "-m", "c3 month"])
+
+        // Line 5: Recent (8..30d)
+        write_test_file(repo, "history.txt", "line 1 older\nline 2 older\nline 3 year\nline 4 month\nline 5 recent\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "--date", d_recent, "-m", "c4 recent"])
+
+        // Line 6: Fresh (<= 7d)
+        write_test_file(repo, "history.txt", "line 1 older\nline 2 older\nline 3 year\nline 4 month\nline 5 recent\nline 6 fresh\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "--date", d_fresh, "-m", "c5 fresh"])
+
+        // Lines 7..8: Uncommitted working-tree additions
+        write_test_file(
+            repo,
+            "history.txt",
+            "line 1 older\nline 2 older\nline 3 year\nline 4 month\nline 5 recent\nline 6 fresh\nline 7 wt\nline 8 wt\n",
+        )?
+
+        let app = glintdiff.state.initial_state(repo)
+        let _ = glintdiff.state.reduce(mut app, glintdiff.git_ops.load_repo_msg(repo, .BranchAndWorkingTree, "HEAD"))
+        let _ = glintdiff.state.reduce(mut app, glintdiff.git_ops.load_blame_msg(app, "history.txt", ""))
+
+        assert app.blame_lines.len() == 8u64
+        // Run collapsing on lines 1..2
+        assert (app.blame_lines[0u64].age_bucket is .Older) && app.blame_lines[0u64].starts_run && !app.blame_lines[0u64].uncommitted
+        assert (app.blame_lines[1u64].age_bucket is .Older) && !app.blame_lines[1u64].starts_run
+        // Remaining committed age buckets
+        assert (app.blame_lines[2u64].age_bucket is .Year) && app.blame_lines[2u64].starts_run
+        assert (app.blame_lines[3u64].age_bucket is .Month) && app.blame_lines[3u64].starts_run
+        assert (app.blame_lines[4u64].age_bucket is .Recent) && app.blame_lines[4u64].starts_run
+        assert (app.blame_lines[5u64].age_bucket is .Fresh) && app.blame_lines[5u64].starts_run && !app.blame_lines[5u64].uncommitted
+        // Uncommitted lines 7..8 with run collapsing
+        assert app.blame_lines[6u64].uncommitted && app.blame_lines[6u64].short_oid == "working" && app.blame_lines[6u64].starts_run
+        assert app.blame_lines[7u64].uncommitted && !app.blame_lines[7u64].starts_run
+
+        // Untracked file must gracefully synthesize uncommitted blame lines instead of OpFailed
+        write_test_file(repo, "untracked.svg", "<svg>\n<rect />\n</svg>\n")?
+        let ut_msg = glintdiff.git_ops.load_blame_msg(app, "untracked.svg", "")
+        assert ut_msg is .BlameLoaded { .. }
+        if ut_msg is .BlameLoaded { lines } {
+            assert lines.len() == 3u64
+            assert lines[0u64].uncommitted && lines[0u64].starts_run && lines[0u64].author == "Not committed yet"
+            assert lines[1u64].uncommitted && !lines[1u64].starts_run
+        }
+    }
+}
+
+// =============================================================================
+// 21. State Reducer: Comment Composer Prefixes, Jump History, Unsaved Draft Guard
+// =============================================================================
+
+test "state reducer handles comment composer prefix auto-detection, jump history back/forward, and unsaved draft guard" {
+    let s = build_rich_gui_state()
+
+    // Verify PaneVisibility focus cycling
+    let vis_both = glintdiff.model.PaneVisibility { show_nav: true, show_side: true }
+    let vis_main_only = glintdiff.model.PaneVisibility { show_nav: false, show_side: false }
+    assert glintdiff.model.FocusPane.Navigator.next(vis_both) is .Main
+    assert glintdiff.model.FocusPane.Main.next(vis_both) is .SidePanel
+    assert glintdiff.model.FocusPane.Main.next(vis_main_only) is .Main
+    assert glintdiff.model.FocusPane.Main.prev(vis_both) is .Navigator
+
+    // 1. Comment composer prefix auto-detection + blocking override + submit stripping
+    let _ = glintdiff.state.reduce(mut s, .OpenCommentComposer { kind: .Line, line: 5u64, side: .New, hunk_hash: "" })
+    assert s.modal is .CommentComposer
+    assert s.comment_draft.label == "comment" && !s.comment_draft.blocking
+
+    let _ = glintdiff.state.reduce(mut s, .CommentBodyChanged { body: "blocker: fix overflow" })
+    assert s.comment_draft.label == "blocker" && s.comment_draft.blocking
+
+    let _ = glintdiff.state.reduce(mut s, .CommentBodyChanged { body: "nit (blocking): rename var" })
+    assert s.comment_draft.label == "nit" && s.comment_draft.blocking && s.comment_draft.blocking_overridden
+
+    let _ = glintdiff.state.reduce(mut s, .CommentBodyChanged { body: "question (non-blocking): why here?" })
+    assert s.comment_draft.label == "question" && !s.comment_draft.blocking
+
+    let sub_effs = glintdiff.state.reduce(mut s, .SubmitComment)
+    assert s.modal is .None
+    assert sub_effs.len() == 1u64
+    assert sub_effs[0u64] is .SaveComment { .. }
+    if sub_effs[0u64] is .SaveComment { draft } {
+        assert draft.label == "question"
+        assert !draft.blocking
+        assert draft.body == "why here?"
+    }
+
+    // 2. Jump history back/forward across files
+    s.selected_file_path = "src/pricing.rs"
+    s.cursor_line = 10u64
+    let _ = glintdiff.state.reduce(mut s, .SelectFile { path: "README.md" })
+    assert s.jump_back.len() == 1u64
+    s.cursor_line = 25u64
+    let _ = glintdiff.state.reduce(mut s, .SelectFile { path: "assets/badge.png" })
+    assert s.jump_back.len() == 2u64 && s.jump_forward.len() == 0u64
+
+    let jb1 = glintdiff.state.reduce(mut s, .JumpBack)
+    assert s.selected_file_path == "README.md" && s.landing_line == 25u64
+    assert s.jump_back.len() == 1u64 && s.jump_forward.len() == 1u64
+    assert jb1.len() == 1u64 && (jb1[0u64] is .LoadFileDiff { .. })
+
+    let _ = glintdiff.state.reduce(mut s, .JumpBack)
+    assert s.selected_file_path == "src/pricing.rs" && s.landing_line == 10u64
+    assert s.jump_back.len() == 0u64 && s.jump_forward.len() == 2u64
+
+    let jf1 = glintdiff.state.reduce(mut s, .JumpForward)
+    assert s.selected_file_path == "README.md"
+    assert s.jump_back.len() == 1u64 && s.jump_forward.len() == 1u64
+    assert jf1.len() == 1u64 && (jf1[0u64] is .LoadFileDiff { .. })
+
+    // 3. Unsaved draft guard intercepts OpenRepoPath, CloseRepo, and Quit
+    let _ = glintdiff.state.reduce(mut s, .OpenCommentComposer { kind: .Line, line: 2u64, side: .New, hunk_hash: "" })
+    let _ = glintdiff.state.reduce(mut s, .CommentBodyChanged { body: "change: keep me safe" })
+    assert glintdiff.state.has_unsaved_drafts(s)
+
+    let blocked_open = glintdiff.state.reduce(mut s, .OpenRepoPath { path: "/other/repo" })
+    assert blocked_open.len() == 0u64
+    assert s.modal is .UnsavedConfirm
+    assert s.pending_repo_switch == "/other/repo"
+
+    let proceed_open = glintdiff.state.reduce(mut s, .ConfirmDiscardAndProceed)
+    assert s.modal is .None
+    assert !glintdiff.state.has_unsaved_drafts(s)
+    assert proceed_open.len() == 1u64 && (proceed_open[0u64] is .LoadRepo { .. })
+
+    // Guard on Quit -> ConfirmDiscardAndProceed emits .Quit
+    let _ = glintdiff.state.reduce(mut s, .OpenCommentComposer { kind: .Line, line: 3u64, side: .New, hunk_hash: "" })
+    let _ = glintdiff.state.reduce(mut s, .CommentBodyChanged { body: "blocker: unsaved before quit" })
+    let blocked_quit = glintdiff.state.reduce(mut s, .Quit)
+    assert blocked_quit.len() == 0u64
+    assert s.modal is .UnsavedConfirm && s.pending_repo_switch == "__quit__"
+    let proceed_quit = glintdiff.state.reduce(mut s, .ConfirmDiscardAndProceed)
+    assert proceed_quit.len() == 1u64 && (proceed_quit[0u64] is .Quit)
+}
+
+// =============================================================================
+// 22. Theme Palette Matrix (4 ThemeModes x 8 AccentPresets)
+// =============================================================================
+
+test "theme resolve_palette produces distinct high-contrast palettes across all 4 ThemeModes x 8 AccentPresets" {
+    let modes: [glintdiff.model.ThemeMode; 4] = [.Dark, .Midnight, .Light, .Paper]
+    let accents: [glintdiff.model.AccentPreset; 8] = [
+        .Indigo, .Blue, .Emerald, .Crimson, .Amber, .Cyan, .Rose, .Violet
+    ]
+
+    // Verify all 4 ThemeMode backgrounds are pairwise distinct
+    let mode_bgs: Vec<ui.Color> = []
+    for mi in 0u64..4u64 {
+        let m = modes[mi]
+        let pal = glintdiff.theme.resolve_palette(m, .Indigo)
+        assert pal.is_light == m.is_light()
+        if pal.is_light {
+            assert pal.kit_theme is .Light
+            assert color_luma(pal.bg_top) > 0.70f32
+            assert color_luma(pal.text) < 0.25f32
+        } else {
+            assert pal.kit_theme is .Dark
+            assert color_luma(pal.bg_top) < 0.20f32
+            assert color_luma(pal.text) > 0.70f32
+        }
+        assert contrast_ratio(pal.text, pal.bg_top) >= 5.0f32
+        assert color_dist(pal.add_fg, pal.del_fg) > 0.25f32
+        mode_bgs.push(pal.bg_top)
+    }
+    for i in 0u64..4u64 {
+        for j in (i + 1u64)..4u64 {
+            assert color_dist(mode_bgs[i], mode_bgs[j]) > 0.005f32
+        }
+    }
+
+    // Verify all 32 (ThemeMode x AccentPreset) combinations produce distinct accents and high contrast
+    for mi in 0u64..4u64 {
+        let m = modes[mi]
+        let seen_accents: Vec<ui.Color> = []
+        for ai in 0u64..8u64 {
+            let acc = accents[ai]
+            let pal = glintdiff.theme.resolve_palette(m, acc)
+            assert contrast_ratio(pal.text, pal.bg_top) >= 5.0f32
+            for prev in seen_accents {
+                assert color_dist(prev, pal.accent) > 0.01f32
+            }
+            seen_accents.push(pal.accent)
+        }
+    }
+
+    // Verify semantic color mapping helpers
+    let dp = glintdiff.theme.resolve_palette(.Dark, .Indigo)
+    assert color_dist(glintdiff.theme.tone_color(dp, .Keyword), dp.syn_keyword) < 0.001f32
+    assert color_dist(glintdiff.theme.derived_status_color(dp, .Reviewed), dp.add_fg) < 0.001f32
+    assert color_dist(glintdiff.theme.change_kind_color(dp, .Deleted), dp.del_fg) < 0.001f32
+    assert color_dist(glintdiff.theme.label_color(dp, "blocker", false), dp.danger) < 0.001f32
+    assert color_dist(glintdiff.theme.blame_age_color(dp, .Older, true), dp.accent) < 0.001f32
+    assert color_dist(glintdiff.theme.alert_color(dp, .Caution), dp.danger) < 0.001f32
+}
+
+// =============================================================================
+// 23. Headless GUI: All 10 ActiveModals & Start Page under ui.Scene + FakeShell
+// =============================================================================
+
+test "GUI renders all 10 ActiveModals and Start Page cleanly under ui.Scene + FakeShell" {
+    let s = build_rich_gui_state()
+    s.recent_repos = [
+        glintdiff.model.RecentRepo {
+            path: "/demo/glintdiff-repo"
+            name: "glintdiff-repo"
+            branch: "feat/review-polish"
+            opened_at: "2026-06-01T12:00:00Z"
+            exists: true
+            has_review: true
+            glance: glintdiff.model.ReviewGlance { reviewed_files: 2u64, flagged_files: 1u64, open_comments: 3u64 }
+        },
+        glintdiff.model.RecentRepo {
+            path: "/demo/deleted-repo"
+            name: "deleted-repo"
+            exists: false
+        },
+    ]
+    s.browsing_ref = "v0.5.0"
+    s.dirty_banner = "Working tree changed externally"
+    s.toast_level = .Success
+    s.toast_text = "Ready"
+
+    let w = ui.Scene.open<glintdiff.model.Msg>(8192, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+
+    // Start Page
+    s.show_start_page = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    assert s.show_start_page
+    s.show_start_page = false
+
+    // 1. CommandPalette
+    s.modal = .CommandPalette
+    s.palette_query = "pricing"
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 2. ThemeStudio
+    s.modal = .ThemeStudio
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 3. CommentComposer
+    s.modal = .CommentComposer
+    s.comment_draft = glintdiff.model.CommentDraft {
+        path: "src/pricing.rs"
+        anchor_kind: .Line
+        side: .New
+        start_line: 6u64
+        end_line: 6u64
+        label: "blocker"
+        blocking: true
+        body: "blocker: check overflow"
+        snippet: "    a.saturating_add(b)"
+    }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 4. RepoSearch
+    s.modal = .RepoSearch
+    s.search_query = "add_cents"
+    s.search_status = "2 matches in 1 files (3 scanned)"
+    s.search_results = [
+        glintdiff.model.SearchMatch { path: "src/pricing.rs", line: 5u64, text: "pub fn add_cents(a: i64, b: i64) -> i64 {", is_def: true },
+        glintdiff.model.SearchMatch { path: "src/pricing.rs", line: 7u64, text: "a.saturating_add(b)", is_def: false },
+    ]
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 5. PeekDefinition
+    s.modal = .PeekDefinition
+    s.peek_matches = [
+        glintdiff.model.DefinitionMatch {
+            path: "src/pricing.rs"
+            line: 5u64
+            kind: .Function
+            name: "add_cents"
+            signature: "pub fn add_cents(a: i64, b: i64) -> i64 {"
+            snippet: ["pub fn add_cents(a: i64, b: i64) -> i64 {", "    a.saturating_add(b)", "}"]
+            score: 875i64
+            is_changed_file: true
+        },
+        glintdiff.model.DefinitionMatch {
+            path: "src/other.rs"
+            line: 12u64
+            kind: .Method
+            name: "add_cents"
+            container: "Cart"
+            score: 575i64
+        },
+    ]
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 6. WorktreeSwitcher
+    s.modal = .WorktreeSwitcher
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 7. ExportReview (AI Prompt, Markdown, JSON)
+    s.modal = .ExportReview
+    s.export_preview = "# Review Export\n- src/pricing.rs: Guard overflow"
+    let exp_fmts: [glintdiff.model.ExportFormat; 3] = [.AiPrompt, .Markdown, .Json]
+    for fi in 0u64..3u64 {
+        s.export_format = exp_fmts[fi]
+        w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    }
+
+    // 8. Settings (all 5 sections)
+    s.modal = .Settings
+    let secs: [glintdiff.model.SettingsSection; 5] = [.General, .Appearance, .DiffNav, .Comments, .Editor]
+    for si in 0u64..5u64 {
+        s.settings_section = secs[si]
+        w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    }
+
+    // 9. About (all 3 tabs)
+    s.modal = .About
+    let tabs: [glintdiff.model.AboutTab; 3] = [.About, .Credits, .Diagnostics]
+    for ti in 0u64..3u64 {
+        s.about_tab = tabs[ti]
+        w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    }
+
+    // 10. UnsavedConfirm + Escape closes modal cleanly
+    s.modal = .UnsavedConfirm
+    s.pending_repo_switch = "__quit__"
+    w.invalidate()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, glintdiff.gui.draw, pure_on_noop)
+    assert s.modal is .None
+    w.invalidate()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+}
+
+// =============================================================================
+// 24. Headless GUI: Diff Split/Unified, Source+Blame+Find, Previews, Commit Inspector
+// =============================================================================
+
+test "GUI renders Diff Split/Unified, Source + Blame + Find bar, Markdown Preview, Image 4-mode Compare, and Commit Inspector under ui.Scene" {
+    let s = build_rich_gui_state()
+    let w = ui.Scene.open<glintdiff.model.Msg>(8192, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+
+    // 1. Diff Split + Side Panel tabs (Comments, AstSymbols, FileInfo) + Navigator modes
+    s.main_mode = .Diff
+    s.diff_layout = .Split
+    s.review_side_tab = .Comments
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    s.review_side_tab = .AstSymbols
+    s.nav_view_mode = .DirectoryTree
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    s.review_side_tab = .FileInfo
+    s.nav_view_mode = .FlatChurn
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 2. Diff Unified via 's' key shortcut
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 's' }, mods: ui.Mods {} }, glintdiff.gui.draw, pure_on_noop)
+    assert s.diff_layout is .Unified
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 3. Source + Blame Gutter + In-File Find bar
+    s.main_mode = .Source
+    s.blame_enabled = true
+    s.blame_lines = [
+        glintdiff.model.BlameLine { line_no: 1u64, commit_oid: "1234567890abcdef1234567890abcdef12345678", short_oid: "12345678", author: "Niklas", age_label: "2h ago", age_bucket: .Fresh, summary: "init struct", starts_run: true },
+        glintdiff.model.BlameLine { line_no: 2u64, commit_oid: "1234567890abcdef1234567890abcdef12345678", short_oid: "12345678", author: "Niklas", age_label: "2h ago", age_bucket: .Fresh, summary: "init struct", starts_run: false },
+        glintdiff.model.BlameLine { line_no: 3u64, short_oid: "working", author: "You (uncommitted)", age_label: "uncommitted", age_bucket: .Fresh, summary: "Working tree change", uncommitted: true, starts_run: true },
+    ]
+    let _ = glintdiff.state.reduce(mut s, .OpenInFileFind)
+    let _ = glintdiff.state.reduce(mut s, .SetFindQuery { query: "add" })
+    assert s.find_open && s.find_matches.len() >= 1u64
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 4. Markdown Preview (headings, alert, code, table, mermaid, quote, rule)
+    s.find_open = false
+    s.blame_enabled = false
+    s.selected_file_path = "README.md"
+    s.main_mode = .Preview
+    s.md_preview = glintdiff.preview.parse_markdown_preview(
+        "# GlintDiff\n\n> [!TIP]\n> Fast local reviews.\n\n> A quote\n\n---\n\n```rust\nlet x = 1;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n- Item one\n\n```mermaid\nflowchart LR\n    A --> B\n```\n",
+    )
+    assert s.md_preview.len() >= 8u64
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 5. Image 4-mode Compare (TwoUp, Swipe, OnionSkin, Difference)
+    s.selected_file_path = "assets/badge.png"
+    s.md_preview = []
+    let old_png = make_png_2x2((20u8, 40u8, 80u8, 255u8), (20u8, 40u8, 80u8, 255u8), (20u8, 40u8, 80u8, 255u8), (20u8, 40u8, 80u8, 255u8))
+    let new_png = make_png_2x2((20u8, 40u8, 80u8, 255u8), (240u8, 90u8, 60u8, 255u8), (20u8, 40u8, 80u8, 255u8), (60u8, 220u8, 140u8, 255u8))
+    s.image_preview = glintdiff.preview.build_image_preview("assets/badge.png", old_png.view_of(), new_png.view_of())
+    assert s.image_preview.has_old && s.image_preview.has_new && s.image_preview.diff_pixels == 2u64
+
+    let img_modes: [glintdiff.model.ImageCompareMode; 4] = [.TwoUp, .Swipe, .OnionSkin, .Difference]
+    for imi in 0u64..4u64 {
+        s.image_compare_mode = img_modes[imi]
+        w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    }
+
+    // 6. Commit Inspector & Repo View Navigator tabs (Files, Commits, Branches)
+    s.workspace_view = .Repo
+    s.main_mode = .CommitInspector
+    s.selected_commit = glintdiff.model.CommitDetail {
+        summary: s.commits[0u64].clone()
+        trailers: [
+            glintdiff.model.CommitTrailer { key: "Reviewed-by", value: "Alice <alice@glintdiff.dev>" },
+            glintdiff.model.CommitTrailer { key: "Fixes", value: "PROJ-142" },
+        ]
+        files: s.changed_files.clone()
+        is_merge: false
+    }
+    let rtabs: [glintdiff.model.RepoNavTab; 3] = [.Commits, .Branches, .Files]
+    for ri in 0u64..3u64 {
+        s.repo_nav_tab = rtabs[ri]
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    }
+    assert s.main_mode is .CommitInspector
+}
+
+// =============================================================================
+// 21. Upgraded UX Parity Tests (Tree Compaction, Fast Target Reload, AST Expand,
+//     Code Selection, Splitters, Animations/Labels/Views CRUD, 21 Themes, Modal Esc)
+// =============================================================================
+
+test "hierarchical build_file_tree compacts single-child folders, counts descendants, and honors collapse" {
+    let files: Vec<glintdiff.model.FileChangeStat> = [
+        glintdiff.model.FileChangeStat { path: "src/components/ui/button.rs", kind: .Modified },
+        glintdiff.model.FileChangeStat { path: "src/components/ui/dialog.rs", kind: .Added },
+        glintdiff.model.FileChangeStat { path: "README.md", kind: .Modified },
+    ]
+    let collapsed: Vec<str> = []
+    let rows = glintdiff.state.build_file_tree(files.view_of(), collapsed.view_of())
+    assert rows.len() == 4u64
+    // Compacted folder comes before root file
+    assert rows[0u64].is_dir && rows[0u64].label == "src/components/ui" && rows[0u64].dir_path == "src/components/ui"
+    assert rows[0u64].file_count == 2u64 && rows[0u64].has_changes
+    assert !rows[1u64].is_dir && rows[1u64].label == "button.rs" && rows[1u64].depth == 1u64
+    assert !rows[2u64].is_dir && rows[2u64].label == "dialog.rs" && rows[2u64].depth == 1u64
+    assert !rows[3u64].is_dir && rows[3u64].label == "README.md" && rows[3u64].depth == 0u64
+
+    // Collapsing compacted directory hides its 2 leaf files
+    let collapsed2: Vec<str> = ["src/components/ui"]
+    let rows2 = glintdiff.state.build_file_tree(files.view_of(), collapsed2.view_of())
+    assert rows2.len() == 2u64
+    assert rows2[0u64].is_dir && rows2[0u64].dir_path == "src/components/ui"
+    assert !rows2[1u64].is_dir && rows2[1u64].label == "README.md"
+}
+
+test "fast reload_diff_target_msg switches Branch+WT, CommittedOnly, and UncommittedOnly cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-fast-tgt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        init_test_repo(repo)?
+        write_test_file(repo, "a.rs", "fn a() {}\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "-m", "init"])
+        let _ = run_git_ok(repo, ["checkout", "-b", "feat/fast"])
+        write_test_file(repo, "a.rs", "fn a() { 1 }\n")?
+        let _ = run_git_ok(repo, ["add", "."])
+        let _ = run_git_ok(repo, ["commit", "-m", "commit change"])
+        write_test_file(repo, "b.rs", "fn b() {}\n")?
+
+        let s = glintdiff.state.initial_state(repo)
+        let _ = glintdiff.state.reduce(mut s, glintdiff.git_ops.load_repo_msg(repo, .BranchAndWorkingTree, "main"))
+        assert s.changed_files.len() == 2u64
+
+        // SetDiffTarget emits lightweight ReloadDiffTarget instead of LoadRepo
+        let effs = glintdiff.state.reduce(mut s, .SetDiffTarget { target: .CommittedOnly })
+        assert effs.len() == 1u64 && (effs[0u64] is .ReloadDiffTarget { .. })
+        let msg_com = glintdiff.git_ops.reload_diff_target_msg(
+            glintdiff.git_ops.RepoDiffCtx {
+                repo_root: s.repo_root.clone(),
+                git_common_dir: s.git_common_dir.clone(),
+                head_oid: s.head_oid.clone(),
+                merge_base_oid: s.merge_base_oid.clone(),
+                base_ref: s.base_ref.clone(),
+                session_id: s.session_id,
+            },
+            .CommittedOnly,
+        )
+        let _ = glintdiff.state.reduce(mut s, move msg_com)
+        assert s.changed_files.len() == 1u64 && s.changed_files[0u64].path == "a.rs"
+
+        let msg_unc = glintdiff.git_ops.reload_diff_target_msg(
+            glintdiff.git_ops.RepoDiffCtx {
+                repo_root: s.repo_root.clone(),
+                git_common_dir: s.git_common_dir.clone(),
+                head_oid: s.head_oid.clone(),
+                merge_base_oid: s.merge_base_oid.clone(),
+                base_ref: s.base_ref.clone(),
+                session_id: s.session_id,
+            },
+            .UncommittedOnly,
+        )
+        let _ = glintdiff.state.reduce(mut s, move msg_unc)
+        assert s.changed_files.len() == 1u64 && s.changed_files[0u64].path == "b.rs"
+    }
+}
+
+test "AST JumpToSymbol auto-expands context for hidden symbols and highlights exact landing line" {
+    let s = glintdiff.state.initial_state("/demo")
+    s.repo_open = true
+    s.selected_file_path = "src/lib.rs"
+    let old_lines = "fn top() {}\n// 2\n// 3\n// 4\n// 5\n// 6\n// 7\n// 8\n// 9\n// 10\nfn bot() { 1 }\n"
+    let new_lines = "fn top() {}\n// 2\n// 3\n// 4\n// 5\n// 6\n// 7\n// 8\n// 9\n// 10\nfn bot() { 2 }\n"
+    let empty_h: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    let fd = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput { path: "src/lib.rs", old_path: "", old_text: old_lines, new_text: new_lines },
+        glintdiff.model.DiffOptions { context_lines: 1u64 },
+        empty_h,
+        true,
+    )
+    s.current_diff = fd
+    s.symbols = [
+        glintdiff.model.AstSymbol { name: "top", kind: .Function, start_line: 1u64, end_line: 1u64, change: .Unchanged },
+        glintdiff.model.AstSymbol { name: "bot", kind: .Function, start_line: 11u64, end_line: 11u64, change: .Modified },
+    ]
+    // Jumping to `bot` (visible in hunk) sets exact landing line and pending scroll
+    let effs1 = glintdiff.state.reduce(mut s, .JumpToSymbol { index: 1u64 })
+    assert effs1.len() == 0u64
+    assert s.landing_line == 11u64 && s.pending_scroll_to_row >= 0i64 && s.focus_pane is .Main
+
+    // Jumping to `top` (outside 1-line context hunk!) auto-expands full context & emits LoadFileDiff
+    let effs2 = glintdiff.state.reduce(mut s, .JumpToSymbol { index: 0u64 })
+    assert s.diff_opts.expand_all_context
+    assert s.pending_jump_active && s.pending_jump_line == 1u64
+    assert effs2.len() == 1u64 && (effs2[0u64] is .LoadFileDiff { .. })
+}
+
+test "Split-locked code selection copies only selected side and falls back to cursor line" {
+    let s = glintdiff.state.initial_state("/demo")
+    s.repo_open = true
+    s.main_mode = .Diff
+    s.diff_layout = .Split
+    let empty_h: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    s.current_diff = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "a.rs", old_path: "",
+            old_text: "let old_a = 1;\nlet old_b = 2;\n",
+            new_text: "let new_a = 10;\nlet new_b = 20;\n",
+        },
+        glintdiff.model.DiffOptions {},
+        empty_h,
+        true,
+    )
+    // Row 0 is the Hunk #1 header; code lines live at flat rows 1 and 2
+    let _ = glintdiff.state.reduce(mut s, .StartCodeSelection { row: 1u64, col: 0u64, side: .New, extend: false })
+    let _ = glintdiff.state.reduce(mut s, .UpdateCodeSelection { row: 2u64, col: 15u64 })
+    let effs = glintdiff.state.reduce(mut s, .CopyCodeSelection)
+    assert effs.len() == 1u64
+    if effs[0u64] is .CopyText { text, .. } {
+        assert text.contains("new_a") && text.contains("new_b") && !text.contains("old_a")
+    } else {
+        assert false
+    }
+    // Clear selection -> CopyCodeSelection copies current cursor line cleanly
+    let _ = glintdiff.state.reduce(mut s, .ClearCodeSelection)
+    assert !s.code_sel.active
+    let effs2 = glintdiff.state.reduce(mut s, .CopyCodeSelection)
+    assert effs2.len() == 1u64 && (effs2[0u64] is .CopyText { .. })
+}
+
+test "draggable pane splitters clamp cleanly and double-click resets to defaults" {
+    let s = glintdiff.state.initial_state("/demo")
+    assert s.nav_width_pt == 290.0 && s.side_width_pt == 310.0
+    let _ = glintdiff.state.reduce(mut s, .StartNavSplitDrag)
+    let _ = glintdiff.state.reduce(mut s, .DragNavWidth { dx: 120.0 })
+    assert s.nav_width_pt == 410.0
+    let _ = glintdiff.state.reduce(mut s, .DragNavWidth { dx: 900.0 })
+    assert s.nav_width_pt == 560.0
+    let _ = glintdiff.state.reduce(mut s, .ResetNavWidth)
+    assert s.nav_width_pt == 290.0
+
+    let _ = glintdiff.state.reduce(mut s, .StartSideSplitDrag)
+    let _ = glintdiff.state.reduce(mut s, .DragSideWidth { dx: -80.0 })
+    assert s.side_width_pt == 390.0
+    let _ = glintdiff.state.reduce(mut s, .ResetSideWidth)
+    assert s.side_width_pt == 310.0
+}
+
+test "Settings Animations, Comment Labels CRUD, and Review Queue View Editor CRUD work end-to-end" {
+    let s = glintdiff.state.initial_state("/demo")
+    // Animations
+    let _ = glintdiff.state.reduce(mut s, .SetAnimationMode { mode: .Off })
+    assert s.settings.animations.mode is .Off
+    let _ = glintdiff.state.reduce(mut s, .SetAnimationSpeed { scale: 0.5 })
+    assert s.settings.animations.speed_scale == 0.5
+    let _ = glintdiff.state.reduce(mut s, .ToggleAnimSmoothScroll)
+    assert !s.settings.animations.smooth_scroll
+
+    // Comment Labels CRUD
+    let _ = glintdiff.state.reduce(mut s, .LabelDraftNameChanged { text: "security" })
+    let _ = glintdiff.state.reduce(mut s, .LabelDraftToggleBlocking)
+    let _ = glintdiff.state.reduce(mut s, .SubmitCustomLabel)
+    assert s.settings.custom_labels.len() == 1u64
+    assert s.settings.custom_labels[0u64].name == "security" && s.settings.custom_labels[0u64].blocks_default
+    let _ = glintdiff.state.reduce(mut s, .DeleteCustomLabel { name: "security" })
+    assert s.settings.custom_labels.len() == 0u64
+
+    // Review Queue View Editor CRUD (materializes 6 built-ins on first edit!)
+    let _ = glintdiff.state.reduce(mut s, .OpenQueueViewEditor)
+    assert s.modal is .Settings && s.settings_section is .ReviewQueue
+    let _ = glintdiff.state.reduce(mut s, .ViewDraftNameChanged { text: "Small Green" })
+    let _ = glintdiff.state.reduce(mut s, .ViewDraftQueryChanged { text: "review-requested:@me ci:passing" })
+    let _ = glintdiff.state.reduce(mut s, .SubmitQueueView)
+    assert s.settings.review_queue.views.len() == 7u64
+    assert s.settings.review_queue.views[6u64].name == "Small Green"
+    let _ = glintdiff.state.reduce(mut s, .MoveQueueView { idx: 6u64, delta: -1i64 })
+    assert s.settings.review_queue.views[5u64].name == "Small Green"
+    let _ = glintdiff.state.reduce(mut s, .DeleteQueueView { idx: 5u64 })
+    assert s.settings.review_queue.views.len() == 6u64
+    let _ = glintdiff.state.reduce(mut s, .RestoreBuiltinQueueViews)
+    assert s.settings.review_queue.views.len() == 0u64
+}
+
+test "all 21 built-in themes (Glass, Crystal, and Original Matte) resolve distinct palettes cleanly" {
+    let modes = glintdiff.model.ThemeMode.all()
+    assert modes.len() == 21u64
+    let glass_count: u64 = 0u64
+    let matte_count: u64 = 0u64
+    let crystal_count: u64 = 0u64
+    for m in modes {
+        let p = glintdiff.theme.resolve_palette(m, .Indigo)
+        assert p.is_light == m.is_light()
+        assert p.is_glass == m.is_glass()
+        if m.is_glass() { glass_count += 1u64 } else { matte_count += 1u64 }
+        if m.is_crystal() { crystal_count += 1u64 }
+    }
+    assert glass_count == 6u64 && crystal_count == 2u64 && matte_count == 15u64
+}
+
+test "GUI modal Escape closes ThemeStudio and Settings inside modal_scrim overlay" {
+    let s = glintdiff.state.initial_state("/demo")
+    let w = ui.Scene.open<glintdiff.model.Msg>(4096, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+
+    let _ = glintdiff.state.reduce(mut s, .OpenThemeStudio)
+    assert s.modal is .ThemeStudio
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, glintdiff.gui.draw, { mut st, move msg, move cmds =>
+        let _ = glintdiff.state.reduce(mut st, move msg)
+        move cmds
+    })
+    assert s.modal is .None
+
+    let _ = glintdiff.state.reduce(mut s, .OpenQueueViewEditor)
+    assert s.modal is .Settings && s.settings_section is .ReviewQueue
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, glintdiff.gui.draw, { mut st, move msg, move cmds =>
+        let _ = glintdiff.state.reduce(mut st, move msg)
+        move cmds
+    })
+    assert s.modal is .None
+}
+
+test "parse_inline_markdown handles bold, italic, code, strike, links, snake_case, and escapes" {
+    let runs = glintdiff.preview.parse_inline_markdown(
+        "Fix **negative subtotals** in `compute_volume_discount` (*urgent*), ~~old~~ [spec](https://example.com) \\*literal\\*",
+    )
+    let saw_bold = false
+    let saw_code = false
+    let saw_italic = false
+    let saw_strike = false
+    let saw_link = false
+    let saw_escape = false
+    for r in runs {
+        if r.bold && r.text == "negative subtotals" { saw_bold = true }
+        if r.code && r.text == "compute_volume_discount" { saw_code = true }
+        if r.italic && r.text == "urgent" { saw_italic = true }
+        if r.strike && r.text == "old" { saw_strike = true }
+        if r.link && r.text == "spec" && r.link_url == "https://example.com" { saw_link = true }
+        if !r.italic && r.text.contains("*literal*") { saw_escape = true }
+    }
+    assert saw_bold && saw_code && saw_italic && saw_strike && saw_link && saw_escape
+
+    // snake_case identifiers stay plain (no bogus italic from inner underscores)
+    let sc = glintdiff.preview.parse_inline_markdown("keep foo_bar_baz untouched")
+    assert sc.len() == 1u64 && !sc[0u64].italic && sc[0u64].text == "keep foo_bar_baz untouched"
+
+    // Nested bold + inline code
+    let nested = glintdiff.preview.parse_inline_markdown("**bold with `code` inside**")
+    assert nested.len() == 3u64
+    assert nested[0u64].bold && !nested[0u64].code && nested[0u64].text == "bold with "
+    assert nested[1u64].bold && nested[1u64].code && nested[1u64].text == "code"
+    assert nested[2u64].bold && !nested[2u64].code && nested[2u64].text == " inside"
+}
+
+test "Review Queue splitters clamp and reset widths cleanly" {
+    let s = glintdiff.state.initial_state("/demo")
+    assert s.rq_views_width_pt == 215.0f32
+    assert s.rq_detail_width_pt == 380.0f32
+
+    let _ = glintdiff.state.reduce(mut s, .StartRqViewsSplitDrag)
+    let _ = glintdiff.state.reduce(mut s, .DragRqViewsWidth { dx: 80.0f32 })
+    assert s.rq_views_width_pt == 295.0f32
+    let _ = glintdiff.state.reduce(mut s, .DragRqViewsWidth { dx: 400.0f32 })
+    assert s.rq_views_width_pt == 360.0f32
+    let _ = glintdiff.state.reduce(mut s, .DragRqViewsWidth { dx: -200.0f32 })
+    assert s.rq_views_width_pt == 160.0f32
+    let _ = glintdiff.state.reduce(mut s, .ResetRqViewsWidth)
+    assert s.rq_views_width_pt == 215.0f32
+
+    let _ = glintdiff.state.reduce(mut s, .StartRqDetailSplitDrag)
+    let _ = glintdiff.state.reduce(mut s, .DragRqDetailWidth { dx: -100.0f32 })
+    assert s.rq_detail_width_pt == 480.0f32
+    let _ = glintdiff.state.reduce(mut s, .DragRqDetailWidth { dx: -500.0f32 })
+    assert s.rq_detail_width_pt == 620.0f32
+    let _ = glintdiff.state.reduce(mut s, .DragRqDetailWidth { dx: 500.0f32 })
+    assert s.rq_detail_width_pt == 260.0f32
+    let _ = glintdiff.state.reduce(mut s, .ResetRqDetailWidth)
+    assert s.rq_detail_width_pt == 380.0f32
+}
+
+test "Comment label editor form opens only when adding or editing" {
+    let s = glintdiff.state.initial_state("/demo")
+    assert !s.label_form_open
+    let _ = glintdiff.state.reduce(mut s, .StartAddCustomLabel)
+    assert s.label_form_open && s.label_editing_name == ""
+    let _ = glintdiff.state.reduce(mut s, .CancelLabelEdit)
+    assert !s.label_form_open
+    let _ = glintdiff.state.reduce(mut s, .EditCustomLabel { name: "blocker" })
+    assert s.label_form_open && s.label_editing_name == "blocker"
+    let _ = glintdiff.state.reduce(mut s, .SubmitCustomLabel)
+    assert !s.label_form_open
+}
+
+test "strict GitHub alerts parse nested Markdown blocks and reject invalid or nested alerts" {
+    let md_src = "> [!NOTE]\n> Helpful info\n\n> [!TIP]\n> Try `glintdiff` with **bold**\n\n> [!IMPORTANT]\n> Check:\n> - item one\n> - item two\n\n> [!WARNING]\n> Watch out\n\n> [!CAUTION]\n> ```sh\n> git push --force\n> ```\n\n> [!DANGER]\n> Not one of the five\n\n> [!NOTE] not alone on its line\n> ordinary quote"
+    let blocks = glintdiff.preview.parse_markdown_preview(md_src)
+    let alerts: u64 = 0u64
+    let quotes: u64 = 0u64
+    for b in blocks {
+        if b.kind is .Alert {
+            alerts += 1u64
+            if b.alert_kind is .Important {
+                let inner = glintdiff.preview.parse_markdown_blocks_no_alerts(b.text)
+                let saw_list = false
+                for ib in inner {
+                    if ib.kind is .ListItem { saw_list = true }
+                }
+                assert saw_list
+            }
+            if b.alert_kind is .Caution {
+                let inner = glintdiff.preview.parse_markdown_blocks_no_alerts(b.text)
+                let saw_code = false
+                for ib in inner {
+                    if ib.kind is .Code { saw_code = true }
+                }
+                assert saw_code
+            }
+        } else if b.kind is .Quote {
+            quotes += 1u64
+        }
+    }
+    assert alerts == 5u64 && quotes == 2u64
+
+    // Nested alert stays a plain quote
+    let nested_alert = glintdiff.preview.parse_markdown_blocks_no_alerts("> [!NOTE]\n> stays quote")
+    assert nested_alert.len() == 1u64 && (nested_alert[0u64].kind is .Quote)
+}
+
+test "YAML front matter parses only for file previews and bare URLs autolink" {
+    let doc = "---\ntitle: Pricing\nowner: core\n---\n\nSee https://example.com/docs."
+    let file_blks = glintdiff.preview.parse_markdown_file_preview(doc)
+    assert file_blks.len() >= 2u64 && (file_blks[0u64].kind is .FrontMatter)
+    assert file_blks[0u64].code_lines.len() == 2u64
+
+    let pr_blks = glintdiff.preview.parse_markdown_preview(doc)
+    assert pr_blks.len() >= 1u64 && (pr_blks[0u64].kind is .Rule)
+
+    let runs = glintdiff.preview.parse_inline_markdown("See https://example.com/docs. And [spec](https://example.com/spec)")
+    let bare_found = false
+    let md_found = false
+    for r in runs {
+        if r.link && r.link_url == "https://example.com/docs" && r.text == "https://example.com/docs" {
+            bare_found = true
+        }
+        if r.link && r.link_url == "https://example.com/spec" && r.text == "spec" {
+            md_found = true
+        }
+    }
+    assert bare_found && md_found
+}
+
+test "Review Queue hover card tracks mouse, deduplicates on-demand enrichment, and merges details" {
+    let s = glintdiff.state.initial_state("/demo")
+    s.review_queue.rows = [
+        glintdiff.model.QueueRow {
+            host: "github.com"
+            repo_path: "acme/app"
+            number: 42u64
+            title: "Speed up diff"
+            author: "maya"
+            directly_requested: true
+            has_size: false
+            base_ref: ""
+            threads_known: false
+        }
+    ]
+    let effs1 = glintdiff.state.reduce(mut s, .QueueHoverRow { row_idx: 0i64, kind: 0u64, x: 320.0f32, y: 240.0f32 })
+    assert s.review_queue.hover_row_idx == 0i64 && s.review_queue.hover_x == 320.0f32 && s.review_queue.hover_y == 240.0f32
+    assert effs1.len() == 1u64 && (effs1[0u64] is .EnrichQueueRow)
+
+    // Second hover while in flight must NOT duplicate the request
+    let effs2 = glintdiff.state.reduce(mut s, .QueueHoverRow { row_idx: 0i64, kind: 0u64, x: 328.0f32, y: 244.0f32 })
+    assert effs2.len() == 0u64
+
+    let full = glintdiff.model.QueueRow {
+        host: "github.com"
+        repo_path: "acme/app"
+        number: 42u64
+        base_ref: "main"
+        head_ref: "perf/diff"
+        has_size: true
+        additions: 120u64
+        deletions: 30u64
+        changed_files: 4u64
+        threads_known: true
+        unresolved_threads: 2u64
+        total_threads: 5u64
+        body: "## Perf\nMuch faster"
+    }
+    let _ = glintdiff.state.reduce(mut s, .QueueRowEnriched { repo_path: "acme/app", number: 42u64, enriched: .Some(full), error: "" })
+    assert s.review_queue.rows[0u64].has_size && s.review_queue.rows[0u64].additions == 120u64
+    assert s.review_queue.rows[0u64].head_ref == "perf/diff"
+    assert s.review_queue.rows[0u64].directly_requested
+    assert s.review_queue.enriching_keys.len() == 0u64
+
+    let _ = glintdiff.state.reduce(mut s, .QueueHoverLeave { row_idx: 0i64 })
+    assert s.review_queue.hover_row_idx == -1i64
+}
+
+test "View Filter Editor toggles form, home view stepper, qualifier chips, and wheel scroll" {
+    let s = glintdiff.state.initial_state("/demo")
+    assert !s.view_form_open
+    let _ = glintdiff.state.reduce(mut s, .StartAddQueueView)
+    assert s.view_form_open
+    let _ = glintdiff.state.reduce(mut s, .ToggleViewDraftChip { term: "ci:passing" })
+    assert s.view_draft_query == "ci:passing"
+    let _ = glintdiff.state.reduce(mut s, .ToggleViewDraftChip { term: "threads:unresolved" })
+    assert s.view_draft_query == "ci:passing threads:unresolved"
+    let _ = glintdiff.state.reduce(mut s, .ToggleViewDraftChip { term: "ci:passing" })
+    assert s.view_draft_query == "threads:unresolved"
+    let _ = glintdiff.state.reduce(mut s, .CancelQueueViewEdit)
+    assert !s.view_form_open
+
+    let _ = glintdiff.state.reduce(mut s, .StepQueueHomeView { forward: true })
+    assert s.settings.review_queue.home_view != ""
+
+    let _ = glintdiff.state.reduce(mut s, .ToggleQueueFilterBuilder)
+    assert s.review_queue.filter_builder_open
+    let _ = glintdiff.state.reduce(mut s, .ToggleQueueFilterChip { term: "ci:failing" })
+    assert s.review_queue.filter_text == "ci:failing"
+
+    let we = glintdiff.state.reduce(mut s, .WheelScrollPane { pane: "nav", dy: 24.0f32, precise: true })
+    assert we.len() == 1u64 && (we[0u64] is .ScrollPaneBy)
+}
+
+test "GFM Markdown table parses alignments, unescapes pipes, and renders unified table in ui.Scene" {
+    let md = "| Code | Description | Count |\n| :--- | :---: | ---: |\n| `a_b` | Handles `a \\| b` and [docs](https://example.com) | 42 |\n| `c_d` | Short | 7 |"
+    let blocks = glintdiff.preview.parse_markdown_preview(md)
+    assert blocks.len() == 3u64
+    assert blocks[0u64].kind is .TableRow && blocks[0u64].level == 1u64
+    assert blocks[0u64].col_aligns.len() == 3u64
+    assert blocks[0u64].col_aligns[0u64] == 0u8
+    assert blocks[0u64].col_aligns[1u64] == 1u8
+    assert blocks[0u64].col_aligns[2u64] == 2u8
+    assert blocks[1u64].cells[1u64] == "Handles `a | b` and [docs](https://example.com)"
+
+    let s = glintdiff.state.initial_state("/demo")
+    s.show_start_page = false
+    s.main_mode = .Preview
+    s.selected_file_path = "docs/errors.md"
+    s.md_preview = move blocks
+    s.win_w_pt = 1280.0f32
+    let w = ui.Scene.open<glintdiff.model.Msg>(8192, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    assert s.md_preview.len() == 3u64
+}
+
+test "Markdown image parsing, inline image fallback, and safe repo path resolution" {
+    let md = "Intro with ![badge](a/b.png) inline.\n\n![NOC Wallboard](assets/gui-cockpit-dark.png \"title\")\n\n![Remote](https://example.com/pic.png)"
+    let blocks = glintdiff.preview.parse_markdown_preview(md)
+    assert blocks.len() == 3u64
+    assert blocks[0u64].kind is .Paragraph
+    assert blocks[1u64].kind is .Image && blocks[1u64].text == "NOC Wallboard" && blocks[1u64].lang == "assets/gui-cockpit-dark.png"
+    assert blocks[2u64].kind is .Image && blocks[2u64].lang == "https://example.com/pic.png"
+
+    let runs = glintdiff.preview.parse_inline_markdown("See ![logo](img/logo.png) here")
+    let saw_img_lbl = false
+    for r in runs {
+        assert r.text != "!"
+        if r.text.contains("[image: logo]") { saw_img_lbl = true }
+    }
+    assert saw_img_lbl
+
+    assert glintdiff.preview.resolve_repo_relative_path("chaos-gateway/README.md", "assets/gui.png") is .Some("chaos-gateway/assets/gui.png")
+    assert glintdiff.preview.resolve_repo_relative_path("docs/a/b.md", "../img.png?v=1#top") is .Some("docs/img.png")
+    assert glintdiff.preview.resolve_repo_relative_path("docs/a.md", "../../etc/passwd") is .None
+    assert glintdiff.preview.resolve_repo_relative_path("README.md", "https://example.com/a.png") is .None
+    assert glintdiff.preview.resolve_repo_relative_path("README.md", "/abs/a.png") is .None
+}
+
+test "commit LRU cache, stale reply coalescing, narrow side panel tabs, and extreme-variance Markdown table" {
+    let s = glintdiff.state.initial_state("/demo")
+    s.repo_open = true
+
+    // First open emits LoadCommitDetail and increments in_flight_ops once
+    let e1 = glintdiff.state.reduce(mut s, .OpenCommitInspector { oid: "aaa111" })
+    assert e1.len() == 1u64 && (e1[0u64] is .LoadCommitDetail { .. })
+    assert s.loading_commit_oid == "aaa111" && s.in_flight_ops == 1u64
+
+    // Rapid switch to bbb222 keeps in_flight_ops balanced at 1
+    let e2 = glintdiff.state.reduce(mut s, .OpenCommitInspector { oid: "bbb222" })
+    assert e2.len() == 1u64 && (e2[0u64] is .LoadCommitDetail { .. })
+    assert s.loading_commit_oid == "bbb222" && s.in_flight_ops == 1u64
+
+    // Stale reply for aaa111 caches it WITHOUT overwriting selected_commit or clearing loading_commit_oid
+    let det_a = glintdiff.model.CommitDetail {
+        summary: glintdiff.model.CommitSummary { oid: "aaa111", short_oid: "aaa111", subject: "First" }
+    }
+    let _ = glintdiff.state.reduce(mut s, .CommitDetailLoaded { detail: move det_a })
+    assert s.commit_cache.len() == 1u64
+    assert s.loading_commit_oid == "bbb222" && s.in_flight_ops == 1u64
+
+    // Matching reply for bbb222 updates selected_commit and decrements in_flight_ops to 0
+    let det_b = glintdiff.model.CommitDetail {
+        summary: glintdiff.model.CommitSummary { oid: "bbb222", short_oid: "bbb222", subject: "Second" }
+    }
+    let _ = glintdiff.state.reduce(mut s, .CommitDetailLoaded { detail: move det_b })
+    assert s.selected_commit.summary.oid == "bbb222"
+    assert s.loading_commit_oid == "" && s.in_flight_ops == 0u64
+    assert s.commit_cache.len() == 2u64
+
+    // Revisit aaa111 is an instant 0-effect cache hit
+    let e3 = glintdiff.state.reduce(mut s, .OpenCommitInspector { oid: "aaa111" })
+    assert e3.len() == 0u64 && s.selected_commit.summary.oid == "aaa111"
+
+    // Narrow 220pt right side panel & extreme-variance Markdown table render cleanly under ui.Scene
+    s.show_start_page = false
+    s.show_side = true
+    s.side_width_pt = 220.0
+    s.workspace_view = .Review
+    s.review_side_tab = .Comments
+    s.main_mode = .Preview
+    let long_note = "Very long explanatory cell ".repeat(18u64)
+    s.md_preview = glintdiff.preview.parse_markdown_preview(
+        "| Prefer | Avoid | Note |\n| --- | --- | --- |\n| `provide { std.sys.Clock.Fixed }` | `provide { std.sys.Clock = std.sys.Clock.Fixed }` | $long_note |\n| `std.sys.IoKind.BrokenPipe` | `IoKind.Other { code: std.os.EPIPE }` | Short note |",
+    )
+    let w = ui.Scene.open<glintdiff.model.Msg>(8192, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+}
+
+test "Source view arrow navigation, StartCodeSelection cursor sync, and invariant multi-line partial selection" {
+    let s = glintdiff.state.initial_state("/demo")
+    s.repo_open = true
+    s.show_start_page = false
+    s.focus_pane = .Navigator
+    s.settings.overview_rail = true
+    s.source_lines = [
+        glintdiff.model.SourceLine { line_no: 1u64, content: "fn first() {}" }
+        glintdiff.model.SourceLine { line_no: 2u64, content: "  - **24-bit Truecolor TUI**: Live KPI telemetry ribbon, Unicode RPS/p95" }
+        glintdiff.model.SourceLine { line_no: 3u64, content: "  - **Formal Verification & Testing**:" }
+        glintdiff.model.SourceLine { line_no: 4u64, content: "  - **Conformance (`Spec.conform`)**: Replays every reachable edge of the explored formal state space" }
+        glintdiff.model.SourceLine { line_no: 5u64, content: "  - **Mutation Gate (`verify.breaks`)**: Proves leak detection" }
+    ]
+
+    // Switching to Source mode focuses .Main so Arrow Up/Down works immediately
+    let _ = glintdiff.state.reduce(mut s, .SetMainMode { mode: .Source })
+    assert s.focus_pane is .Main
+
+    // Arrow Down / Up moves cursor_row & cursor_line and requests gentle ensure-visible scroll
+    let _ = glintdiff.state.reduce(mut s, .MoveCursor { delta: 1i64 })
+    assert s.cursor_row == 1u64 && s.cursor_line == 2u64
+    assert s.pending_scroll_to_row == 1i64 && s.pending_scroll_ensure
+    let _ = glintdiff.state.reduce(mut s, .MoveCursor { delta: 2i64 })
+    assert s.cursor_row == 3u64 && s.cursor_line == 4u64
+    let _ = glintdiff.state.reduce(mut s, .MoveCursor { delta: -1i64 })
+    assert s.cursor_row == 2u64 && s.cursor_line == 3u64
+
+    // StartCodeSelection focuses .Main and updates cursor_row & cursor_line
+    s.focus_pane = .Navigator
+    let _ = glintdiff.state.reduce(mut s, .StartCodeSelection { row: 1u64, col: 25u64, side: .New, extend: false })
+    assert s.focus_pane is .Main
+    assert s.cursor_row == 1u64 && s.cursor_line == 2u64 && s.code_sel.active
+    let _ = glintdiff.state.reduce(mut s, .UpdateCodeSelection { row: 3u64, col: 52u64 })
+    assert s.cursor_row == 3u64 && s.cursor_line == 4u64
+
+    // Render multi-line partial selection (exact repro pattern of user screenshot) with overview_rail enabled
+    let w = ui.Scene.open<glintdiff.model.Msg>(8192, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // Keyboard MoveCursor exits active drag selection cleanly
+    let _ = glintdiff.state.reduce(mut s, .MoveCursor { delta: 1i64 })
+    assert !s.code_sel.active && s.cursor_row == 4u64 && s.cursor_line == 5u64
+}
+
+test "horizontal code scrolling, draw_hscrollbar, and macOS overlay ScrollMetrics stability" {
+    let s = glintdiff.state.initial_state("/demo")
+    s.repo_open = true
+    s.show_start_page = false
+    s.settings.overview_rail = true
+    let long_line = "let very_long_identifier = some_function_call(alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda, mu, nu, xi, omicron, pi, rho, sigma, tau, upsilon, phi, chi, psi, omega);"
+    let diff = glintdiff.model.FileDiff {
+        path: "src/long.blood"
+        hunks: [
+            glintdiff.model.DiffHunk {
+                index: 0u64
+                old_start: 1u64
+                old_count: 1u64
+                new_start: 1u64
+                new_count: 1u64
+                header: "@@ -1,1 +1,1 @@"
+                lines: [glintdiff.model.DiffLine { kind: .Context, old_line: 1u64, new_line: 1u64, content: long_line.clone() }]
+                side_by_side: [
+                    glintdiff.model.SideBySideRow {
+                        has_left: true
+                        left: glintdiff.model.DiffLine { kind: .Context, old_line: 1u64, new_line: 1u64, content: long_line.clone() }
+                        has_right: true
+                        right: glintdiff.model.DiffLine { kind: .Context, old_line: 1u64, new_line: 1u64, content: long_line.clone() }
+                    }
+                ]
+            }
+        ]
+    }
+    let src_lines: Vec<glintdiff.model.SourceLine> = [glintdiff.model.SourceLine { line_no: 1u64, content: long_line.clone() }]
+    let _ = glintdiff.state.reduce(mut s, .FileDiffLoaded {
+        diff,
+        source_lines: src_lines,
+        symbols: [],
+        overview: glintdiff.model.OverviewMarks {},
+        dossier: glintdiff.model.FileDossier {},
+        md_preview: [],
+        md_images: [],
+        image_preview: glintdiff.model.ImagePreviewData {},
+    })
+    let _ = glintdiff.state.reduce(mut s, .SetMainMode { mode: .Source })
+    assert s.max_code_cols == long_line.len()
+
+    // Seed horizontal scroll range and verify clamping
+    s.main_h_scroll = glintdiff.model.ScrollMetrics { y: 0.0, viewport_h: 480.0, max_y: 600.0, visible_until_ns: 0u64, show_thumb: true }
+    let _ = glintdiff.state.reduce(mut s, .ScrollCodeHBy { dx: 180.0 })
+    assert (s.main_h_scroll.y - 180.0).abs() < 0.5 && s.main_h_scroll.show_thumb
+    let _ = glintdiff.state.reduce(mut s, .ScrollCodeHBy { dx: 9999.0 })
+    assert (s.main_h_scroll.y - 600.0).abs() < 0.5
+    let _ = glintdiff.state.reduce(mut s, .ScrollCodeHToRatio { ratio: 0.25 })
+    assert (s.main_h_scroll.y - 150.0).abs() < 0.5
+    let _ = glintdiff.state.reduce(mut s, .ScrollCodeHToRatio { ratio: -1.0 })
+    assert s.main_h_scroll.y == 0.0
+
+    // Render horizontally scrolled Source + Diff with both show_thumb true and false
+    s.main_h_scroll.y = 140.0
+    s.main_h_scroll.show_thumb = true
+    s.main_scroll = glintdiff.model.ScrollMetrics { y: 0.0, viewport_h: 400.0, max_y: 800.0, visible_until_ns: 0u64, show_thumb: true }
+    let _ = glintdiff.state.reduce(mut s, .StartCodeSelection { row: 0u64, col: 30u64, side: .New, extend: false })
+    let _ = glintdiff.state.reduce(mut s, .UpdateCodeSelection { row: 0u64, col: 55u64 })
+    let w = ui.Scene.open<glintdiff.model.Msg>(8192, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    s.main_h_scroll.show_thumb = false
+    s.main_scroll.show_thumb = false
+    let _ = glintdiff.state.reduce(mut s, .SetMainMode { mode: .Diff })
+    assert s.max_code_cols == long_line.len()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+}
+
+test "multi-hunk Split Diff selection uses pure row indices, Unicode char columns, and exact CopyCodeSelection" {
+    let s = glintdiff.state.initial_state("/demo")
+    s.repo_open = true
+    s.show_start_page = false
+    s.diff_layout = .Split
+    let uni_line = "├── glintdiff/  # Liquid-Glass studio"
+    let diff = glintdiff.model.FileDiff {
+        path: "README.md"
+        hunks: [
+            glintdiff.model.DiffHunk {
+                index: 0u64
+                old_start: 1u64
+                old_count: 2u64
+                new_start: 1u64
+                new_count: 2u64
+                header: "@@ -1,2 +1,2 @@"
+                lines: [
+                    glintdiff.model.DiffLine { kind: .Context, old_line: 1u64, new_line: 1u64, content: "line A" }
+                    glintdiff.model.DiffLine { kind: .Context, old_line: 2u64, new_line: 2u64, content: "line B" }
+                ]
+                side_by_side: [
+                    glintdiff.model.SideBySideRow {
+                        has_left: true
+                        left: glintdiff.model.DiffLine { kind: .Context, old_line: 1u64, new_line: 1u64, content: "line A" }
+                        has_right: true
+                        right: glintdiff.model.DiffLine { kind: .Context, old_line: 1u64, new_line: 1u64, content: "line A" }
+                    }
+                    glintdiff.model.SideBySideRow {
+                        has_left: true
+                        left: glintdiff.model.DiffLine { kind: .Context, old_line: 2u64, new_line: 2u64, content: "line B" }
+                        has_right: true
+                        right: glintdiff.model.DiffLine { kind: .Context, old_line: 2u64, new_line: 2u64, content: "line B" }
+                    }
+                ]
+            }
+            glintdiff.model.DiffHunk {
+                index: 1u64
+                old_start: 10u64
+                old_count: 1u64
+                new_start: 10u64
+                new_count: 1u64
+                header: "@@ -10,1 +10,1 @@"
+                lines: [
+                    glintdiff.model.DiffLine { kind: .Added, old_line: 0u64, new_line: 10u64, content: uni_line.clone() }
+                ]
+                side_by_side: [
+                    glintdiff.model.SideBySideRow {
+                        has_left: false
+                        has_right: true
+                        right: glintdiff.model.DiffLine { kind: .Added, old_line: 0u64, new_line: 10u64, content: uni_line.clone() }
+                    }
+                ]
+            }
+        ]
+    }
+    let _ = glintdiff.state.reduce(mut s, .FileDiffLoaded {
+        diff,
+        source_lines: [],
+        symbols: [],
+        overview: glintdiff.model.OverviewMarks {},
+        dossier: glintdiff.model.FileDossier {},
+        md_preview: [],
+        md_images: [],
+        image_preview: glintdiff.model.ImagePreviewData {},
+    })
+    let _ = glintdiff.state.reduce(mut s, .SetMainMode { mode: .Diff })
+
+    // Hunk 0 header=0, lineA=1, lineB=2, Hunk 1 header=3, uni_line=4
+    let _ = glintdiff.state.reduce(mut s, .StartCodeSelection { row: 4u64, col: 4u64, side: .New, extend: false })
+    let _ = glintdiff.state.reduce(mut s, .UpdateCodeSelection { row: 4u64, col: 13u64 })
+    let effs = glintdiff.state.reduce(mut s, .CopyCodeSelection)
+    assert effs.len() == 1u64
+    match effs[0u64] {
+        .CopyText { text, .. } => assert text == "glintdiff"
+        _ => assert false
+    }
+
+    // Render multi-hunk Split Diff with active Unicode selection under ui.Scene
+    let w = ui.Scene.open<glintdiff.model.Msg>(8192, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+}
+
+test "activating Left Navigator and Right Side Panel controls updates focus_pane while respecting visibility" {
+    let s = glintdiff.state.initial_state("/demo")
+    s.repo_open = true
+    s.show_nav = true
+    s.show_side = true
+    s.focus_pane = .Main
+
+    // Left pane actions focus .Navigator when visible
+    let _ = glintdiff.state.reduce(mut s, .SelectFile { path: "src/main.blood" })
+    assert s.focus_pane is .Navigator
+    s.focus_pane = .Main
+    let _ = glintdiff.state.reduce(mut s, .ToggleDirCollapse { dir: "src" })
+    assert s.focus_pane is .Navigator
+    s.focus_pane = .Main
+    let _ = glintdiff.state.reduce(mut s, .SetNavScope { scope: .AllFiles })
+    assert s.focus_pane is .Navigator
+    s.focus_pane = .Main
+    let _ = glintdiff.state.reduce(mut s, .SetRepoNavTab { tab: .Commits })
+    assert s.focus_pane is .Navigator
+
+    // Hidden Navigator never steals focus
+    s.show_nav = false
+    s.focus_pane = .Main
+    let _ = glintdiff.state.reduce(mut s, .SelectFile { path: "src/other.blood" })
+    assert s.focus_pane is .Main
+    s.show_nav = true
+
+    // Right pane actions focus .SidePanel
+    let _ = glintdiff.state.reduce(mut s, .SetSideTab { tab: .AstSymbols })
+    assert s.focus_pane is .SidePanel
+    s.focus_pane = .Navigator
+    let _ = glintdiff.state.reduce(mut s, .CycleSideTab { forward: true })
+    assert s.focus_pane is .SidePanel
+    s.focus_pane = .Main
+    let _ = glintdiff.state.reduce(mut s, .SetSymbolFilter { query: "foo" })
+    assert s.focus_pane is .SidePanel
+    s.focus_pane = .Main
+    let _ = glintdiff.state.reduce(mut s, .SetCommentFilter { filter: .Mine })
+    assert s.focus_pane is .SidePanel
+
+    // Clicking code / entering Source focuses .Main back
+    let _ = glintdiff.state.reduce(mut s, .SetMainMode { mode: .Source })
+    assert s.focus_pane is .Main
+    s.focus_pane = .SidePanel
+    let _ = glintdiff.state.reduce(mut s, .StartCodeSelection { row: 0u64, col: 0u64, side: .New, extend: false })
+    assert s.focus_pane is .Main
+}
+
+test "horizontal wheel event on src_body_row and diff_body_row dispatches ScrollCodeHBy" {
+    let s = glintdiff.state.initial_state("/demo")
+    s.repo_open = true
+    s.show_start_page = false
+    s.show_side = false
+    s.main_pane_w_pt = 900.0
+    s.selected_file_path = "src/long.blood"
+    let long_line = "let very_long_identifier = some_function_call(alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda, mu, nu, xi, omicron, pi, rho, sigma, tau, upsilon, phi, chi, psi, omega);"
+    s.diff_layout = .Split
+    let diff = glintdiff.model.FileDiff {
+        path: "src/long.blood"
+        hunks: [
+            glintdiff.model.DiffHunk {
+                index: 0u64
+                old_start: 1u64
+                old_count: 1u64
+                new_start: 1u64
+                new_count: 1u64
+                header: "@@ -1,1 +1,1 @@"
+                lines: [glintdiff.model.DiffLine { kind: .Context, old_line: 1u64, new_line: 1u64, content: long_line.clone() }]
+                side_by_side: [
+                    glintdiff.model.SideBySideRow {
+                        has_left: true
+                        left: glintdiff.model.DiffLine { kind: .Context, old_line: 1u64, new_line: 1u64, content: long_line.clone() }
+                        has_right: true
+                        right: glintdiff.model.DiffLine { kind: .Context, old_line: 1u64, new_line: 1u64, content: long_line.clone() }
+                    }
+                ]
+            }
+        ]
+    }
+    let src_lines: Vec<glintdiff.model.SourceLine> = [glintdiff.model.SourceLine { line_no: 1u64, content: long_line.clone() }]
+    let _ = glintdiff.state.reduce(mut s, .FileDiffLoaded {
+        diff,
+        source_lines: src_lines,
+        symbols: [],
+        overview: glintdiff.model.OverviewMarks {},
+        dossier: glintdiff.model.FileDossier {},
+        md_preview: [],
+        md_images: [],
+        image_preview: glintdiff.model.ImagePreviewData {},
+    })
+    s.main_h_scroll = glintdiff.model.ScrollMetrics { y: 0.0, viewport_h: 400.0, max_y: 600.0, visible_until_ns: 0u64, show_thumb: true }
+    let w = ui.Scene.open<glintdiff.model.Msg>(8192, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    // Source view horizontal wheel
+    let _ = glintdiff.state.reduce(mut s, .SetMainMode { mode: .Source })
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    let src_row_id = ui.key("window_stack").child("root").child("workspace_pad").child("workspace_3pane").child("main_pane").child("src_body_row")
+    if w.rect_of(src_row_id) is .Some(r) {
+        w.input_with(
+            mut s,
+            .Wheel { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5, dy: 0.0, dx: 120.0, phase: .Changed, momentum_phase: .None, precise: true },
+            glintdiff.gui.draw,
+            { mut st, move msg, move cmds =>
+                let _ = glintdiff.state.reduce(mut st, move msg)
+                move cmds
+            },
+        )
+    }
+    assert (s.main_h_scroll.y - 120.0).abs() < 1.0
+
+    // Split Diff horizontal wheel
+    let _ = glintdiff.state.reduce(mut s, .SetMainMode { mode: .Diff })
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    let diff_row_id = ui.key("window_stack").child("root").child("workspace_pad").child("workspace_3pane").child("main_pane").child("diff_body_row")
+    if w.rect_of(diff_row_id) is .Some(r) {
+        w.input_with(
+            mut s,
+            .Wheel { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5, dy: 0.0, dx: 90.0, phase: .Changed, momentum_phase: .None, precise: true },
+            glintdiff.gui.draw,
+            { mut st, move msg, move cmds =>
+                let _ = glintdiff.state.reduce(mut st, move msg)
+                move cmds
+            },
+        )
+    }
+    assert (s.main_h_scroll.y - 90.0).abs() < 1.0
+}

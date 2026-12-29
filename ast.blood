@@ -1,0 +1,2144 @@
+namespace glintdiff.ast
+
+// =============================================================================
+// Low-level ASCII / UTF-8 Safe String Helpers
+// =============================================================================
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    is_ascii_upper(b) || is_ascii_lower(b)
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn to_lower_byte(b: u8) -> u8 {
+    if is_ascii_upper(b) { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        buf.push_byte(to_lower_byte(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn safe_slice(s: str, from: u64, to: u64) -> str {
+    let n = s.len()
+    let a = if from > n { n } else { s.floor_char_boundary(from) }
+    let b = if to > n { n } else { s.floor_char_boundary(to) }
+    if b <= a {
+        return ""
+    }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+priv fn cap_signature(s: str, max_bytes: u64) -> str {
+    let t = s.trim()
+    if t.len() <= max_bytes {
+        return t
+    }
+    let cut = t.floor_char_boundary(max_bytes)
+    let v: view str = t[0..cut]
+    "${v.to_owned()}…"
+}
+
+priv fn leading_indent_cols(line: str) -> u64 {
+    let cols: u64 = 0
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == ' ' {
+            cols += 1
+        } else if b == '\t' {
+            cols += 4
+        } else {
+            break
+        }
+    }
+    cols
+}
+
+priv fn strip_line_comment(line: str, hash_comment: bool) -> str {
+    let n = line.len()
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if (in_double || in_single) && b == '\\' {
+            escaped = true
+            i += 1
+            continue
+        }
+        if !in_single && b == '"' {
+            in_double = !in_double
+            i += 1
+            continue
+        }
+        if !in_double && b == '\'' {
+            in_single = !in_single
+            i += 1
+            continue
+        }
+        if !in_double && !in_single {
+            if hash_comment && b == '#' {
+                return safe_slice(line, 0, i)
+            }
+            if !hash_comment && b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+                return safe_slice(line, 0, i)
+            }
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn read_ident_at(s: str, start: u64) -> (str, u64) {
+    let n = s.len()
+    let i = start
+    while i < n && is_space(s.byte(i)) {
+        i += 1
+    }
+    if i >= n || !is_ident_start(s.byte(i)) {
+        return ("", i)
+    }
+    let begin = i
+    i += 1
+    while i < n && is_ident_char(s.byte(i)) {
+        i += 1
+    }
+    (safe_slice(s, begin, i), i)
+}
+
+priv fn skip_spaces(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n && is_space(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_balanced(s: str, start: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = s.len()
+    let i = skip_spaces(s, start)
+    if i >= n || s.byte(i) != open_ch {
+        return start
+    }
+    let depth: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == open_ch {
+            depth += 1
+        } else if b == close_ch {
+            if depth > 0 {
+                depth -= 1
+            }
+            if depth == 0 {
+                return i + 1
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn starts_with_word(s: str, word: str) -> bool {
+    if !s.starts_with(word) {
+        return false
+    }
+    let wl = word.len()
+    if s.len() == wl {
+        return true
+    }
+    !is_ident_char(s.byte(wl))
+}
+
+priv fn strip_leading_word(s: str, word: str) -> Option<str> {
+    if !starts_with_word(s, word) {
+        return .None
+    }
+    let rest = safe_slice(s, word.len(), s.len()).trim_start()
+    .Some(move rest)
+}
+
+priv fn is_control_keyword(w: str) -> bool {
+    w == "if" || w == "else" || w == "for" || w == "while" || w == "loop"
+        || w == "match" || w == "switch" || w == "case" || w == "return"
+        || w == "catch" || w == "try" || w == "throw" || w == "new"
+        || w == "sizeof" || w == "typeof" || w == "delete" || w == "await"
+        || w == "yield" || w == "break" || w == "continue" || w == "defer"
+        || w == "errdefer" || w == "provide" || w == "with" || w == "assert"
+        || w == "fail" || w == "not" || w == "and" || w == "or"
+        || w == "do" || w == "until" || w == "unless" || w == "begin"
+}
+
+priv fn is_decl_or_common_keyword(w: str) -> bool {
+    is_control_keyword(w) || w == "fn" || w == "pub" || w == "priv"
+        || w == "let" || w == "mut" || w == "move" || w == "const"
+        || w == "static" || w == "struct" || w == "enum" || w == "trait"
+        || w == "impl" || w == "type" || w == "mod" || w == "use"
+        || w == "import" || w == "export" || w == "default" || w == "from"
+        || w == "class" || w == "interface" || w == "def" || w == "func"
+        || w == "function" || w == "var" || w == "async" || w == "unsafe"
+        || w == "extern" || w == "public" || w == "private" || w == "protected"
+        || w == "override" || w == "virtual" || w == "abstract" || w == "final"
+        || w == "readonly" || w == "sealed" || w == "inline" || w == "in"
+        || w == "is" || w == "as" || w == "where" || w == "needs"
+        || w == "fails" || w == "requires" || w == "ensures" || w == "self"
+        || w == "Self" || w == "this" || w == "super" || w == "true"
+        || w == "false" || w == "null" || w == "nil" || w == "None"
+        || w == "Some" || w == "Ok" || w == "Err" || w == "void"
+        || w == "int" || w == "bool" || w == "str" || w == "u8" || w == "u16"
+        || w == "u32" || w == "u64" || w == "i8" || w == "i16" || w == "i32"
+        || w == "i64" || w == "f32" || w == "f64" || w == "usize" || w == "isize"
+        || w == "char" || w == "byte" || w == "string" || w == "number"
+        || w == "any" || w == "unknown" || w == "never" || w == "namespace"
+        || w == "package" || w == "service" || w == "layer" || w == "linear"
+        || w == "shareable" || w == "view" || w == "end" || w == "then"
+        || w == "fi" || w == "done" || w == "local" || w == "elif"
+}
+
+// =============================================================================
+// 1. Language Family Grouping
+// =============================================================================
+
+/// Groups file paths into canonical language families for AST parsing and navigation.
+pub fn language_family(path: str) -> str {
+    let n = path.len()
+    let slash: u64 = 0
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            slash = i + 1
+        }
+    }
+    let dot: u64 = n
+    let i = n
+    while i > slash {
+        i -= 1
+        if path.byte(i) == '.' {
+            dot = i
+            break
+        }
+    }
+    if dot >= n || dot + 1 >= n {
+        return "plain"
+    }
+    let ext = ascii_lower(safe_slice(path, dot + 1, n))
+    if ext == "rs" { return "rust" }
+    if ext == "blood" { return "blood" }
+    if ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx"
+        || ext == "mjs" || ext == "cjs" || ext == "mts" || ext == "cts" {
+        return "ts"
+    }
+    if ext == "py" || ext == "pyi" || ext == "pyw" { return "python" }
+    if ext == "go" { return "go" }
+    if ext == "c" || ext == "h" || ext == "cpp" || ext == "cc" || ext == "cxx"
+        || ext == "hpp" || ext == "hh" || ext == "hxx" {
+        return "c"
+    }
+    if ext == "java" { return "java" }
+    if ext == "cs" { return "csharp" }
+    if ext == "rb" || ext == "rake" || ext == "gemspec" { return "ruby" }
+    if ext == "sh" || ext == "bash" || ext == "zsh" { return "bash" }
+    ext
+}
+
+// =============================================================================
+// 2. Brace / Indent-Aware AST Symbol Extractor
+// =============================================================================
+
+priv struct ParsedDecl {
+    name: str = ""
+    explicit_container: str = ""
+    kind: glintdiff.model.SymbolKind = .Function
+    is_scope_container: bool = false
+    expects_block: bool = true
+}
+
+priv struct BraceScope {
+    sym_index: u64 = 0
+    name: str = ""
+    open_depth: u64 = 0
+    is_container: bool = false
+    has_opened: bool = false
+}
+
+priv struct IndentScope {
+    sym_index: u64 = 0
+    name: str = ""
+    indent_cols: u64 = 0
+    is_container: bool = false
+}
+
+priv struct RubyScope {
+    sym_index: u64 = 0
+    name: str = ""
+    is_symbol: bool = false
+    is_container: bool = false
+}
+
+priv fn count_braces_in_line(line: str, block_comment_start: bool, allow_block_comment: bool) -> (u64, u64, bool) {
+    let opens: u64 = 0
+    let closes: u64 = 0
+    let in_block_comment = block_comment_start
+    let n = line.len()
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if in_block_comment {
+            if b == '*' && i + 1 < n && line.byte(i + 1) == '/' {
+                in_block_comment = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if (in_double || in_single) && b == '\\' {
+            escaped = true
+            i += 1
+            continue
+        }
+        if !in_single && b == '"' {
+            in_double = !in_double
+            i += 1
+            continue
+        }
+        if !in_double && b == '\'' {
+            in_single = !in_single
+            i += 1
+            continue
+        }
+        if !in_double && !in_single {
+            if b == '/' && i + 1 < n {
+                let nb = line.byte(i + 1)
+                if nb == '/' {
+                    break
+                }
+                if allow_block_comment && nb == '*' {
+                    in_block_comment = true
+                    i += 2
+                    continue
+                }
+            }
+            if b == '{' {
+                opens += 1
+            } else if b == '}' {
+                closes += 1
+            }
+        }
+        i += 1
+    }
+    (opens, closes, in_block_comment)
+}
+
+priv fn current_container_from_braces(stack: [BraceScope]) -> (str, u64) {
+    let container = ""
+    let depth: u64 = 0
+    for sc in stack {
+        if sc.is_container {
+            container = sc.name.clone()
+            depth += 1
+        }
+    }
+    let clamped = if depth > 4 { 4u64 } else { depth }
+    (move container, clamped)
+}
+
+priv fn extract_impl_target(rest: str) -> str {
+    let i: u64 = 0
+    if rest.starts_with("<") {
+        i = skip_balanced(rest, 0, '<', '>')
+    }
+    let tail = safe_slice(rest, i, rest.len()).trim()
+    let cut = tail.len()
+    for k in 0u64..tail.len() {
+        if tail.byte(k) == '{' {
+            cut = k
+            break
+        }
+    }
+    let header = safe_slice(tail, 0, cut).trim()
+    if (try header.find(" where ")).ok() is .Some(wpos) {
+        header = safe_slice(header, 0, wpos).trim()
+    }
+    header
+}
+
+priv fn parse_blood_decl(trimmed: str, in_container: bool) -> Option<ParsedDecl> {
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("@") {
+        return .None
+    }
+    // test "name" { ... }
+    if strip_leading_word(trimmed, "test") is .Some(rest) {
+        if rest.starts_with("\"") {
+            let end_q: u64 = 1
+            while end_q < rest.len() {
+                let b = rest.byte(end_q)
+                if b == '\\' && end_q + 1 < rest.len() {
+                    end_q += 2
+                    continue
+                }
+                if b == '"' {
+                    break
+                }
+                end_q += 1
+            }
+            let tname = safe_slice(rest, 1, end_q)
+            if !tname.is_empty() {
+                return .Some(ParsedDecl {
+                    name: move tname
+                    kind: .Test
+                    is_scope_container: false
+                    expects_block: true
+                })
+            }
+        }
+        let (ident, _) = read_ident_at(rest, 0)
+        if !ident.is_empty() {
+            return .Some(ParsedDecl {
+                name: move ident
+                kind: .Test
+                is_scope_container: false
+                expects_block: true
+            })
+        }
+        return .None
+    }
+
+    // Strip Blood modifiers
+    let s = trimmed.clone()
+    let progressed = true
+    while progressed {
+        progressed = false
+        if strip_leading_word(s, "pub") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "priv") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "linear") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "shareable") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "extern") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "async") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "unsafe") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        }
+    }
+
+    if strip_leading_word(s, "fn") is .Some(rest) {
+        let (first, pos) = read_ident_at(rest, 0)
+        if first.is_empty() {
+            return .None
+        }
+        let last_seg = first
+        let prev_segs = ""
+        let cur = pos
+        while cur < rest.len() && rest.byte(cur) == '.' {
+            let (seg, next_pos) = read_ident_at(rest, cur + 1)
+            if seg.is_empty() {
+                break
+            }
+            if prev_segs.is_empty() {
+                prev_segs = last_seg.clone()
+            } else {
+                prev_segs.push(".")
+                prev_segs.push(last_seg)
+            }
+            last_seg = move seg
+            cur = next_pos
+        }
+        let kind: glintdiff.model.SymbolKind = if !prev_segs.is_empty() || in_container {
+            .Method
+        } else {
+            .Function
+        }
+        let has_brace = trimmed.contains("{")
+        let expects_block = has_brace || !trimmed.contains("=")
+        return .Some(ParsedDecl {
+            name: move last_seg
+            explicit_container: move prev_segs
+            kind
+            is_scope_container: false
+            expects_block
+        })
+    }
+    if strip_leading_word(s, "struct") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Struct, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "enum") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Enum, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "trait") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Trait, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "service") is .Some(rest) {
+        let (name, pos) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        let full = name
+        let cur = pos
+        while cur < rest.len() && rest.byte(cur) == '.' {
+            let (seg, np) = read_ident_at(rest, cur + 1)
+            if seg.is_empty() { break }
+            full.push(".")
+            full.push(seg)
+            cur = np
+        }
+        return .Some(ParsedDecl { name: move full, kind: .Interface, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "layer") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Impl, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "const") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Const, is_scope_container: false, expects_block: false })
+    }
+    if strip_leading_word(s, "type") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .TypeAlias, is_scope_container: false, expects_block: false })
+    }
+    if strip_leading_word(s, "impl") is .Some(rest) {
+        let target = extract_impl_target(rest)
+        if target.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move target, kind: .Impl, is_scope_container: true, expects_block: true })
+    }
+    .None
+}
+
+priv fn parse_rust_decl(trimmed: str, in_container: bool, pending_test: bool) -> Option<ParsedDecl> {
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#") {
+        return .None
+    }
+    let s = trimmed.clone()
+    if starts_with_word(s, "pub") {
+        let after = safe_slice(s, 3, s.len())
+        let p = skip_spaces(after, 0)
+        if p < after.len() && after.byte(p) == '(' {
+            let after_paren = skip_balanced(after, p, '(', ')')
+            s = safe_slice(after, after_paren, after.len()).trim_start()
+        } else {
+            s = after.trim_start()
+        }
+    }
+    let progressed = true
+    while progressed {
+        progressed = false
+        if strip_leading_word(s, "default") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "async") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "unsafe") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "const") is .Some(r) {
+            if starts_with_word(r, "fn") || starts_with_word(r, "unsafe") {
+                s = r.clone()
+                progressed = true
+            }
+        } else if strip_leading_word(s, "extern") is .Some(r) {
+            let r2 = r.trim_start()
+            if r2.starts_with("\"") {
+                let q: u64 = 1
+                while q < r2.len() && r2.byte(q) != '"' {
+                    q += 1
+                }
+                s = safe_slice(r2, q + 1, r2.len()).trim_start()
+            } else {
+                s = move r2
+            }
+            progressed = true
+        }
+    }
+
+    if strip_leading_word(s, "fn") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        let kind: glintdiff.model.SymbolKind = if pending_test {
+            .Test
+        } else if in_container {
+            .Method
+        } else {
+            .Function
+        }
+        return .Some(ParsedDecl { name: move name, kind, is_scope_container: false, expects_block: true })
+    }
+    if strip_leading_word(s, "struct") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Struct, is_scope_container: true, expects_block: trimmed.contains("{") })
+    }
+    if strip_leading_word(s, "enum") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Enum, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "trait") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Trait, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "impl") is .Some(rest) {
+        let target = extract_impl_target(rest)
+        if target.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move target, kind: .Impl, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "mod") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Module, is_scope_container: true, expects_block: trimmed.contains("{") })
+    }
+    if strip_leading_word(s, "const") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Const, is_scope_container: false, expects_block: false })
+    }
+    if strip_leading_word(s, "static") is .Some(rest) {
+        let r2 = if strip_leading_word(rest, "mut") is .Some(m) { m.clone() } else { rest.clone() }
+        let (name, _) = read_ident_at(r2, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Const, is_scope_container: false, expects_block: false })
+    }
+    if strip_leading_word(s, "type") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .TypeAlias, is_scope_container: false, expects_block: false })
+    }
+    if s.starts_with("macro_rules!") {
+        let rest = safe_slice(s, 12, s.len()).trim_start()
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Macro, is_scope_container: false, expects_block: true })
+    }
+    .None
+}
+
+priv fn parse_ts_decl(trimmed: str, brace_depth: u64, in_container: bool) -> Option<ParsedDecl> {
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("*") || trimmed.starts_with("@") {
+        return .None
+    }
+    let s = trimmed.clone()
+    let has_export = false
+    let progressed = true
+    while progressed {
+        progressed = false
+        if strip_leading_word(s, "export") is .Some(r) {
+            s = r.clone()
+            has_export = true
+            progressed = true
+        } else if strip_leading_word(s, "default") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "declare") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "abstract") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "async") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "public") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "private") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "protected") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "static") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "override") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "readonly") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        }
+    }
+
+    if strip_leading_word(s, "function") is .Some(rest) {
+        let r2 = if rest.starts_with("*") { safe_slice(rest, 1, rest.len()).trim_start() } else { rest.clone() }
+        let (name, _) = read_ident_at(r2, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Function, is_scope_container: false, expects_block: true })
+    }
+    if strip_leading_word(s, "class") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Class, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "interface") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Interface, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "type") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .TypeAlias, is_scope_container: false, expects_block: trimmed.contains("{") })
+    }
+    if strip_leading_word(s, "enum") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Enum, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "namespace") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Module, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "const") is .Some(rest) {
+        if brace_depth == 0 || has_export {
+            let (name, _) = read_ident_at(rest, 0)
+            if name.is_empty() { return .None }
+            let is_fn = trimmed.contains("=>") || trimmed.contains("= function") || trimmed.contains("= async ")
+            let kind: glintdiff.model.SymbolKind = if is_fn { .Function } else { .Const }
+            return .Some(ParsedDecl { name: move name, kind, is_scope_container: false, expects_block: is_fn && trimmed.contains("{") })
+        }
+        return .None
+    }
+    if in_container {
+        if starts_with_word(s, "constructor") {
+            return .Some(ParsedDecl { name: "constructor", kind: .Constructor, is_scope_container: false, expects_block: true })
+        }
+        if strip_leading_word(s, "get") is .Some(rest) {
+            let (name, pos) = read_ident_at(rest, 0)
+            let p = skip_spaces(rest, pos)
+            if !name.is_empty() && p < rest.len() && rest.byte(p) == '(' {
+                return .Some(ParsedDecl { name: move name, kind: .Property, is_scope_container: false, expects_block: true })
+            }
+        }
+        if strip_leading_word(s, "set") is .Some(rest) {
+            let (name, pos) = read_ident_at(rest, 0)
+            let p = skip_spaces(rest, pos)
+            if !name.is_empty() && p < rest.len() && rest.byte(p) == '(' {
+                return .Some(ParsedDecl { name: move name, kind: .Property, is_scope_container: false, expects_block: true })
+            }
+        }
+        let (name, pos) = read_ident_at(s, 0)
+        if !name.is_empty() && !is_control_keyword(name) && name != "let" && name != "var" && name != "const" {
+            let p = skip_spaces(s, pos)
+            if p < s.len() && s.byte(p) == '<' {
+                p = skip_spaces(s, skip_balanced(s, p, '<', '>'))
+            }
+            if p < s.len() && s.byte(p) == '?' {
+                p = skip_spaces(s, p + 1)
+            }
+            if p < s.len() && s.byte(p) == '(' {
+                return .Some(ParsedDecl { name: move name, kind: .Method, is_scope_container: false, expects_block: trimmed.contains("{") })
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_go_decl(trimmed: str) -> Option<ParsedDecl> {
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return .None
+    }
+    if strip_leading_word(trimmed, "func") is .Some(rest) {
+        if rest.starts_with("(") {
+            let close = skip_balanced(rest, 0, '(', ')')
+            let recv_raw = safe_slice(rest, 1, if close > 1 { close - 1 } else { 1 }).trim()
+            let recv = ""
+            let i: u64 = 0
+            while i < recv_raw.len() {
+                if is_ident_start(recv_raw.byte(i)) {
+                    let (tok, next) = read_ident_at(recv_raw, i)
+                    recv = move tok
+                    i = next
+                } else {
+                    i += 1
+                }
+            }
+            let after_recv = safe_slice(rest, close, rest.len()).trim_start()
+            let (name, _) = read_ident_at(after_recv, 0)
+            if name.is_empty() { return .None }
+            return .Some(ParsedDecl {
+                name: move name
+                explicit_container: move recv
+                kind: .Method
+                is_scope_container: false
+                expects_block: true
+            })
+        }
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        let kind: glintdiff.model.SymbolKind = if name.starts_with("Test") || name.starts_with("Benchmark") {
+            .Test
+        } else {
+            .Function
+        }
+        return .Some(ParsedDecl { name: move name, kind, is_scope_container: false, expects_block: true })
+    }
+    if strip_leading_word(trimmed, "type") is .Some(rest) {
+        let (name, pos) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        let after = safe_slice(rest, pos, rest.len()).trim_start()
+        if starts_with_word(after, "struct") {
+            return .Some(ParsedDecl { name: move name, kind: .Struct, is_scope_container: true, expects_block: true })
+        }
+        if starts_with_word(after, "interface") {
+            return .Some(ParsedDecl { name: move name, kind: .Interface, is_scope_container: true, expects_block: true })
+        }
+        return .Some(ParsedDecl { name: move name, kind: .TypeAlias, is_scope_container: false, expects_block: false })
+    }
+    if strip_leading_word(trimmed, "const") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Const, is_scope_container: false, expects_block: false })
+    }
+    .None
+}
+
+priv fn parse_c_decl(trimmed: str, brace_depth: u64, in_container: bool) -> Option<ParsedDecl> {
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("*") {
+        return .None
+    }
+    if trimmed.starts_with("#define ") || trimmed.starts_with("#define\t") {
+        let rest = safe_slice(trimmed, 7, trimmed.len()).trim_start()
+        let (name, pos) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        let is_macro = pos < rest.len() && rest.byte(pos) == '('
+        let kind: glintdiff.model.SymbolKind = if is_macro { .Macro } else { .Const }
+        return .Some(ParsedDecl { name: move name, kind, is_scope_container: false, expects_block: false })
+    }
+    if trimmed.starts_with("#") { return .None }
+
+    let s = trimmed.clone()
+    let progressed = true
+    while progressed {
+        progressed = false
+        if strip_leading_word(s, "typedef") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "static") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "inline") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "virtual") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "extern") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "constexpr") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        }
+    }
+
+    if strip_leading_word(s, "namespace") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if name.is_empty() { return .None }
+        return .Some(ParsedDecl { name: move name, kind: .Module, is_scope_container: true, expects_block: true })
+    }
+    if strip_leading_word(s, "struct") is .Some(rest) {
+        if trimmed.contains("{") || (!trimmed.contains("(") && !trimmed.contains(";")) {
+            let (name, _) = read_ident_at(rest, 0)
+            if !name.is_empty() {
+                return .Some(ParsedDecl { name: move name, kind: .Struct, is_scope_container: true, expects_block: true })
+            }
+        }
+    }
+    if strip_leading_word(s, "class") is .Some(rest) {
+        if trimmed.contains("{") || (!trimmed.contains("(") && !trimmed.contains(";")) {
+            let (name, _) = read_ident_at(rest, 0)
+            if !name.is_empty() {
+                return .Some(ParsedDecl { name: move name, kind: .Class, is_scope_container: true, expects_block: true })
+            }
+        }
+    }
+    if strip_leading_word(s, "enum") is .Some(rest) {
+        let r2 = if strip_leading_word(rest, "class") is .Some(c) { c.clone() } else { rest.clone() }
+        let (name, _) = read_ident_at(r2, 0)
+        if !name.is_empty() && (trimmed.contains("{") || !trimmed.contains(";")) {
+            return .Some(ParsedDecl { name: move name, kind: .Enum, is_scope_container: true, expects_block: true })
+        }
+    }
+
+    if (brace_depth == 0 || in_container) && trimmed.contains("(") && !trimmed.contains("=") {
+        if (try trimmed.find("(")).ok() is .Some(lparen) {
+            if lparen > 0 && (trimmed.contains("{") || !trimmed.ends_with(";")) {
+                let before = safe_slice(trimmed, 0, lparen).trim_end()
+                let end_i = before.len()
+                let j = end_i
+                while j > 0 && is_ident_char(before.byte(j - 1)) {
+                    j -= 1
+                }
+                let fname = safe_slice(before, j, end_i)
+                if !fname.is_empty() && !is_control_keyword(fname) {
+                    let is_dtor = j > 0 && before.byte(j - 1) == '~'
+                    let pre_end = if is_dtor { j - 1 } else { j }
+                    let explicit_c = ""
+                    if pre_end >= 2 && before.byte(pre_end - 1) == ':' && before.byte(pre_end - 2) == ':' {
+                        let k = pre_end - 2
+                        while k > 0 && is_ident_char(before.byte(k - 1)) {
+                            k -= 1
+                        }
+                        explicit_c = safe_slice(before, k, pre_end - 2)
+                    }
+                    let kind: glintdiff.model.SymbolKind = if is_dtor {
+                        .Destructor
+                    } else if !explicit_c.is_empty() && explicit_c == fname {
+                        .Constructor
+                    } else if !explicit_c.is_empty() || in_container {
+                        .Method
+                    } else {
+                        .Function
+                    }
+                    return .Some(ParsedDecl {
+                        name: move fname
+                        explicit_container: move explicit_c
+                        kind
+                        is_scope_container: false
+                        expects_block: true
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_java_cs_decl(trimmed: str, container_name: str, is_cs: bool, pending_test: bool) -> Option<ParsedDecl> {
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("*")
+        || trimmed.starts_with("@") || trimmed.starts_with("[") {
+        return .None
+    }
+    let s = trimmed.clone()
+    let progressed = true
+    while progressed {
+        progressed = false
+        if strip_leading_word(s, "public") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "private") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "protected") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "internal") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "static") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "final") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "abstract") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "sealed") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "partial") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "virtual") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "override") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "async") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "synchronized") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "readonly") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        } else if strip_leading_word(s, "extern") is .Some(r) {
+            s = r.clone()
+            progressed = true
+        }
+    }
+
+    if strip_leading_word(s, "namespace") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if !name.is_empty() {
+            return .Some(ParsedDecl { name: move name, kind: .Module, is_scope_container: true, expects_block: trimmed.contains("{") })
+        }
+    }
+    if strip_leading_word(s, "class") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if !name.is_empty() {
+            return .Some(ParsedDecl { name: move name, kind: .Class, is_scope_container: true, expects_block: true })
+        }
+    }
+    if strip_leading_word(s, "interface") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if !name.is_empty() {
+            return .Some(ParsedDecl { name: move name, kind: .Interface, is_scope_container: true, expects_block: true })
+        }
+    }
+    if strip_leading_word(s, "enum") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if !name.is_empty() {
+            return .Some(ParsedDecl { name: move name, kind: .Enum, is_scope_container: true, expects_block: true })
+        }
+    }
+    if strip_leading_word(s, "record") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if !name.is_empty() {
+            return .Some(ParsedDecl { name: move name, kind: .Struct, is_scope_container: true, expects_block: trimmed.contains("{") })
+        }
+    }
+    if strip_leading_word(s, "struct") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if !name.is_empty() {
+            return .Some(ParsedDecl { name: move name, kind: .Struct, is_scope_container: true, expects_block: true })
+        }
+    }
+
+    if !container_name.is_empty() {
+        if is_cs && !s.contains("(") && (s.contains("{ get") || s.contains("{get") || s.contains("=>")) {
+            let cut = s.len()
+            if (try s.find("{")).ok() is .Some(p) {
+                cut = p
+            } else if (try s.find("=>")).ok() is .Some(p) {
+                cut = p
+            }
+            let before = safe_slice(s, 0, cut).trim_end()
+            let j = before.len()
+            while j > 0 && is_ident_char(before.byte(j - 1)) {
+                j -= 1
+            }
+            let pname = safe_slice(before, j, before.len())
+            if !pname.is_empty() && !is_control_keyword(pname) {
+                return .Some(ParsedDecl { name: move pname, kind: .Property, is_scope_container: false, expects_block: false })
+            }
+        }
+        if (try s.find("(")).ok() is .Some(lparen) {
+            if !s.contains("=") || s.contains("=>") {
+                let before = safe_slice(s, 0, lparen).trim_end()
+                let j = before.len()
+                while j > 0 && is_ident_char(before.byte(j - 1)) {
+                    j -= 1
+                }
+                let mname = safe_slice(before, j, before.len())
+                if !mname.is_empty() && !is_control_keyword(mname) {
+                    let kind: glintdiff.model.SymbolKind = if pending_test {
+                        .Test
+                    } else if mname == container_name {
+                        .Constructor
+                    } else {
+                        .Method
+                    }
+                    return .Some(ParsedDecl { name: move mname, kind, is_scope_container: false, expects_block: trimmed.contains("{") })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_bash_decl(trimmed: str) -> Option<ParsedDecl> {
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    if strip_leading_word(trimmed, "function") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0)
+        if !name.is_empty() {
+            return .Some(ParsedDecl { name: move name, kind: .Function, is_scope_container: false, expects_block: true })
+        }
+    }
+    let (name, pos) = read_ident_at(trimmed, 0)
+    if !name.is_empty() && !is_control_keyword(name) {
+        let p = skip_spaces(trimmed, pos)
+        if p + 1 < trimmed.len() && trimmed.byte(p) == '(' && trimmed.byte(p + 1) == ')' {
+            return .Some(ParsedDecl { name: move name, kind: .Function, is_scope_container: false, expects_block: true })
+        }
+    }
+    .None
+}
+
+priv fn extract_python_symbols(lines: [str]) -> Vec<glintdiff.model.AstSymbol> {
+    let out: Vec<glintdiff.model.AstSymbol> = []
+    let stack: Vec<IndentScope> = []
+    let last_non_blank: u64 = 1
+    let pending_property = false
+
+    for idx in 0u64..lines.len() {
+        let line_no = idx + 1
+        let trimmed = lines[idx].trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let cols = leading_indent_cols(lines[idx])
+
+        while stack.len() > 0 {
+            let top_i = stack.len() - 1
+            if stack[top_i].indent_cols >= cols {
+                let sidx = stack[top_i].sym_index
+                out[sidx].end_line = last_non_blank
+                stack.truncate(top_i)
+            } else {
+                break
+            }
+        }
+        last_non_blank = line_no
+
+        if trimmed.starts_with("@") {
+            if trimmed.starts_with("@property") || trimmed.contains(".setter") {
+                pending_property = true
+            }
+            continue
+        }
+
+        let container = ""
+        let cdepth: u64 = 0
+        for sc in stack {
+            if sc.is_container {
+                container = sc.name.clone()
+                cdepth += 1
+            }
+        }
+        let indent_clamped = if cdepth > 4 { 4u64 } else { cdepth }
+
+        let s = trimmed.clone()
+        if strip_leading_word(s, "async") is .Some(r) {
+            s = r.clone()
+        }
+
+        if strip_leading_word(s, "class") is .Some(rest) {
+            let (name, _) = read_ident_at(rest, 0)
+            pending_property = false
+            if !name.is_empty() {
+                let sidx = out.len()
+                out.push(glintdiff.model.AstSymbol {
+                    name: name.clone()
+                    container: move container
+                    kind: .Class
+                    start_line: line_no
+                    end_line: line_no
+                    signature: cap_signature(trimmed, 120)
+                    change: .Unchanged
+                    side: .New
+                    indent: indent_clamped
+                })
+                stack.push(IndentScope {
+                    sym_index: sidx
+                    name: move name
+                    indent_cols: cols
+                    is_container: true
+                })
+            }
+            continue
+        }
+
+        if strip_leading_word(s, "def") is .Some(rest) {
+            let (name, _) = read_ident_at(rest, 0)
+            let is_prop = pending_property
+            pending_property = false
+            if !name.is_empty() {
+                let kind: glintdiff.model.SymbolKind = if name == "__init__" {
+                    .Constructor
+                } else if name == "__del__" {
+                    .Destructor
+                } else if is_prop {
+                    .Property
+                } else if name.starts_with("test_") {
+                    .Test
+                } else if !container.is_empty() {
+                    .Method
+                } else {
+                    .Function
+                }
+                let sidx = out.len()
+                out.push(glintdiff.model.AstSymbol {
+                    name: name.clone()
+                    container: move container
+                    kind
+                    start_line: line_no
+                    end_line: line_no
+                    signature: cap_signature(trimmed, 120)
+                    change: .Unchanged
+                    side: .New
+                    indent: indent_clamped
+                })
+                stack.push(IndentScope {
+                    sym_index: sidx
+                    name: move name
+                    indent_cols: cols
+                    is_container: false
+                })
+            }
+            continue
+        }
+
+        pending_property = false
+        if cols == 0 {
+            let (name, pos) = read_ident_at(trimmed, 0)
+            if name.len() >= 2 && is_ascii_upper(name.byte(0)) {
+                let all_upper = for k in 0u64..name.len() {
+                    if is_ascii_lower(name.byte(k)) { break false }
+                } else {
+                    true
+                }
+                let p = skip_spaces(trimmed, pos)
+                if all_upper && p < trimmed.len() && (trimmed.byte(p) == '=' || trimmed.byte(p) == ':') {
+                    out.push(glintdiff.model.AstSymbol {
+                        name: move name
+                        container: ""
+                        kind: .Const
+                        start_line: line_no
+                        end_line: line_no
+                        signature: cap_signature(trimmed, 120)
+                        change: .Unchanged
+                        side: .New
+                        indent: 0
+                    })
+                }
+            }
+        }
+    }
+
+    let final_line = if lines.len() > 0 { lines.len() } else { 1u64 }
+    for sc in stack {
+        out[sc.sym_index].end_line = final_line
+    }
+    move out
+}
+
+priv fn extract_ruby_symbols(lines: [str]) -> Vec<glintdiff.model.AstSymbol> {
+    let out: Vec<glintdiff.model.AstSymbol> = []
+    let stack: Vec<RubyScope> = []
+
+    for idx in 0u64..lines.len() {
+        let line_no = idx + 1
+        let trimmed = strip_line_comment(lines[idx], true).trim()
+        if trimmed.is_empty() { continue }
+
+        if starts_with_word(trimmed, "end") {
+            if stack.len() > 0 {
+                let top_i = stack.len() - 1
+                if stack[top_i].is_symbol {
+                    let sidx = stack[top_i].sym_index
+                    out[sidx].end_line = line_no
+                }
+                stack.truncate(top_i)
+            }
+            continue
+        }
+
+        let container = ""
+        let cdepth: u64 = 0
+        for sc in stack {
+            if sc.is_container {
+                container = sc.name.clone()
+                cdepth += 1
+            }
+        }
+        let indent_clamped = if cdepth > 4 { 4u64 } else { cdepth }
+
+        if strip_leading_word(trimmed, "class") is .Some(rest) {
+            let (name, _) = read_ident_at(rest, 0)
+            if !name.is_empty() {
+                let sidx = out.len()
+                out.push(glintdiff.model.AstSymbol {
+                    name: name.clone()
+                    container: move container
+                    kind: .Class
+                    start_line: line_no
+                    end_line: line_no
+                    signature: cap_signature(trimmed, 120)
+                    change: .Unchanged
+                    side: .New
+                    indent: indent_clamped
+                })
+                stack.push(RubyScope { sym_index: sidx, name: move name, is_symbol: true, is_container: true })
+                continue
+            }
+        }
+        if strip_leading_word(trimmed, "module") is .Some(rest) {
+            let (name, _) = read_ident_at(rest, 0)
+            if !name.is_empty() {
+                let sidx = out.len()
+                out.push(glintdiff.model.AstSymbol {
+                    name: name.clone()
+                    container: move container
+                    kind: .Module
+                    start_line: line_no
+                    end_line: line_no
+                    signature: cap_signature(trimmed, 120)
+                    change: .Unchanged
+                    side: .New
+                    indent: indent_clamped
+                })
+                stack.push(RubyScope { sym_index: sidx, name: move name, is_symbol: true, is_container: true })
+                continue
+            }
+        }
+        if strip_leading_word(trimmed, "def") is .Some(rest) {
+            let r2 = if rest.starts_with("self.") { safe_slice(rest, 5, rest.len()) } else { rest.clone() }
+            let (name, _) = read_ident_at(r2, 0)
+            if !name.is_empty() {
+                let kind: glintdiff.model.SymbolKind = if name == "initialize" {
+                    .Constructor
+                } else if !container.is_empty() {
+                    .Method
+                } else {
+                    .Function
+                }
+                let sidx = out.len()
+                out.push(glintdiff.model.AstSymbol {
+                    name: name.clone()
+                    container: move container
+                    kind
+                    start_line: line_no
+                    end_line: line_no
+                    signature: cap_signature(trimmed, 120)
+                    change: .Unchanged
+                    side: .New
+                    indent: indent_clamped
+                })
+                if !trimmed.contains(" end") && !trimmed.contains(" = ") {
+                    stack.push(RubyScope { sym_index: sidx, name: move name, is_symbol: true, is_container: false })
+                }
+                continue
+            }
+        }
+
+        if starts_with_word(trimmed, "if") || starts_with_word(trimmed, "unless")
+            || starts_with_word(trimmed, "case") || starts_with_word(trimmed, "while")
+            || starts_with_word(trimmed, "until") || starts_with_word(trimmed, "for")
+            || starts_with_word(trimmed, "begin") || trimmed.ends_with(" do")
+            || trimmed.contains(" do |") {
+            if !trimmed.ends_with(" end") {
+                stack.push(RubyScope { sym_index: 0, name: "", is_symbol: false, is_container: false })
+            }
+        }
+    }
+
+    let final_line = if lines.len() > 0 { lines.len() } else { 1u64 }
+    for sc in stack {
+        if sc.is_symbol {
+            out[sc.sym_index].end_line = final_line
+        }
+    }
+    move out
+}
+
+/// Extracts a brace/indent-aware outline of symbols from source text.
+pub fn extract_symbols(path: str, text: str) -> Vec<glintdiff.model.AstSymbol> {
+    if text.is_empty() {
+        return []
+    }
+    let family = language_family(path)
+    let lines = text.lines()
+    if family == "python" {
+        return extract_python_symbols(lines.view_of())
+    }
+    if family == "ruby" {
+        return extract_ruby_symbols(lines.view_of())
+    }
+
+    let allow_block_comment = family != "blood" && family != "bash"
+    let out: Vec<glintdiff.model.AstSymbol> = []
+    let stack: Vec<BraceScope> = []
+    let brace_depth: u64 = 0
+    let in_block_comment = false
+    let pending_test = false
+
+    for idx in 0u64..lines.len() {
+        let line_no = idx + 1
+        let trimmed = lines[idx].trim()
+
+        let depth_before = brace_depth
+        let was_in_comment = in_block_comment
+        let (opens, closes, next_in_comment) = count_braces_in_line(lines[idx], in_block_comment, allow_block_comment)
+        in_block_comment = next_in_comment
+
+        if !was_in_comment {
+            if family == "rust" && (trimmed.starts_with("#[test") || trimmed.starts_with("#[tokio::test") || trimmed.contains("::test]")) {
+                pending_test = true
+            } else if (family == "java" || family == "csharp") && (trimmed.starts_with("@Test") || trimmed.starts_with("[Fact") || trimmed.starts_with("[Test") || trimmed.starts_with("[Theory")) {
+                pending_test = true
+            }
+        }
+
+        let (cur_container, cur_indent) = current_container_from_braces(stack.view_of())
+        let in_container = !cur_container.is_empty()
+
+        let parsed: Option<ParsedDecl> = if was_in_comment {
+            .None
+        } else if family == "blood" {
+            parse_blood_decl(trimmed, in_container)
+        } else if family == "rust" {
+            parse_rust_decl(trimmed, in_container, pending_test)
+        } else if family == "ts" {
+            parse_ts_decl(trimmed, depth_before, in_container)
+        } else if family == "go" {
+            parse_go_decl(trimmed)
+        } else if family == "c" {
+            parse_c_decl(trimmed, depth_before, in_container)
+        } else if family == "java" {
+            parse_java_cs_decl(trimmed, cur_container, false, pending_test)
+        } else if family == "csharp" {
+            parse_java_cs_decl(trimmed, cur_container, true, pending_test)
+        } else if family == "bash" {
+            parse_bash_decl(trimmed)
+        } else {
+            let p1 = parse_blood_decl(trimmed, in_container)
+            if p1 is .Some(_) { move p1 } else { parse_ts_decl(trimmed, depth_before, in_container) }
+        }
+
+        if parsed is .Some(decl) {
+            pending_test = false
+            let container = if !decl.explicit_container.is_empty() {
+                decl.explicit_container.clone()
+            } else {
+                cur_container.clone()
+            }
+            let indent = if !decl.explicit_container.is_empty() && cur_indent == 0 {
+                1u64
+            } else {
+                cur_indent
+            }
+            let sidx = out.len()
+            let scope_name = decl.name.clone()
+            out.push(glintdiff.model.AstSymbol {
+                name: decl.name.clone()
+                container: move container
+                kind: decl.kind
+                start_line: line_no
+                end_line: line_no
+                signature: cap_signature(trimmed, 120)
+                change: .Unchanged
+                side: .New
+                indent
+            })
+            if decl.expects_block {
+                let opened_here = opens > 0
+                let ends_decl = !opened_here && trimmed.ends_with(";")
+                let target_depth = depth_before + 1
+                if !ends_decl && !(opened_here && opens <= closes) {
+                    stack.push(BraceScope {
+                        sym_index: sidx
+                        name: move scope_name
+                        open_depth: target_depth
+                        is_container: decl.is_scope_container
+                        has_opened: opened_here
+                    })
+                }
+            }
+        } else if !trimmed.is_empty() && !trimmed.starts_with("#") && !trimmed.starts_with("@") && !trimmed.starts_with("[") && !trimmed.starts_with("//") {
+            pending_test = false
+        }
+
+        let depth_after_open = depth_before + opens
+        if opens > 0 {
+            for si in 0u64..stack.len() {
+                if !stack[si].has_opened && depth_after_open >= stack[si].open_depth {
+                    stack[si].has_opened = true
+                }
+            }
+        }
+        brace_depth = if depth_after_open >= closes { depth_after_open - closes } else { 0u64 }
+
+        while stack.len() > 0 {
+            let top_i = stack.len() - 1
+            if (stack[top_i].has_opened && brace_depth < stack[top_i].open_depth)
+                || (!stack[top_i].has_opened && closes > 0 && brace_depth + 1 < stack[top_i].open_depth) {
+                let sidx = stack[top_i].sym_index
+                out[sidx].end_line = line_no
+                stack.truncate(top_i)
+            } else {
+                break
+            }
+        }
+    }
+
+    let final_line = if lines.len() > 0 { lines.len() } else { 1u64 }
+    for sc in stack {
+        out[sc.sym_index].end_line = final_line
+    }
+    move out
+}
+
+// =============================================================================
+// 3. Diff Symbols (Old vs New Matching)
+// =============================================================================
+
+priv fn symbol_match_key(sym: glintdiff.model.AstSymbol, occ: u64) -> str {
+    "${sym.container}|${sym.name}|${sym.kind.short_label()}#${occ}"
+}
+
+priv fn base_symbol_key(sym: glintdiff.model.AstSymbol) -> str {
+    "${sym.container}|${sym.name}|${sym.kind.short_label()}"
+}
+
+priv fn range_has_any_line(changed_lines: [u64], start_line: u64, end_line: u64) -> bool {
+    for i in 0u64..changed_lines.len() {
+        let ln = changed_lines[i]
+        if ln >= start_line && ln <= end_line {
+            return true
+        }
+    }
+    false
+}
+
+/// Diffs AST symbols between `old_text` and `new_text`, marking Added/Modified/Removed/Unchanged.
+pub fn diff_symbols(
+    path: str,
+    old_text: str,
+    new_text: str,
+    file_diff: glintdiff.model.FileDiff,
+) -> Vec<glintdiff.model.AstSymbol> {
+    let old_syms = extract_symbols(path, old_text)
+    let new_syms = extract_symbols(path, new_text)
+
+    let changed_new: Vec<u64> = []
+    let changed_old: Vec<u64> = []
+    for h in file_diff.hunks {
+        let last_new = h.new_start
+        for dl in h.lines {
+            match dl.kind {
+                .Added => {
+                    if dl.new_line > 0 {
+                        changed_new.push(dl.new_line)
+                        last_new = dl.new_line
+                    }
+                }
+                .Deleted => {
+                    if dl.old_line > 0 {
+                        changed_old.push(dl.old_line)
+                    }
+                    if last_new > 0 {
+                        changed_new.push(last_new)
+                    }
+                }
+                .Context => {
+                    if dl.new_line > 0 {
+                        last_new = dl.new_line
+                    }
+                }
+            }
+        }
+    }
+
+    let old_counts: Map<str, u64> = Map.new()
+    let old_index: Map<str, u64> = Map.new()
+    let oi_counter: u64 = 0
+    for osym in old_syms {
+        let bkey = base_symbol_key(osym)
+        let occ = old_counts.lookup(bkey) ?? 0u64
+        old_counts.insert(move bkey, occ + 1)
+        let full_key = symbol_match_key(osym, occ)
+        old_index.insert(move full_key, oi_counter)
+        oi_counter += 1
+    }
+
+    let matched_old: Set<u64> = Set.new()
+    let new_counts: Map<str, u64> = Map.new()
+    let result: Vec<glintdiff.model.AstSymbol> = Vec.with_capacity(new_syms.len() + old_syms.len())
+
+    for sym in new_syms {
+        let bkey = base_symbol_key(sym)
+        let occ = new_counts.lookup(bkey) ?? 0u64
+        new_counts.insert(move bkey, occ + 1)
+        let full_key = symbol_match_key(sym, occ)
+
+        let change: glintdiff.model.SymbolChangeKind = if old_index.lookup(full_key) is .Some(oi) {
+            let _ = matched_old.insert(oi)
+            let new_hit = range_has_any_line(changed_new.view_of(), sym.start_line, sym.end_line)
+            let old_hit = range_has_any_line(changed_old.view_of(), old_syms[oi].start_line, old_syms[oi].end_line)
+            if new_hit || old_hit || old_syms[oi].signature != sym.signature {
+                .Modified
+            } else {
+                .Unchanged
+            }
+        } else {
+            .Added
+        }
+
+        result.push(glintdiff.model.AstSymbol {
+            name: sym.name.clone()
+            container: sym.container.clone()
+            kind: sym.kind
+            start_line: sym.start_line
+            end_line: sym.end_line
+            signature: sym.signature.clone()
+            change
+            side: .New
+            indent: sym.indent
+        })
+    }
+
+    let idx: u64 = 0
+    for osym in old_syms {
+        if !matched_old.contains(idx) {
+            result.push(glintdiff.model.AstSymbol {
+                name: osym.name.clone()
+                container: osym.container.clone()
+                kind: osym.kind
+                start_line: osym.start_line
+                end_line: osym.end_line
+                signature: osym.signature.clone()
+                change: .Removed
+                side: .Old
+                indent: osym.indent
+            })
+        }
+        idx += 1
+    }
+
+    move result
+}
+
+// =============================================================================
+// 4. Kind Prefix Parser & Fuzzy Symbol Filtering
+// =============================================================================
+
+priv fn parse_kind_token(tok: str) -> Option<glintdiff.model.SymbolKind> {
+    let k = ascii_lower(tok)
+    if k == "fn" || k == "func" || k == "function" { return .Some(.Function) }
+    if k == "method" || k == "meth" { return .Some(.Method) }
+    if k == "struct" { return .Some(.Struct) }
+    if k == "enum" { return .Some(.Enum) }
+    if k == "trait" { return .Some(.Trait) }
+    if k == "iface" || k == "interface" || k == "service" { return .Some(.Interface) }
+    if k == "class" { return .Some(.Class) }
+    if k == "impl" || k == "layer" { return .Some(.Impl) }
+    if k == "mod" || k == "module" || k == "ns" || k == "namespace" { return .Some(.Module) }
+    if k == "const" || k == "static" { return .Some(.Const) }
+    if k == "type" || k == "alias" { return .Some(.TypeAlias) }
+    if k == "test" { return .Some(.Test) }
+    if k == "macro" { return .Some(.Macro) }
+    if k == "ctor" || k == "constructor" || k == "init" { return .Some(.Constructor) }
+    if k == "dtor" || k == "destructor" { return .Some(.Destructor) }
+    if k == "prop" || k == "property" { return .Some(.Property) }
+    if k == "variant" { return .Some(.Variant) }
+    if k == "field" { return .Some(.Field) }
+    if k == "var" || k == "variable" { return .Some(.Variable) }
+    .None
+}
+
+/// Splits an optional kind prefix like `fn:`, `struct:`, `method:`, `ctor:`, `prop:`, `test:` from a query.
+pub fn split_kind_prefix(query: str) -> (Option<glintdiff.model.SymbolKind>, str) {
+    let trimmed = query.trim_start()
+    let n = trimmed.len()
+    let colon: u64 = n
+    for i in 0u64..n {
+        let b = trimmed.byte(i)
+        if is_space(b) {
+            break
+        }
+        if b == ':' {
+            colon = i
+            break
+        }
+    }
+    if colon < n && colon > 0 {
+        let prefix = safe_slice(trimmed, 0, colon)
+        if parse_kind_token(prefix) is .Some(kind) {
+            let rest = safe_slice(trimmed, colon + 1, n).trim()
+            return (.Some(kind), move rest)
+        }
+    }
+    (.None, trimmed.trim())
+}
+
+/// Case-insensitive fuzzy match: contiguous substring wins first, else earliest subsequence.
+pub fn fuzzy_match_positions(haystack: str, needle: str) -> Option<Vec<u64>> {
+    let nlen = needle.len()
+    if nlen == 0 {
+        return .Some([])
+    }
+    let hlen = haystack.len()
+    if nlen > hlen {
+        return .None
+    }
+
+    // 1. Contiguous substring pass (case-insensitive)
+    let limit = hlen - nlen + 1
+    for start in 0u64..limit {
+        let ok = for j in 0u64..nlen {
+            if to_lower_byte(haystack.byte(start + j)) != to_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            let pos: Vec<u64> = Vec.with_capacity(nlen)
+            for j in 0u64..nlen {
+                pos.push(start + j)
+            }
+            return .Some(move pos)
+        }
+    }
+
+    // 2. Earliest subsequence pass (case-insensitive)
+    let positions: Vec<u64> = Vec.with_capacity(nlen)
+    let ni: u64 = 0
+    for hi in 0u64..hlen {
+        if to_lower_byte(haystack.byte(hi)) == to_lower_byte(needle.byte(ni)) {
+            positions.push(hi)
+            ni += 1
+            if ni == nlen {
+                return .Some(move positions)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns indices of symbols matching an optional `kind:` prefix and fuzzy query.
+pub fn filter_symbols(symbols: [glintdiff.model.AstSymbol], query: str) -> Vec<u64> {
+    let (kind_filter, needle) = split_kind_prefix(query)
+    let out: Vec<u64> = []
+    let idx: u64 = 0
+    for sym in symbols {
+        let cur = idx
+        idx += 1
+        if kind_filter is .Some(k) {
+            if !(sym.kind == k) {
+                continue
+            }
+        }
+        if needle.is_empty() {
+            out.push(cur)
+            continue
+        }
+        if fuzzy_match_positions(sym.name, needle) is .Some(_) {
+            out.push(cur)
+            continue
+        }
+        if !sym.container.is_empty() {
+            let qual = "${sym.container}.${sym.name}"
+            if fuzzy_match_positions(qual, needle) is .Some(_) {
+                out.push(cur)
+            }
+        }
+    }
+    move out
+}
+
+// =============================================================================
+// 5. Cursor Symbol Resolution & Line Identifier Extraction
+// =============================================================================
+
+/// Finds the innermost AST symbol enclosing `line` on `side`.
+pub fn current_symbol_index(
+    symbols: [glintdiff.model.AstSymbol],
+    line: u64,
+    side: glintdiff.model.DiffSide,
+    is_diff: bool,
+) -> Option<u64> {
+    if line == 0 {
+        return .None
+    }
+    let best: Option<u64> = .None
+    let best_span: u64 = std.u64.MAX
+    let best_start: u64 = 0
+    let best_indent: u64 = 0
+
+    let idx: u64 = 0
+    for sym in symbols {
+        let cur = idx
+        idx += 1
+        if is_diff {
+            if !(sym.side == side) {
+                continue
+            }
+        } else {
+            if !(sym.side is .New) {
+                continue
+            }
+        }
+        if sym.start_line == 0 || line < sym.start_line || line > sym.end_line {
+            continue
+        }
+        let span = sym.end_line - sym.start_line
+        let better = match best {
+            .None => true
+            .Some(_) => span < best_span
+                || (span == best_span && sym.indent > best_indent)
+                || (span == best_span && sym.indent == best_indent && sym.start_line >= best_start)
+        }
+        if better {
+            best = .Some(cur)
+            best_span = span
+            best_start = sym.start_line
+            best_indent = sym.indent
+        }
+    }
+    best
+}
+
+/// Extracts the primary callable or type identifier on `line_text` for `gd`/`K`/`gr`.
+pub fn identifier_at_line(line_text: str) -> str {
+    let cleaned = strip_line_comment(line_text, false).trim()
+    if cleaned.is_empty() {
+        return ""
+    }
+    let decl_keywords: Vec<str> = [
+        "fn", "def", "func", "function", "struct", "enum", "trait",
+        "class", "interface", "service", "layer", "type", "const", "mod"
+    ]
+    for kw in decl_keywords {
+        let pos: u64 = 0
+        while pos < cleaned.len() {
+            if (try cleaned.find_from(kw, pos)).ok() is .Some(found) {
+                let left_ok = found == 0 || !is_ident_char(cleaned.byte(found - 1))
+                let after = found + kw.len()
+                let right_ok = after < cleaned.len() && is_space(cleaned.byte(after))
+                if left_ok && right_ok {
+                    let (id, id_end) = read_ident_at(cleaned, after)
+                    if !id.is_empty() && !is_decl_or_common_keyword(id) {
+                        let cur_id = id
+                        let cur_p = id_end
+                        while cur_p < cleaned.len() && cleaned.byte(cur_p) == '.' {
+                            let (seg, np) = read_ident_at(cleaned, cur_p + 1)
+                            if seg.is_empty() { break }
+                            cur_id = move seg
+                            cur_p = np
+                        }
+                        return cur_id
+                    }
+                }
+                pos = found + 1
+            } else {
+                break
+            }
+        }
+    }
+
+    let best_call = ""
+    let best_type = ""
+    let best_any = ""
+    let n = cleaned.len()
+    let i: u64 = 0
+    while i < n {
+        let b = cleaned.byte(i)
+        if b == '"' || b == '\'' {
+            let quote = b
+            i += 1
+            while i < n {
+                let cb = cleaned.byte(i)
+                if cb == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if cb == quote {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && is_ident_char(cleaned.byte(i)) {
+                i += 1
+            }
+            let tok = safe_slice(cleaned, start, i)
+            if is_decl_or_common_keyword(tok) {
+                continue
+            }
+            let after = skip_spaces(cleaned, i)
+            let call_check = after
+            if call_check < n && cleaned.byte(call_check) == '<' {
+                call_check = skip_spaces(cleaned, skip_balanced(cleaned, call_check, '<', '>'))
+            }
+            if call_check < n && cleaned.byte(call_check) == '(' {
+                if best_call.is_empty() {
+                    best_call = tok.clone()
+                }
+            } else if tok.len() >= 2 && is_ascii_upper(tok.byte(0)) && best_type.is_empty() {
+                best_type = tok.clone()
+            } else if tok.len() >= 2 && best_any.is_empty() {
+                best_any = tok.clone()
+            }
+            continue
+        }
+        i += 1
+    }
+
+    if !best_call.is_empty() { return best_call }
+    if !best_type.is_empty() { return best_type }
+    best_any
+}
+
+// =============================================================================
+// 6. Scored Cross-Repository Definition Finder (`gd` / `K`)
+// =============================================================================
+
+priv fn build_snippet(lines: [str], target_line: u64) -> Vec<str> {
+    let total = lines.len()
+    if total == 0 {
+        return []
+    }
+    let start_idx: u64 = if target_line > 3 { target_line - 3 } else { 0u64 }
+    let end_idx: u64 = if start_idx + 7 <= total { start_idx + 7 } else { total }
+    let out: Vec<str> = Vec.with_capacity(end_idx - start_idx)
+    for i in start_idx..end_idx {
+        out.push(lines[i].clone())
+    }
+    move out
+}
+
+priv fn read_text_bounded(full_path: str) -> Option<str> needs { std.sys.Fs } {
+    let st_ok = try {
+        let st = std.sys.Fs.stat(full_path)?
+        st.len <= glintdiff.model.MAX_FILE_BYTES
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !st_ok {
+        return .None
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        let raw = std.sys.Fs.read(full_path)?
+        .Some(move raw)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(raw) = bytes_opt else { return .None }
+    let probe = if raw.len() < 8192 { raw.len() } else { 8192u64 }
+    for i in 0u64..probe {
+        if raw[i] == 0u8 {
+            return .None
+        }
+    }
+    try {
+        let s = std.text.from_utf8_slice(raw.view_of())?
+        .Some(move s)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+pub struct DefQuery {
+    pub symbol_name: str
+    pub focus_path: str
+    pub focus_text: str
+    pub repo_root: str
+}
+
+priv struct DefTarget {
+    symbol_name: str
+    focus_family: str
+    path: str
+    text: str
+}
+
+priv fn collect_definitions_in_text(
+    target: DefTarget,
+    base_score: i64,
+    is_changed: bool,
+    mut out: Vec<glintdiff.model.DefinitionMatch>,
+) {
+    if !target.text.contains(target.symbol_name) {
+        return
+    }
+    let syms = extract_symbols(target.path, target.text)
+    let lines = target.text.lines()
+    let same_family = language_family(target.path) == target.focus_family
+    for sym in syms {
+        if sym.name != target.symbol_name {
+            continue
+        }
+        let score: i64 = base_score
+        if same_family { score += 30 }
+        if sym.kind.is_callable() { score += 45 }
+        if sym.kind is .Impl { score -= 60 }
+        let snippet = build_snippet(lines.view_of(), sym.start_line)
+        out.push(glintdiff.model.DefinitionMatch {
+            path: target.path.clone()
+            line: sym.start_line
+            kind: sym.kind
+            name: sym.name.clone()
+            container: sym.container.clone()
+            signature: sym.signature.clone()
+            snippet: move snippet
+            score
+            is_changed_file: is_changed
+        })
+    }
+}
+
+/// Searches focused file, changed files, and repository files for scored definitions of `query.symbol_name`.
+pub fn find_definitions(
+    query: DefQuery,
+    changed_paths: [str],
+    repo_files: [glintdiff.model.RepoFileEntry],
+) -> Vec<glintdiff.model.DefinitionMatch> needs { std.sys.Fs } {
+    let target = query.symbol_name.trim()
+    if target.is_empty() {
+        return []
+    }
+
+    let focus_family = language_family(query.focus_path)
+    let changed_set: Set<str> = Set.new()
+    for cp in changed_paths {
+        let _ = changed_set.insert(cp.clone())
+    }
+
+    let seen: Set<str> = Set.new()
+    let matches: Vec<glintdiff.model.DefinitionMatch> = []
+
+    // 1. Focus file (score 800)
+    if !query.focus_path.is_empty() {
+        let _ = seen.insert(query.focus_path.clone())
+        collect_definitions_in_text(
+            DefTarget {
+                symbol_name: target.clone()
+                focus_family: focus_family.clone()
+                path: query.focus_path.clone()
+                text: query.focus_text.clone()
+            },
+            800i64,
+            changed_set.contains(query.focus_path),
+            mut matches,
+        )
+    }
+
+    // 2. Changed files (score 620)
+    for p in changed_paths {
+        if p.is_empty() || seen.contains(p) {
+            continue
+        }
+        let _ = seen.insert(p.clone())
+        let full = std.path.join(query.repo_root, p)
+        if read_text_bounded(full) is .Some(txt) {
+            collect_definitions_in_text(
+                DefTarget {
+                    symbol_name: target.clone()
+                    focus_family: focus_family.clone()
+                    path: p.clone()
+                    text: txt.clone()
+                },
+                620i64,
+                true,
+                mut matches,
+            )
+        }
+    }
+
+    // 3. Remaining repository files (score 500) — same language family first, then others
+    for pass in 0u64..2u64 {
+        for entry in repo_files {
+            if entry.path.is_empty() || seen.contains(entry.path) {
+                continue
+            }
+            let same_fam = language_family(entry.path) == focus_family
+            if (pass == 0 && !same_fam) || (pass == 1 && same_fam) {
+                continue
+            }
+            let _ = seen.insert(entry.path.clone())
+            let full = std.path.join(query.repo_root, entry.path)
+            if read_text_bounded(full) is .Some(txt) {
+                let is_ch = entry.is_changed || changed_set.contains(entry.path)
+                collect_definitions_in_text(
+                    DefTarget {
+                        symbol_name: target.clone()
+                        focus_family: focus_family.clone()
+                        path: entry.path.clone()
+                        text: txt.clone()
+                    },
+                    500i64,
+                    is_ch,
+                    mut matches,
+                )
+            }
+        }
+    }
+
+    // Sort by score DESC, path ASC, line ASC
+    matches.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            let pc = std.text.cmp(a.path, b.path)
+            if !(pc is .Equal) {
+                pc
+            } else if a.line < b.line {
+                .Less
+            } else if a.line > b.line {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+
+    if matches.len() > glintdiff.model.MAX_DEFINITION_MATCHES {
+        matches.truncate(glintdiff.model.MAX_DEFINITION_MATCHES)
+    }
+    move matches
+}

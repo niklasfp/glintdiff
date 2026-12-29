@@ -1,0 +1,1231 @@
+namespace glintdiff.diff_triage_tests
+
+// =============================================================================
+// Private Test Helpers
+// =============================================================================
+
+priv fn is_lower_hex_64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn repeat_str(chunk: str, times: u64) -> str {
+    let out: str = ""
+    for _ in 0u64..times {
+        out.push(chunk)
+    }
+    out
+}
+
+priv fn make_numbered_lines(
+    count: u64,
+    edit_a: u64,
+    text_a: str,
+    edit_b: u64,
+    text_b: str,
+) -> str {
+    let out: str = ""
+    for i in 1u64..=count {
+        if edit_a > 0u64 && i == edit_a {
+            out.push(text_a)
+            out.push("\n")
+        } else if edit_b > 0u64 && i == edit_b {
+            out.push(text_b)
+            out.push("\n")
+        } else {
+            out.push("r${i}\n")
+        }
+    }
+    out
+}
+
+priv fn run_diff(
+    path: str,
+    old_text: str,
+    new_text: str,
+    opts: glintdiff.model.DiffOptions,
+) -> glintdiff.model.FileDiff {
+    let empty_saved: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: path.clone(),
+            old_path: "",
+            old_text: old_text.clone(),
+            new_text: new_text.clone(),
+        },
+        opts,
+        empty_saved,
+        false,
+    )
+}
+
+priv fn spans_cover_len(spans: [glintdiff.model.SyntaxSpan], total_len: u64) -> bool {
+    if spans.is_empty() { return total_len == 0u64 }
+    let cur: u64 = 0u64
+    for sp in spans {
+        if sp.start != cur || sp.end <= sp.start { return false }
+        cur = sp.end
+    }
+    cur == total_len
+}
+
+priv fn spans_have_tone(spans: [glintdiff.model.SyntaxSpan], tone: syntax.Tone) -> bool {
+    for sp in spans {
+        if sp.tone == tone { return true }
+    }
+    false
+}
+
+priv fn spans_have_non_plain(spans: [glintdiff.model.SyntaxSpan]) -> bool {
+    for sp in spans {
+        if !(sp.tone is .Plain) && !(sp.tone is .Space) { return true }
+    }
+    false
+}
+
+// =============================================================================
+// 1. split_lines
+// =============================================================================
+
+test "split_lines handles empty, single line, trailing newline, double newline, and CRLF" {
+    let empty = glintdiff.diff_engine.split_lines("")
+    assert empty.is_empty()
+
+    let single = glintdiff.diff_engine.split_lines("hello")
+    assert single.len() == 1u64
+    assert single[0u64] == "hello"
+
+    let trailing = glintdiff.diff_engine.split_lines("hello\n")
+    assert trailing.len() == 1u64
+    assert trailing[0u64] == "hello"
+
+    let two = glintdiff.diff_engine.split_lines("alpha\nbeta\n")
+    assert two.len() == 2u64
+    assert two[0u64] == "alpha"
+    assert two[1u64] == "beta"
+
+    let double_nl = glintdiff.diff_engine.split_lines("alpha\n\n")
+    assert double_nl.len() == 2u64
+    assert double_nl[0u64] == "alpha"
+    assert double_nl[1u64] == ""
+
+    let only_nl = glintdiff.diff_engine.split_lines("\n")
+    assert only_nl.len() == 1u64
+    assert only_nl[0u64] == ""
+
+    let two_nl = glintdiff.diff_engine.split_lines("\n\n")
+    assert two_nl.len() == 2u64
+    assert two_nl[0u64] == ""
+    assert two_nl[1u64] == ""
+
+    let crlf = glintdiff.diff_engine.split_lines("one\r\ntwo\r\n")
+    assert crlf.len() == 2u64
+    assert crlf[0u64] == "one"
+    assert crlf[1u64] == "two"
+
+    let crlf_blank = glintdiff.diff_engine.split_lines("a\r\n\r\nb")
+    assert crlf_blank.len() == 3u64
+    assert crlf_blank[0u64] == "a"
+    assert crlf_blank[1u64] == ""
+    assert crlf_blank[2u64] == "b"
+}
+
+// =============================================================================
+// 2. normalize_for_hash
+// =============================================================================
+
+test "normalize_for_hash strips trailing CR and LF while keeping internal spaces" {
+    assert glintdiff.diff_engine.normalize_for_hash("") == ""
+    assert glintdiff.diff_engine.normalize_for_hash("\r\n\n\r") == ""
+    assert glintdiff.diff_engine.normalize_for_hash("plain line") == "plain line"
+    assert glintdiff.diff_engine.normalize_for_hash("  let   x = 1;  \r\n") == "  let   x = 1;  "
+    assert glintdiff.diff_engine.normalize_for_hash("\tfoo\tbar\n") == "\tfoo\tbar"
+    assert glintdiff.diff_engine.normalize_for_hash("line\r\r\n") == "line"
+    assert glintdiff.diff_engine.normalize_for_hash("a\rb\r\n") == "a\rb"
+}
+
+// =============================================================================
+// 3. compute_hunk_hash determinism, CRLF & line-shift resilience
+// =============================================================================
+
+test "compute_hunk_hash is deterministic 64-hex and resilient to CRLF and line shifts" {
+    let rem: Vec<str> = ["let fee = 10;"]
+    let add: Vec<str> = ["let fee = 12;"]
+    let h1 = glintdiff.diff_engine.compute_hunk_hash("src/billing.rs", rem.view_of(), add.view_of())
+    let h2 = glintdiff.diff_engine.compute_hunk_hash("src/billing.rs", rem.view_of(), add.view_of())
+    assert is_lower_hex_64(h1)
+    assert h1 == h2
+
+    // Trailing CRLF / LF / CR variants hash identically
+    let rem_crlf: Vec<str> = ["let fee = 10;\r\n"]
+    let add_lf: Vec<str> = ["let fee = 12;\n"]
+    let h_crlf = glintdiff.diff_engine.compute_hunk_hash(
+        "src/billing.rs",
+        rem_crlf.view_of(),
+        add_lf.view_of(),
+    )
+    assert h1 == h_crlf
+
+    // Shifting a hunk down by inserting unchanged prefix lines preserves hunk_hash
+    let opts = glintdiff.model.DiffOptions { context_lines: 2u64 }
+    let orig_old = "a\nb\nlet fee = 10;\nc\nd\n"
+    let orig_new = "a\nb\nlet fee = 12;\nc\nd\n"
+    let shifted_old = "hdr1\nhdr2\nhdr3\nhdr4\na\nb\nlet fee = 10;\nc\nd\n"
+    let shifted_new = "hdr1\nhdr2\nhdr3\nhdr4\na\nb\nlet fee = 12;\nc\nd\n"
+
+    let d_orig = run_diff("src/billing.rs", orig_old, orig_new, opts)
+    let d_shift = run_diff("src/billing.rs", shifted_old, shifted_new, opts)
+    assert d_orig.hunks.len() == 1u64
+    assert d_shift.hunks.len() == 1u64
+    assert d_orig.hunks[0u64].new_start != d_shift.hunks[0u64].new_start
+    assert d_orig.hunks[0u64].hunk_hash == h1
+    assert d_shift.hunks[0u64].hunk_hash == h1
+}
+
+// =============================================================================
+// 4. compute_hunk_hash sensitivity to path / removed / added mutations
+// =============================================================================
+
+test "compute_hunk_hash changes on path, removed line, or added line mutation" {
+    let rem: Vec<str> = ["old_one", "old_two"]
+    let add: Vec<str> = ["new_one", "new_two"]
+    let base = glintdiff.diff_engine.compute_hunk_hash("src/a.blood", rem.view_of(), add.view_of())
+    assert is_lower_hex_64(base)
+
+    // Path mutation
+    let diff_path = glintdiff.diff_engine.compute_hunk_hash("src/b.blood", rem.view_of(), add.view_of())
+    assert diff_path != base
+
+    // Removed line mutation
+    let rem_mut: Vec<str> = ["old_one", "old_two_mut"]
+    let diff_rem = glintdiff.diff_engine.compute_hunk_hash("src/a.blood", rem_mut.view_of(), add.view_of())
+    assert diff_rem != base
+
+    // Added line mutation
+    let add_mut: Vec<str> = ["new_one", "new_two_mut"]
+    let diff_add = glintdiff.diff_engine.compute_hunk_hash("src/a.blood", rem.view_of(), add_mut.view_of())
+    assert diff_add != base
+
+    // Swapping removed and added changes hash
+    let swapped = glintdiff.diff_engine.compute_hunk_hash("src/a.blood", add.view_of(), rem.view_of())
+    assert swapped != base
+
+    // Reordering lines within removed changes hash
+    let rem_reord: Vec<str> = ["old_two", "old_one"]
+    let diff_ord = glintdiff.diff_engine.compute_hunk_hash("src/a.blood", rem_reord.view_of(), add.view_of())
+    assert diff_ord != base
+
+    // Trailing space (non-CRLF) is NOT stripped so it changes hash
+    let rem_sp: Vec<str> = ["old_one ", "old_two"]
+    let diff_sp = glintdiff.diff_engine.compute_hunk_hash("src/a.blood", rem_sp.view_of(), add.view_of())
+    assert diff_sp != base
+}
+
+// =============================================================================
+// 5. compute_net_diff_hash ignores untouched context shifts
+// =============================================================================
+
+test "compute_net_diff_hash ignores untouched context line shifts" {
+    let old_base = "a\nb\nold_val\nc\nd\n"
+    let new_base = "a\nb\nnew_val\nc\nd\n"
+    let h_base = glintdiff.diff_engine.compute_net_diff_hash("src/net.rs", old_base, new_base)
+    assert is_lower_hex_64(h_base)
+
+    // Prepending and appending untouched context lines to both sides keeps exact net diff hash
+    let old_shifted = "h1\nh2\nh3\nh4\na\nb\nold_val\nc\nd\nt1\nt2\n"
+    let new_shifted = "h1\nh2\nh3\nh4\na\nb\nnew_val\nc\nd\nt1\nt2\n"
+    let (adds, dels, h_shifted) = glintdiff.diff_engine.compute_diff_stats("src/net.rs", old_shifted, new_shifted)
+    assert adds == 1u64
+    assert dels == 1u64
+    assert h_shifted == h_base
+
+    // CRLF line endings also keep identical net diff hash
+    let h_crlf = glintdiff.diff_engine.compute_net_diff_hash(
+        "src/net.rs",
+        "a\r\nb\r\nold_val\r\nc\r\nd\r\n",
+        "a\r\nb\r\nnew_val\r\nc\r\nd\r\n",
+    )
+    assert h_crlf == h_base
+
+    // Different path or edited content produces a different net diff hash
+    let h_other_path = glintdiff.diff_engine.compute_net_diff_hash("src/other.rs", old_base, new_base)
+    let h_other_edit = glintdiff.diff_engine.compute_net_diff_hash("src/net.rs", old_base, "a\nb\nother_val\nc\nd\n")
+    assert h_other_path != h_base
+    assert h_other_edit != h_base
+
+    // No-op diff yields zero additions/deletions and a valid 64-hex hash
+    let (z_add, z_del, h_noop) = glintdiff.diff_engine.compute_diff_stats("src/net.rs", old_base, old_base)
+    assert z_add == 0u64
+    assert z_del == 0u64
+    assert is_lower_hex_64(h_noop)
+    assert h_noop != h_base
+}
+
+// =============================================================================
+// 6. hash_raw_pair
+// =============================================================================
+
+test "hash_raw_pair distinguishes old/new swap and path" {
+    let a = std.bytes.of_str("BINARY_OLD_PAYLOAD")
+    let b = std.bytes.of_str("BINARY_NEW_PAYLOAD")
+    let empty: Vec<u8> = []
+
+    let h1 = glintdiff.diff_engine.hash_raw_pair("assets/logo.png", a.view_of(), b.view_of())
+    let h1_again = glintdiff.diff_engine.hash_raw_pair("assets/logo.png", a.view_of(), b.view_of())
+    assert is_lower_hex_64(h1)
+    assert h1 == h1_again
+
+    let h_swap = glintdiff.diff_engine.hash_raw_pair("assets/logo.png", b.view_of(), a.view_of())
+    assert h_swap != h1
+
+    let h_path = glintdiff.diff_engine.hash_raw_pair("assets/banner.png", a.view_of(), b.view_of())
+    assert h_path != h1
+
+    let h_add_only = glintdiff.diff_engine.hash_raw_pair("assets/logo.png", empty.view_of(), b.view_of())
+    let h_del_only = glintdiff.diff_engine.hash_raw_pair("assets/logo.png", b.view_of(), empty.view_of())
+    assert h_add_only != h_del_only
+    assert h_add_only != h1
+
+    // Domain separators prevent boundary concatenation collisions
+    let xy = std.bytes.of_str("XY")
+    let z = std.bytes.of_str("Z")
+    let x = std.bytes.of_str("X")
+    let yz = std.bytes.of_str("YZ")
+    let h_xy_z = glintdiff.diff_engine.hash_raw_pair("p", xy.view_of(), z.view_of())
+    let h_x_yz = glintdiff.diff_engine.hash_raw_pair("p", x.view_of(), yz.view_of())
+    assert h_xy_z != h_x_yz
+}
+
+// =============================================================================
+// 7. collapse_whitespace
+// =============================================================================
+
+test "collapse_whitespace normalizes tabs, runs, leading/trailing spaces, and blanks" {
+    assert glintdiff.diff_engine.collapse_whitespace("") == ""
+    assert glintdiff.diff_engine.collapse_whitespace("   \t\t  \r\n") == ""
+    assert glintdiff.diff_engine.collapse_whitespace("  hello   world  ") == "hello world"
+    assert glintdiff.diff_engine.collapse_whitespace("\tlet\t\tx  =   42;\t") == "let x = 42;"
+    assert glintdiff.diff_engine.collapse_whitespace("already clean") == "already clean"
+    assert glintdiff.diff_engine.collapse_whitespace("a\t\r\n  b\t c") == "a b c"
+}
+
+// =============================================================================
+// 8. compute_intraline_spans single-token & punctuation edits
+// =============================================================================
+
+test "compute_intraline_spans isolates single-token edits and punctuation edits" {
+    // Single word token edit
+    let old_w = "let count = compute_total(old_items);"
+    let new_w = "let count = compute_total(new_items);"
+    let (os, ns) = glintdiff.diff_engine.compute_intraline_spans(old_w, new_w)
+    assert os.len() == 3u64
+    assert ns.len() == 3u64
+    assert !os[0u64].emphasized && os[0u64].start == 0u64 && os[0u64].end == 26u64
+    assert os[1u64].emphasized && os[1u64].start == 26u64 && os[1u64].end == 35u64
+    assert !os[2u64].emphasized && os[2u64].start == 35u64 && os[2u64].end == 37u64
+    assert !ns[0u64].emphasized && ns[0u64].start == 0u64 && ns[0u64].end == 26u64
+    assert ns[1u64].emphasized && ns[1u64].start == 26u64 && ns[1u64].end == 35u64
+    assert !ns[2u64].emphasized && ns[2u64].start == 35u64 && ns[2u64].end == 37u64
+
+    // Single-character punctuation edit isolates just the 1-byte separator
+    let (po, pn) = glintdiff.diff_engine.compute_intraline_spans("foo(a, b)", "foo(a; b)")
+    assert po.len() == 3u64
+    assert pn.len() == 3u64
+    assert !po[0u64].emphasized && po[0u64].start == 0u64 && po[0u64].end == 5u64
+    assert po[1u64].emphasized && po[1u64].start == 5u64 && po[1u64].end == 6u64
+    assert !po[2u64].emphasized && po[2u64].start == 6u64 && po[2u64].end == 9u64
+    assert !pn[0u64].emphasized && pn[0u64].start == 0u64 && pn[0u64].end == 5u64
+    assert pn[1u64].emphasized && pn[1u64].start == 5u64 && pn[1u64].end == 6u64
+    assert !pn[2u64].emphasized && pn[2u64].start == 6u64 && pn[2u64].end == 9u64
+
+    // Adjacent operator punctuation (`!=` -> `==`) isolates only the changed char (`!` -> `=`)
+    let (op_o, op_n) = glintdiff.diff_engine.compute_intraline_spans("a != b", "a == b")
+    assert op_o.len() == 3u64
+    assert op_n.len() == 3u64
+    assert !op_o[0u64].emphasized && op_o[0u64].start == 0u64 && op_o[0u64].end == 2u64
+    assert op_o[1u64].emphasized && op_o[1u64].start == 2u64 && op_o[1u64].end == 3u64
+    assert !op_o[2u64].emphasized && op_o[2u64].start == 3u64 && op_o[2u64].end == 6u64
+    assert op_n[1u64].emphasized && op_n[1u64].start == 2u64 && op_n[1u64].end == 3u64
+}
+
+// =============================================================================
+// 9. compute_intraline_spans edge cases & 2048B cap
+// =============================================================================
+
+test "compute_intraline_spans handles empty, identical, pure insert, pure delete, and >2048B cap" {
+    // Both empty
+    let (e_o, e_n) = glintdiff.diff_engine.compute_intraline_spans("", "")
+    assert e_o.is_empty() && e_n.is_empty()
+
+    // Identical non-empty
+    let (id_o, id_n) = glintdiff.diff_engine.compute_intraline_spans("same line", "same line")
+    assert id_o.len() == 1u64 && id_n.len() == 1u64
+    assert !id_o[0u64].emphasized && id_o[0u64].start == 0u64 && id_o[0u64].end == 9u64
+    assert !id_n[0u64].emphasized && id_n[0u64].start == 0u64 && id_n[0u64].end == 9u64
+
+    // Pure whole-line insert & pure whole-line delete
+    let (ins_o, ins_n) = glintdiff.diff_engine.compute_intraline_spans("", "inserted")
+    assert ins_o.is_empty()
+    assert ins_n.len() == 1u64 && ins_n[0u64].emphasized && ins_n[0u64].start == 0u64 && ins_n[0u64].end == 8u64
+
+    let (del_o, del_n) = glintdiff.diff_engine.compute_intraline_spans("deleted", "")
+    assert del_o.len() == 1u64 && del_o[0u64].emphasized && del_o[0u64].start == 0u64 && del_o[0u64].end == 7u64
+    assert del_n.is_empty()
+
+    // Pure mid-line insert & delete
+    let (mi_o, mi_n) = glintdiff.diff_engine.compute_intraline_spans("fn foo()", "fn foo(x: u64)")
+    assert mi_o.len() == 1u64 && !mi_o[0u64].emphasized && mi_o[0u64].end == 8u64
+    assert mi_n.len() == 3u64
+    assert !mi_n[0u64].emphasized && mi_n[0u64].start == 0u64 && mi_n[0u64].end == 7u64
+    assert mi_n[1u64].emphasized && mi_n[1u64].start == 7u64 && mi_n[1u64].end == 13u64
+    assert !mi_n[2u64].emphasized && mi_n[2u64].start == 13u64 && mi_n[2u64].end == 14u64
+
+    let (md_o, md_n) = glintdiff.diff_engine.compute_intraline_spans("fn foo(x: u64)", "fn foo()")
+    assert md_o.len() == 3u64 && md_o[1u64].emphasized && md_o[1u64].start == 7u64 && md_o[1u64].end == 13u64
+    assert md_n.len() == 1u64 && !md_n[0u64].emphasized && md_n[0u64].end == 8u64
+
+    // Exact MAX_INTRALINE_LEN (2048B) is allowed; 2049B is capped to ([], [])
+    let base_2047 = repeat_str("a", 2047u64)
+    let exact_old = "${base_2047}x"
+    let exact_new = "${base_2047}y"
+    assert exact_old.len() == glintdiff.model.MAX_INTRALINE_LEN
+    let (ok_o, ok_n) = glintdiff.diff_engine.compute_intraline_spans(exact_old, exact_new)
+    assert ok_o.len() == 1u64 && ok_o[0u64].emphasized
+    assert ok_n.len() == 1u64 && ok_n[0u64].emphasized
+
+    let over_2049 = repeat_str("a", 2049u64)
+    let (cap1_o, cap1_n) = glintdiff.diff_engine.compute_intraline_spans(over_2049, "short")
+    assert cap1_o.is_empty() && cap1_n.is_empty()
+    let (cap2_o, cap2_n) = glintdiff.diff_engine.compute_intraline_spans("short", over_2049)
+    assert cap2_o.is_empty() && cap2_n.is_empty()
+}
+
+// =============================================================================
+// 10. compute_file_diff add-only & delete-only files
+// =============================================================================
+
+test "compute_file_diff add-only and delete-only files produce single hunks with exact counts" {
+    let opts = glintdiff.model.DiffOptions { context_lines: 3u64 }
+
+    // Add-only file
+    let added = run_diff("src/new.blood", "", "alpha\nbeta\ngamma\n", opts)
+    assert added.total_old_lines == 0u64
+    assert added.total_new_lines == 3u64
+    assert added.additions == 3u64
+    assert added.deletions == 0u64
+    assert added.hidden_after == 0u64
+    assert added.hunks.len() == 1u64
+    assert added.hunks[0u64].old_start == 0u64
+    assert added.hunks[0u64].old_count == 0u64
+    assert added.hunks[0u64].new_start == 1u64
+    assert added.hunks[0u64].new_count == 3u64
+    assert added.hunks[0u64].header == "@@ -0,0 +1,3 @@"
+    assert added.hunks[0u64].hidden_before == 0u64
+    assert added.hunks[0u64].lines.len() == 3u64
+    assert (added.hunks[0u64].lines[0u64].kind is .Added) && added.hunks[0u64].lines[0u64].new_line == 1u64
+    assert (added.hunks[0u64].lines[2u64].kind is .Added) && added.hunks[0u64].lines[2u64].new_line == 3u64
+    assert added.hunks[0u64].side_by_side.len() == 3u64
+    assert !added.hunks[0u64].side_by_side[0u64].has_left && added.hunks[0u64].side_by_side[0u64].has_right
+
+    // Delete-only file
+    let deleted = run_diff("src/old.blood", "one\ntwo\n", "", opts)
+    assert deleted.total_old_lines == 2u64
+    assert deleted.total_new_lines == 0u64
+    assert deleted.additions == 0u64
+    assert deleted.deletions == 2u64
+    assert deleted.hidden_after == 0u64
+    assert deleted.hunks.len() == 1u64
+    assert deleted.hunks[0u64].old_start == 1u64
+    assert deleted.hunks[0u64].old_count == 2u64
+    assert deleted.hunks[0u64].new_start == 0u64
+    assert deleted.hunks[0u64].new_count == 0u64
+    assert deleted.hunks[0u64].header == "@@ -1,2 +0,0 @@"
+    assert deleted.hunks[0u64].hidden_before == 0u64
+    assert deleted.hunks[0u64].lines.len() == 2u64
+    assert (deleted.hunks[0u64].lines[0u64].kind is .Deleted) && deleted.hunks[0u64].lines[0u64].old_line == 1u64
+    assert (deleted.hunks[0u64].lines[1u64].kind is .Deleted) && deleted.hunks[0u64].lines[1u64].old_line == 2u64
+    assert deleted.hunks[0u64].side_by_side.len() == 2u64
+    assert deleted.hunks[0u64].side_by_side[0u64].has_left && !deleted.hunks[0u64].side_by_side[0u64].has_right
+
+    // Empty-to-empty produces zero hunks
+    let empty_diff = run_diff("src/empty.blood", "", "", opts)
+    assert empty_diff.hunks.is_empty()
+    assert empty_diff.additions == 0u64
+    assert empty_diff.deletions == 0u64
+}
+
+// =============================================================================
+// 11. compute_file_diff hunk merging within 2*context vs splitting distant hunks
+// =============================================================================
+
+test "compute_file_diff merges adjacent hunks within 2*context and splits distant hunks" {
+    let base = make_numbered_lines(15u64, 0u64, "", 0u64, "")
+
+    // Edits at line 3 and line 7 -> 3 unchanged lines between them (3 < 2*2 = 4) -> merges into 1 hunk
+    let close_new = make_numbered_lines(15u64, 3u64, "edit_3", 7u64, "edit_7")
+    let d_merged = run_diff("src/hunks.rs", base, close_new, glintdiff.model.DiffOptions { context_lines: 2u64 })
+    assert d_merged.hunks.len() == 1u64
+    assert d_merged.additions == 2u64
+    assert d_merged.deletions == 2u64
+
+    // Edits at line 3 and line 9 -> 5 unchanged lines between them (5 > 2*2 = 4) -> splits into 2 hunks
+    let far_new = make_numbered_lines(15u64, 3u64, "edit_3", 9u64, "edit_9")
+    let d_split = run_diff("src/hunks.rs", base, far_new, glintdiff.model.DiffOptions { context_lines: 2u64 })
+    assert d_split.hunks.len() == 2u64
+    assert d_split.hunks[0u64].hidden_before == 0u64
+    assert d_split.hunks[1u64].hidden_before == 1u64
+    assert d_split.additions == 2u64
+    assert d_split.deletions == 2u64
+
+    // Increasing context_lines to 3 (2*3 = 6 > 5) merges the same distant edits back into 1 hunk
+    let d_remerged = run_diff("src/hunks.rs", base, far_new, glintdiff.model.DiffOptions { context_lines: 3u64 })
+    assert d_remerged.hunks.len() == 1u64
+}
+
+// =============================================================================
+// 12. compute_file_diff expand_all_context
+// =============================================================================
+
+test "compute_file_diff expand_all_context merges file into one hunk with zero hidden lines" {
+    let old_text = make_numbered_lines(20u64, 0u64, "", 0u64, "")
+    let new_text = make_numbered_lines(20u64, 3u64, "changed_3", 17u64, "changed_17")
+
+    let compact = run_diff("src/full.rs", old_text, new_text, glintdiff.model.DiffOptions {
+        context_lines: 1u64,
+        expand_all_context: false,
+    })
+    assert compact.hunks.len() == 2u64
+    assert compact.hunks[0u64].hidden_before == 1u64
+    assert compact.hunks[1u64].hidden_before > 0u64
+    assert compact.hidden_after == 2u64
+
+    let full = run_diff("src/full.rs", old_text, new_text, glintdiff.model.DiffOptions {
+        context_lines: 1u64,
+        expand_all_context: true,
+    })
+    assert full.hunks.len() == 1u64
+    assert full.hunks[0u64].hidden_before == 0u64
+    assert full.hidden_after == 0u64
+    assert full.hunks[0u64].old_start == 1u64
+    assert full.hunks[0u64].old_count == 20u64
+    assert full.hunks[0u64].new_start == 1u64
+    assert full.hunks[0u64].new_count == 20u64
+    assert full.hunks[0u64].lines.len() == 22u64
+    assert full.hunks[0u64].lines[0u64].content == "r1"
+    assert full.hunks[0u64].lines[21u64].content == "r20"
+}
+
+// =============================================================================
+// 13. compute_file_diff expanded_gaps
+// =============================================================================
+
+test "compute_file_diff expanded_gaps expands before hunk 0, between hunks, and after last hunk" {
+    let old_text = make_numbered_lines(25u64, 0u64, "", 0u64, "")
+    let new_text = make_numbered_lines(25u64, 8u64, "mod_8", 18u64, "mod_18")
+
+    let base = run_diff("src/gaps.rs", old_text, new_text, glintdiff.model.DiffOptions { context_lines: 1u64 })
+    assert base.hunks.len() == 2u64
+    assert base.hunks[0u64].hidden_before == 6u64
+    assert base.hunks[1u64].hidden_before == 7u64
+    assert base.hidden_after == 6u64
+    assert base.hunks[0u64].lines.len() == 4u64
+    assert base.hunks[1u64].lines.len() == 4u64
+
+    // Expand gap 0 by 2, gap 1 (between hunks) by 4, and trailing gap 2 by 100 (clamps to 6)
+    let gaps: Map<u64, u64> = Map.new()
+    gaps.insert(0u64, 2u64)
+    gaps.insert(1u64, 4u64)
+    gaps.insert(2u64, 100u64)
+    let exp = run_diff("src/gaps.rs", old_text, new_text, glintdiff.model.DiffOptions {
+        context_lines: 1u64,
+        expanded_gaps: gaps,
+    })
+    assert exp.hunks.len() == 2u64
+    assert exp.hunks[0u64].hidden_before == 4u64
+    assert exp.hunks[0u64].old_start == 5u64
+    assert exp.hunks[0u64].lines.len() == 6u64
+    assert exp.hunks[0u64].lines[0u64].content == "r5"
+    assert exp.hunks[0u64].lines[0u64].old_line == 5u64
+
+    assert exp.hunks[1u64].hidden_before == 3u64
+    assert exp.hunks[1u64].old_start == 13u64
+    assert exp.hunks[1u64].lines[0u64].content == "r13"
+    assert exp.hunks[1u64].lines[0u64].old_line == 13u64
+
+    assert exp.hidden_after == 0u64
+    assert exp.hunks[1u64].lines.len() == 14u64
+    assert exp.hunks[1u64].lines[13u64].content == "r25"
+    assert exp.hunks[1u64].lines[13u64].new_line == 25u64
+
+    // Expanding context must never alter content-based hunk hashes
+    assert exp.hunks[0u64].hunk_hash == base.hunks[0u64].hunk_hash
+    assert exp.hunks[1u64].hunk_hash == base.hunks[1u64].hunk_hash
+}
+
+// =============================================================================
+// 14. compute_file_diff ignore_whitespace
+// =============================================================================
+
+test "compute_file_diff ignore_whitespace collapses whitespace diffs while preserving original text" {
+    let old_text = "    let   alpha = 1;\nlet beta = 10;\n\tlet\tgamma  =  3;\n"
+    let new_text = "  let alpha = 1;\nlet beta = 20;\n  let   gamma = 3;\n"
+
+    let strict = run_diff("src/ws.rs", old_text, new_text, glintdiff.model.DiffOptions { ignore_whitespace: false })
+    assert strict.additions == 3u64
+    assert strict.deletions == 3u64
+
+    let relaxed = run_diff("src/ws.rs", old_text, new_text, glintdiff.model.DiffOptions { ignore_whitespace: true })
+    assert relaxed.hunks.len() == 1u64
+    assert relaxed.additions == 1u64
+    assert relaxed.deletions == 1u64
+    assert relaxed.hunks[0u64].lines.len() == 4u64
+    assert (relaxed.hunks[0u64].lines[0u64].kind is .Context)
+    assert relaxed.hunks[0u64].lines[0u64].content == "  let alpha = 1;"
+    assert (relaxed.hunks[0u64].lines[1u64].kind is .Deleted)
+    assert relaxed.hunks[0u64].lines[1u64].content == "let beta = 10;"
+    assert (relaxed.hunks[0u64].lines[2u64].kind is .Added)
+    assert relaxed.hunks[0u64].lines[2u64].content == "let beta = 20;"
+    assert (relaxed.hunks[0u64].lines[3u64].kind is .Context)
+    assert relaxed.hunks[0u64].lines[3u64].content == "  let   gamma = 3;"
+
+    // Pure whitespace diff produces zero hunks when ignore_whitespace is enabled
+    let only_ws = run_diff(
+        "src/ws.rs",
+        "  fn   run(x: u64)   {}\n",
+        "\tfn run(x: u64) {}\n",
+        glintdiff.model.DiffOptions { ignore_whitespace: true },
+    )
+    assert only_ws.hunks.is_empty()
+    assert only_ws.additions == 0u64
+    assert only_ws.deletions == 0u64
+}
+
+// =============================================================================
+// 15. compute_file_diff MAX_LINE_DISPLAY_CHARS cut & hides_changes
+// =============================================================================
+
+test "compute_file_diff applies MAX_LINE_DISPLAY_CHARS cut and hides_changes flag" {
+    let opts = glintdiff.model.DiffOptions { context_lines: 1u64 }
+    let pad_9996 = repeat_str("a", 9996u64)
+
+    // 1. Change strictly BEFORE 10,000-char cut with identical hidden tail -> hides_changes == false
+    let old_before = "OLD_${pad_9996}SAME_TAIL_12345\n"
+    let new_before = "NEW_${pad_9996}SAME_TAIL_12345\n"
+    let d_before = run_diff("src/long.txt", old_before, new_before, opts)
+    assert d_before.hunks.len() == 1u64
+    assert d_before.hunks[0u64].lines[0u64].shown_bytes == glintdiff.model.MAX_LINE_DISPLAY_CHARS
+    assert d_before.hunks[0u64].lines[0u64].hidden_chars == 15u64
+    assert !d_before.hunks[0u64].lines[0u64].hides_changes
+    assert d_before.hunks[0u64].lines[1u64].shown_bytes == glintdiff.model.MAX_LINE_DISPLAY_CHARS
+    assert d_before.hunks[0u64].lines[1u64].hidden_chars == 15u64
+    assert !d_before.hunks[0u64].lines[1u64].hides_changes
+
+    // 2. Change AFTER 10,000-char cut -> hides_changes == true on both sides
+    let prefix_10k = repeat_str("abcdefghij", 1000u64)
+    let old_after = "${prefix_10k}OLD_TAIL_1\n"
+    let new_after = "${prefix_10k}NEW_TAIL_2\n"
+    let d_after = run_diff("src/long.txt", old_after, new_after, opts)
+    assert d_after.hunks.len() == 1u64
+    assert d_after.hunks[0u64].lines[0u64].shown_bytes == 10_000u64
+    assert d_after.hunks[0u64].lines[0u64].hidden_chars == 10u64
+    assert d_after.hunks[0u64].lines[0u64].hides_changes
+    assert d_after.hunks[0u64].lines[1u64].shown_bytes == 10_000u64
+    assert d_after.hunks[0u64].lines[1u64].hidden_chars == 10u64
+    assert d_after.hunks[0u64].lines[1u64].hides_changes
+
+    // 3. Unpaired added long line always marks hides_changes == true
+    let d_unpaired = run_diff("src/long.txt", "", "${prefix_10k}EXTRA_TAIL_123456789\n", opts)
+    assert d_unpaired.hunks[0u64].lines[0u64].shown_bytes == 10_000u64
+    assert d_unpaired.hunks[0u64].lines[0u64].hidden_chars == 20u64
+    assert d_unpaired.hunks[0u64].lines[0u64].hides_changes
+
+    // 4. Multi-byte UTF-8 boundary: leading 2-byte char + 9999 ASCII + 5 tail chars -> shown_bytes == 10001
+    let pad_9999 = repeat_str("x", 9999u64)
+    let d_utf8 = run_diff("src/utf8.txt", "", "é${pad_9999}yyyyy\n", opts)
+    assert d_utf8.hunks[0u64].lines[0u64].shown_bytes == 10_001u64
+    assert d_utf8.hunks[0u64].lines[0u64].hidden_chars == 5u64
+    assert d_utf8.hunks[0u64].lines[0u64].hides_changes
+}
+
+// =============================================================================
+// 16. compute_file_diff side_by_side alignment
+// =============================================================================
+
+test "compute_file_diff side_by_side aligns unbalanced delete/add blocks accurately" {
+    let opts = glintdiff.model.DiffOptions { context_lines: 1u64 }
+
+    // 1 delete vs 3 adds -> 1 paired row + 2 right-only rows
+    let d_more_add = run_diff("src/a.rs", "top\nd1\nbot\n", "top\na1\na2\na3\nbot\n", opts)
+    let rows1 = d_more_add.hunks[0u64].side_by_side.view_of()
+    assert rows1.len() == 5u64
+    assert rows1[0u64].has_left && rows1[0u64].has_right && (rows1[0u64].left.kind is .Context)
+    assert rows1[1u64].has_left && rows1[1u64].has_right
+    assert rows1[1u64].left.content == "d1" && rows1[1u64].right.content == "a1"
+    assert !rows1[2u64].has_left && rows1[2u64].has_right && rows1[2u64].right.content == "a2"
+    assert !rows1[3u64].has_left && rows1[3u64].has_right && rows1[3u64].right.content == "a3"
+    assert rows1[4u64].has_left && rows1[4u64].has_right && (rows1[4u64].right.kind is .Context)
+
+    // 3 deletes vs 1 add -> 1 paired row + 2 left-only rows
+    let d_more_del = run_diff("src/a.rs", "top\nd1\nd2\nd3\nbot\n", "top\na1\nbot\n", opts)
+    let rows2 = d_more_del.hunks[0u64].side_by_side.view_of()
+    assert rows2.len() == 5u64
+    assert rows2[1u64].has_left && rows2[1u64].has_right
+    assert rows2[1u64].left.content == "d1" && rows2[1u64].right.content == "a1"
+    assert rows2[2u64].has_left && !rows2[2u64].has_right && rows2[2u64].left.content == "d2"
+    assert rows2[3u64].has_left && !rows2[3u64].has_right && rows2[3u64].left.content == "d3"
+
+    // Pure mid-file insert (0 deletes, 2 adds)
+    let d_ins = run_diff("src/a.rs", "top\nbot\n", "top\na1\na2\nbot\n", opts)
+    let rows3 = d_ins.hunks[0u64].side_by_side.view_of()
+    assert rows3.len() == 4u64
+    assert !rows3[1u64].has_left && rows3[1u64].has_right && rows3[1u64].right.content == "a1"
+    assert !rows3[2u64].has_left && rows3[2u64].has_right && rows3[2u64].right.content == "a2"
+
+    // Pure mid-file delete (2 deletes, 0 adds)
+    let d_del = run_diff("src/a.rs", "top\nd1\nd2\nbot\n", "top\nbot\n", opts)
+    let rows4 = d_del.hunks[0u64].side_by_side.view_of()
+    assert rows4.len() == 4u64
+    assert rows4[1u64].has_left && !rows4[1u64].has_right && rows4[1u64].left.content == "d1"
+    assert rows4[2u64].has_left && !rows4[2u64].has_right && rows4[2u64].left.content == "d2"
+}
+
+// =============================================================================
+// 17. build_source_lines gutters & comment markers
+// =============================================================================
+
+test "build_source_lines populates Added, Modified, DeletedBelow gutters and comment markers" {
+    let old_text = "keep_1\nold_mod\nkeep_3\nto_delete\nkeep_5\nkeep_6\n"
+    let new_text = "keep_1\nnew_mod\nkeep_3\nkeep_5\nadded_line\nkeep_6\n"
+    let fd = run_diff("src/view.rs", old_text, new_text, glintdiff.model.DiffOptions { context_lines: 3u64 })
+
+    let comments: Vec<glintdiff.model.ReviewComment> = [
+        // Open Line comment on new line 2 -> marks line 2
+        glintdiff.model.ReviewComment {
+            id: 1i64,
+            path: "src/view.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 2u64,
+            state: .Open,
+        },
+        // Addressed Range comment on new lines 4..=5 -> marks lines 4 and 5
+        glintdiff.model.ReviewComment {
+            id: 2i64,
+            path: "src/view.rs",
+            anchor_kind: .Range,
+            side: .New,
+            start_line: 4u64,
+            end_line: 5u64,
+            state: .Addressed,
+        },
+        // Resolved comment on line 1 -> ignored
+        glintdiff.model.ReviewComment {
+            id: 3i64,
+            path: "src/view.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 1u64,
+            state: .Resolved,
+        },
+        // Old-side comment on line 6 -> ignored in Source view
+        glintdiff.model.ReviewComment {
+            id: 4i64,
+            path: "src/view.rs",
+            anchor_kind: .Line,
+            side: .Old,
+            start_line: 6u64,
+            state: .Open,
+        },
+        // Other path comment on line 1 -> ignored
+        glintdiff.model.ReviewComment {
+            id: 5i64,
+            path: "src/other.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 1u64,
+            state: .Open,
+        },
+        // File-level comment -> does not mark a specific line
+        glintdiff.model.ReviewComment {
+            id: 6i64,
+            path: "src/view.rs",
+            anchor_kind: .File,
+            side: .New,
+            start_line: 1u64,
+            state: .Open,
+        },
+    ]
+
+    let lines = glintdiff.diff_engine.build_source_lines("src/view.rs", new_text, fd, comments.view_of())
+    assert lines.len() == 6u64
+    assert lines[0u64].line_no == 1u64 && (lines[0u64].gutter is .None) && !lines[0u64].has_comment
+    assert lines[1u64].line_no == 2u64 && (lines[1u64].gutter is .Modified) && lines[1u64].has_comment
+    assert lines[2u64].line_no == 3u64 && (lines[2u64].gutter is .DeletedBelow) && !lines[2u64].has_comment
+    assert lines[3u64].line_no == 4u64 && (lines[3u64].gutter is .None) && lines[3u64].has_comment
+    assert lines[4u64].line_no == 5u64 && (lines[4u64].gutter is .Added) && lines[4u64].has_comment
+    assert lines[5u64].line_no == 6u64 && (lines[5u64].gutter is .None) && !lines[5u64].has_comment
+
+    // Empty source yields empty vec
+    let empty_src = glintdiff.diff_engine.build_source_lines("src/view.rs", "", fd, comments.view_of())
+    assert empty_src.is_empty()
+}
+
+// =============================================================================
+// 18. lang_name_for_path & highlight_line
+// =============================================================================
+
+test "lang_name_for_path and highlight_line cover Blood, Rust, TS, Python, Go, SQL, Markdown, TOML" {
+    assert glintdiff.diff_engine.lang_name_for_path("src/main.blood") == "blood"
+    assert glintdiff.diff_engine.language_display_name("src/main.blood") == "Blood"
+    assert glintdiff.diff_engine.lang_name_for_path("src/lib.rs") == "rust"
+    assert glintdiff.diff_engine.language_display_name("src/lib.rs") == "Rust"
+    assert glintdiff.diff_engine.lang_name_for_path("web/app.ts") == "ts"
+    assert glintdiff.diff_engine.language_display_name("web/app.ts") == "TypeScript"
+    assert glintdiff.diff_engine.lang_name_for_path("scripts/run.py") == "python"
+    assert glintdiff.diff_engine.language_display_name("scripts/run.py") == "Python"
+    assert glintdiff.diff_engine.lang_name_for_path("cmd/server.go") == "go"
+    assert glintdiff.diff_engine.language_display_name("cmd/server.go") == "Go"
+    assert glintdiff.diff_engine.lang_name_for_path("db/schema.sql") == "sql"
+    assert glintdiff.diff_engine.language_display_name("db/schema.sql") == "SQL"
+    assert glintdiff.diff_engine.lang_name_for_path("docs/guide.md") == "md"
+    assert glintdiff.diff_engine.language_display_name("docs/guide.md") == "Markdown"
+    assert glintdiff.diff_engine.lang_name_for_path("Cargo.toml") == "toml"
+    assert glintdiff.diff_engine.language_display_name("Cargo.toml") == "TOML"
+    assert glintdiff.diff_engine.lang_name_for_path(".gitignore") == "gitignore"
+    assert glintdiff.diff_engine.lang_name_for_path("Dockerfile") == "sh"
+
+    // Blood
+    let lex_blood = syntax.start("blood")
+    let blood_line = "pub fn add(x: u64) -> u64 { return x + 1 } // sum"
+    let s_blood = glintdiff.diff_engine.highlight_line(mut lex_blood, "blood", blood_line)
+    assert spans_cover_len(s_blood.view_of(), blood_line.len())
+    assert spans_have_tone(s_blood.view_of(), .Keyword)
+    assert spans_have_tone(s_blood.view_of(), .Comment)
+
+    // Rust
+    let lex_rust = syntax.start("rust")
+    let rust_line = "pub fn greet() -> &'static str { \"hello\" } // ok"
+    let s_rust = glintdiff.diff_engine.highlight_line(mut lex_rust, "rust", rust_line)
+    assert spans_cover_len(s_rust.view_of(), rust_line.len())
+    assert spans_have_tone(s_rust.view_of(), .Keyword)
+    assert spans_have_tone(s_rust.view_of(), .StringLit)
+    assert spans_have_tone(s_rust.view_of(), .Comment)
+
+    // TypeScript
+    let lex_ts = syntax.start("ts")
+    let ts_line = "export const label = \"glint\"; // ts"
+    let s_ts = glintdiff.diff_engine.highlight_line(mut lex_ts, "ts", ts_line)
+    assert spans_cover_len(s_ts.view_of(), ts_line.len())
+    assert spans_have_tone(s_ts.view_of(), .Keyword)
+    assert spans_have_tone(s_ts.view_of(), .StringLit)
+    assert spans_have_tone(s_ts.view_of(), .Comment)
+
+    // Python
+    let lex_py = syntax.start("python")
+    let py_line = "def solve(n): return \"ok\" # py"
+    let s_py = glintdiff.diff_engine.highlight_line(mut lex_py, "python", py_line)
+    assert spans_cover_len(s_py.view_of(), py_line.len())
+    assert spans_have_tone(s_py.view_of(), .Keyword)
+    assert spans_have_tone(s_py.view_of(), .StringLit)
+    assert spans_have_tone(s_py.view_of(), .Comment)
+
+    // Go (dedicated highlighter)
+    let lex_go = syntax.start("generic")
+    let go_line = "func main() { var x int = 42 // go }"
+    let s_go = glintdiff.diff_engine.highlight_line(mut lex_go, "go", go_line)
+    assert spans_cover_len(s_go.view_of(), go_line.len())
+    assert spans_have_tone(s_go.view_of(), .Keyword)
+    assert spans_have_tone(s_go.view_of(), .Function)
+    assert spans_have_tone(s_go.view_of(), .Type)
+    assert spans_have_tone(s_go.view_of(), .Number)
+    assert spans_have_tone(s_go.view_of(), .Comment)
+
+    // SQL
+    let lex_sql = syntax.start("sql")
+    let sql_line = "SELECT id FROM users WHERE name = 'alice' -- query"
+    let s_sql = glintdiff.diff_engine.highlight_line(mut lex_sql, "sql", sql_line)
+    assert spans_cover_len(s_sql.view_of(), sql_line.len())
+    assert spans_have_non_plain(s_sql.view_of())
+
+    // Markdown (dedicated highlighter)
+    let lex_md = syntax.start("generic")
+    let md_h = glintdiff.diff_engine.highlight_line(mut lex_md, "md", "# Title")
+    assert spans_cover_len(md_h.view_of(), 7u64) && spans_have_tone(md_h.view_of(), .Keyword)
+    let md_q = glintdiff.diff_engine.highlight_line(mut lex_md, "md", "> quote")
+    assert spans_cover_len(md_q.view_of(), 7u64) && spans_have_tone(md_q.view_of(), .Comment)
+    let md_inline = "See `code` and [link] and **bold**"
+    let md_i = glintdiff.diff_engine.highlight_line(mut lex_md, "md", md_inline)
+    assert spans_cover_len(md_i.view_of(), md_inline.len())
+    assert spans_have_tone(md_i.view_of(), .StringLit)
+    assert spans_have_tone(md_i.view_of(), .Function)
+    assert spans_have_tone(md_i.view_of(), .Constant)
+
+    // TOML
+    let lex_toml = syntax.start("toml")
+    let toml_line = "name = \"glintdiff\" # config"
+    let s_toml = glintdiff.diff_engine.highlight_line(mut lex_toml, "toml", toml_line)
+    assert spans_cover_len(s_toml.view_of(), toml_line.len())
+    assert spans_have_non_plain(s_toml.view_of())
+    assert spans_have_tone(s_toml.view_of(), .StringLit)
+
+    // Empty line produces no spans
+    let s_empty = glintdiff.diff_engine.highlight_line(mut lex_rust, "rust", "")
+    assert s_empty.is_empty()
+}
+
+// =============================================================================
+// 19. parse_gitattributes precedence, negation, reset (!attr), and =false
+// =============================================================================
+
+test "parse_gitattributes enforces later-rule precedence, negation, reset (!attr), and =false" {
+    let content = "# comment line\n\n!ignored_pat.rs linguist-generated\nsingle_token\n*.pb.rs linguist-generated\nsrc/handwritten.pb.rs -linguist-generated\n*.custom linguist-generated=TRUE\nsrc/keep.custom linguist-generated=false\n*.lock -linguist-generated\nCargo.lock !linguist-generated\n/root_only.rs linguist-documentation\ndocs/notes.md -linguist-documentation\nassets/text.bin -binary\n"
+    let attrs = glintdiff.classify.parse_gitattributes(content)
+    assert attrs.rules.len() == 9u64
+
+    let plain = glintdiff.classify.ClassifyFlags {}
+    let bin_flag = glintdiff.classify.ClassifyFlags { is_binary: true, is_submodule: false }
+
+    // Later rule `-linguist-generated` beats earlier `linguist-generated` and heuristic
+    assert glintdiff.classify.classify_path("gen/api.pb.rs", plain, attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("src/handwritten.pb.rs", plain, attrs) is .Source
+
+    // `=TRUE` vs `=false` (case-insensitive)
+    assert glintdiff.classify.classify_path("out/data.custom", plain, attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("src/keep.custom", plain, attrs) is .Source
+
+    // `-attr` suppresses heuristic for yarn.lock, while `!attr` resets Cargo.lock back to heuristic
+    assert glintdiff.classify.classify_path("yarn.lock", plain, attrs) is .Source
+    assert glintdiff.classify.classify_path("Cargo.lock", plain, attrs) is .GeneratedOrBinary
+
+    // Leading-slash pattern only matches repo root, not nested directories
+    assert glintdiff.classify.classify_path("root_only.rs", plain, attrs) is .Docs
+    assert glintdiff.classify.classify_path("sub/root_only.rs", plain, attrs) is .Source
+
+    // `-linguist-documentation` suppresses doc heuristic
+    assert glintdiff.classify.classify_path("docs/notes.md", plain, attrs) is .Source
+
+    // `-binary` overrides `is_binary: true` flag
+    assert glintdiff.classify.classify_path("assets/text.bin", bin_flag, attrs) is .Source
+}
+
+// =============================================================================
+// 20. classify_path lockfiles, minified, generated, vendored & binary precedence
+// =============================================================================
+
+test "classify_path matches lockfiles, minified, generated, vendored, and binary precedence" {
+    let empty_attrs = glintdiff.classify.GitAttributes {}
+    let plain = glintdiff.classify.ClassifyFlags {}
+    let bin_flag = glintdiff.classify.ClassifyFlags { is_binary: true, is_submodule: false }
+
+    // Lockfiles
+    assert glintdiff.classify.is_generated_or_lockfile("Cargo.lock")
+    assert glintdiff.classify.classify_path("Cargo.lock", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("package-lock.json", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("pnpm-lock.yaml", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("go.sum", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("package.lock", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("uv.lock", plain, empty_attrs) is .GeneratedOrBinary
+
+    // Minified, bundles, sourcemaps & snapshots
+    assert glintdiff.classify.classify_path("static/app.min.js", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("static/theme.min.css", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("web/app.bundle.js", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("web/app.js.map", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("tests/ui.snap", plain, empty_attrs) is .GeneratedOrBinary
+
+    // Generated code suffixes
+    assert glintdiff.classify.classify_path("proto/rpc.pb.go", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("proto/rpc_pb2.py", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("src/schema.generated.ts", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("src/client.gen.go", plain, empty_attrs) is .GeneratedOrBinary
+
+    // Vendored & generated directories beat Docs, Tests, and Config
+    assert glintdiff.classify.classify_path("vendor/README.md", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("third_party/zlib/adler.c", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("node_modules/pkg/package.json", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("generated/parser_test.rs", plain, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("__snapshots__/card.snap", plain, empty_attrs) is .GeneratedOrBinary
+
+    // Binary flag beats Source, Docs, and ConfigAndBuild
+    assert glintdiff.classify.classify_path("src/main.rs", bin_flag, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("README.md", bin_flag, empty_attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("Cargo.toml", bin_flag, empty_attrs) is .GeneratedOrBinary
+
+    // Explicit `binary` attribute beats source even when is_binary flag is false
+    let bin_attrs = glintdiff.classify.parse_gitattributes("*.dat binary\n")
+    assert glintdiff.classify.classify_path("assets/weights.dat", plain, bin_attrs) is .GeneratedOrBinary
+}
+
+// =============================================================================
+// 21. classify_path submodule precedence
+// =============================================================================
+
+test "classify_path submodule always classifies as ConfigAndBuild even under linguist-vendored" {
+    let attrs = glintdiff.classify.parse_gitattributes(
+        "* linguist-vendored linguist-generated binary linguist-documentation\n",
+    )
+    let sub_only = glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: true }
+    let sub_and_bin = glintdiff.classify.ClassifyFlags { is_binary: true, is_submodule: true }
+    let non_sub = glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }
+
+    assert glintdiff.classify.classify_path("vendor/submod", sub_only, attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path("third_party/ext", sub_and_bin, attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path("docs/manual", sub_only, attrs) is .ConfigAndBuild
+
+    // Same path without is_submodule is classified by gitattributes -> GeneratedOrBinary
+    assert glintdiff.classify.classify_path("vendor/submod", non_sub, attrs) is .GeneratedOrBinary
+}
+
+// =============================================================================
+// 22. classify_path Docs, ConfigAndBuild, Tests, and Source separation
+// =============================================================================
+
+test "classify_path separates Docs, ConfigAndBuild, Tests, and Source accurately" {
+    let empty_attrs = glintdiff.classify.GitAttributes {}
+    let plain = glintdiff.classify.ClassifyFlags {}
+
+    // Docs
+    assert glintdiff.classify.classify_path("README.md", plain, empty_attrs) is .Docs
+    assert glintdiff.classify.classify_path("docs/architecture.md", plain, empty_attrs) is .Docs
+    assert glintdiff.classify.classify_path("doc/guide.rst", plain, empty_attrs) is .Docs
+    assert glintdiff.classify.classify_path("CHANGELOG", plain, empty_attrs) is .Docs
+    assert glintdiff.classify.classify_path("LICENSE.txt", plain, empty_attrs) is .Docs
+    // Docs precedence beats ConfigAndBuild & Tests
+    assert glintdiff.classify.classify_path("docs/config.toml", plain, empty_attrs) is .Docs
+    assert glintdiff.classify.classify_path("tests/README.md", plain, empty_attrs) is .Docs
+
+    // ConfigAndBuild
+    assert glintdiff.classify.classify_path("Cargo.toml", plain, empty_attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path("package.blood", plain, empty_attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path("workspace.blood", plain, empty_attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path("Makefile", plain, empty_attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path("Dockerfile.prod", plain, empty_attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path(".github/workflows/ci.yml", plain, empty_attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path("vite.config.ts", plain, empty_attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path("infra/main.hcl", plain, empty_attrs) is .ConfigAndBuild
+    // ConfigAndBuild precedence beats Tests
+    assert glintdiff.classify.classify_path("tests/Cargo.toml", plain, empty_attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path(".github/test_helper.sh", plain, empty_attrs) is .ConfigAndBuild
+
+    // Tests
+    assert glintdiff.classify.classify_path("tests/parser_test.rs", plain, empty_attrs) is .Tests
+    assert glintdiff.classify.classify_path("src/diff_triage_tests.blood", plain, empty_attrs) is .Tests
+    assert glintdiff.classify.classify_path("web/cart.test.ts", plain, empty_attrs) is .Tests
+    assert glintdiff.classify.classify_path("web/cart.spec.tsx", plain, empty_attrs) is .Tests
+    assert glintdiff.classify.classify_path("py/test_solver.py", plain, empty_attrs) is .Tests
+    assert glintdiff.classify.classify_path("__tests__/modal.js", plain, empty_attrs) is .Tests
+    assert glintdiff.classify.classify_path("java/UserTest.java", plain, empty_attrs) is .Tests
+    assert glintdiff.classify.classify_path("swift/RouterSpec.swift", plain, empty_attrs) is .Tests
+
+    // Source
+    assert glintdiff.classify.classify_path("src/main.blood", plain, empty_attrs) is .Source
+    assert glintdiff.classify.classify_path("src/diff_engine.rs", plain, empty_attrs) is .Source
+    assert glintdiff.classify.classify_path("web/App.tsx", plain, empty_attrs) is .Source
+    assert glintdiff.classify.classify_path("cmd/server/main.go", plain, empty_attrs) is .Source
+    assert glintdiff.classify.classify_path("lib/pricing.py", plain, empty_attrs) is .Source
+}
+
+// =============================================================================
+// 23. effective_bucket elevation rules
+// =============================================================================
+
+test "effective_bucket elevates Stale, Flagged, Question, and addressed comments to StaleOrFlagged" {
+    let stale = glintdiff.model.FileChangeStat {
+        path: "src/a.rs",
+        base_bucket: .Source,
+        status: .Stale,
+    }
+    assert glintdiff.classify.effective_bucket(stale) is .StaleOrFlagged
+
+    let flagged = glintdiff.model.FileChangeStat {
+        path: "tests/a_test.rs",
+        base_bucket: .Tests,
+        status: .Flagged,
+    }
+    assert glintdiff.classify.effective_bucket(flagged) is .StaleOrFlagged
+
+    let question = glintdiff.model.FileChangeStat {
+        path: "docs/spec.md",
+        base_bucket: .Docs,
+        status: .Question,
+    }
+    assert glintdiff.classify.effective_bucket(question) is .StaleOrFlagged
+
+    // Addressed comments elevate even Reviewed or GeneratedOrBinary files
+    let reviewed_addressed = glintdiff.model.FileChangeStat {
+        path: "Cargo.toml",
+        base_bucket: .ConfigAndBuild,
+        status: .Reviewed,
+        addressed_comments: 1u64,
+    }
+    assert glintdiff.classify.effective_bucket(reviewed_addressed) is .StaleOrFlagged
+
+    let gen_addressed = glintdiff.model.FileChangeStat {
+        path: "Cargo.lock",
+        base_bucket: .GeneratedOrBinary,
+        status: .Unreviewed,
+        addressed_comments: 2u64,
+    }
+    assert glintdiff.classify.effective_bucket(gen_addressed) is .StaleOrFlagged
+
+    // Open comments alone do NOT elevate Unreviewed/Reviewed files
+    let unrev_open = glintdiff.model.FileChangeStat {
+        path: "src/b.rs",
+        base_bucket: .Source,
+        status: .Unreviewed,
+        open_comments: 4u64,
+        addressed_comments: 0u64,
+    }
+    assert glintdiff.classify.effective_bucket(unrev_open) is .Source
+
+    let rev_clean = glintdiff.model.FileChangeStat {
+        path: "tests/b_test.rs",
+        base_bucket: .Tests,
+        status: .Reviewed,
+        open_comments: 0u64,
+        addressed_comments: 0u64,
+    }
+    assert glintdiff.classify.effective_bucket(rev_clean) is .Tests
+}
+
+// =============================================================================
+// 24. overview_rail Split/Unified/Source bands, merge & bucket clamping
+// =============================================================================
+
+test "overview_rail builds Split/Unified/Source bands, merges Added+Deleted to Changed, clamps buckets" {
+    // Direct merge_hunk_kind truth table
+    assert glintdiff.overview_rail.merge_hunk_kind(.Added, .Added) is .Added
+    assert glintdiff.overview_rail.merge_hunk_kind(.Deleted, .Deleted) is .Deleted
+    assert glintdiff.overview_rail.merge_hunk_kind(.Changed, .Changed) is .Changed
+    assert glintdiff.overview_rail.merge_hunk_kind(.Added, .Deleted) is .Changed
+    assert glintdiff.overview_rail.merge_hunk_kind(.Deleted, .Added) is .Changed
+    assert glintdiff.overview_rail.merge_hunk_kind(.Added, .Changed) is .Changed
+    assert glintdiff.overview_rail.merge_hunk_kind(.Deleted, .Changed) is .Changed
+
+    // Build a 2-hunk diff: hunk 0 pure Added (reviewed), hunk 1 pure Deleted (unreviewed)
+    let old_text = "r1\nr2\nr3\nr4\nr5\nr6\nr7\nr8\nr9\nr10\ndel_a\ndel_b\nr13\nr14\n"
+    let new_text = "r1\nins_a\nins_b\nr2\nr3\nr4\nr5\nr6\nr7\nr8\nr9\nr10\nr13\nr14\n"
+    let opts = glintdiff.model.DiffOptions { context_lines: 1u64 }
+    let prelim = run_diff("src/rail.rs", old_text, new_text, opts)
+    assert prelim.hunks.len() == 2u64
+
+    let saved: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    saved.insert(prelim.hunks[0u64].hunk_hash.clone(), .Reviewed)
+    let fd = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/rail.rs",
+            old_path: "",
+            old_text,
+            new_text,
+        },
+        opts,
+        saved,
+        false,
+    )
+    assert fd.hunks.len() == 2u64
+
+    let comments: Vec<glintdiff.model.ReviewComment> = [
+        glintdiff.model.ReviewComment {
+            id: 1i64,
+            path: "src/rail.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 2u64,
+            state: .Open,
+        },
+        glintdiff.model.ReviewComment {
+            id: 2i64,
+            path: "src/rail.rs",
+            anchor_kind: .Hunk,
+            hunk_hash: fd.hunks[1u64].hunk_hash.clone(),
+            state: .Addressed,
+        },
+        glintdiff.model.ReviewComment {
+            id: 3i64,
+            path: "src/rail.rs",
+            anchor_kind: .File,
+            state: .Open,
+        },
+        glintdiff.model.ReviewComment {
+            id: 4i64,
+            path: "src/rail.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 3u64,
+            state: .Resolved,
+        },
+    ]
+
+    let split_marks = glintdiff.overview_rail.build_diff_overview(fd, .Split, comments.view_of())
+    let unified_marks = glintdiff.overview_rail.build_diff_overview(fd, .Unified, comments.view_of())
+    assert split_marks.hunks.len() == 2u64
+    assert unified_marks.hunks.len() == 2u64
+    assert (split_marks.hunks[0u64].kind is .Added) && split_marks.hunks[0u64].reviewed
+    assert (split_marks.hunks[1u64].kind is .Deleted) && !split_marks.hunks[1u64].reviewed
+    assert (unified_marks.hunks[0u64].kind is .Added) && unified_marks.hunks[0u64].reviewed
+    assert (unified_marks.hunks[1u64].kind is .Deleted) && !unified_marks.hunks[1u64].reviewed
+    // 3 non-resolved comments placed (line, hunk, file); resolved ignored
+    assert split_marks.ticks.len() == 3u64
+    assert unified_marks.ticks.len() == 3u64
+
+    // Paired replace hunk has more rows in Unified than Split
+    let rep_fd = run_diff("src/rep.rs", "a\nx1\nx2\nb\n", "a\ny1\ny2\nb\n", opts)
+    let no_comments: Vec<glintdiff.model.ReviewComment> = []
+    let rep_split = glintdiff.overview_rail.build_diff_overview(rep_fd, .Split, no_comments.view_of())
+    let rep_uni = glintdiff.overview_rail.build_diff_overview(rep_fd, .Unified, no_comments.view_of())
+    assert rep_uni.total_rows > rep_split.total_rows
+    assert rep_split.hunks[0u64].kind is .Changed
+
+    // Clamping: 0 -> 1 bucket (merges Added + Deleted -> Changed and reviewed: true && false == false)
+    let clamped_lo = glintdiff.overview_rail.project_overview(split_marks, 0u64)
+    assert clamped_lo.len() == 1u64
+    assert clamped_lo[0u64].has_hunk
+    assert clamped_lo[0u64].hunk_kind is .Changed
+    assert !clamped_lo[0u64].hunk_reviewed
+    assert clamped_lo[0u64].has_comment
+
+    // Clamping: > MAX_BUCKETS clamps to MAX_BUCKETS (4096)
+    let clamped_hi = glintdiff.overview_rail.project_overview(split_marks, 100_000u64)
+    assert clamped_hi.len() == glintdiff.model.MAX_BUCKETS
+
+    // Source overview merges adjacent Added + DeletedBelow into Changed and records Comment + FindMatch
+    let src_lines: Vec<glintdiff.model.SourceLine> = [
+        glintdiff.model.SourceLine { line_no: 1u64, gutter: .None },
+        glintdiff.model.SourceLine { line_no: 2u64, gutter: .Added },
+        glintdiff.model.SourceLine { line_no: 3u64, gutter: .Added, has_comment: true },
+        glintdiff.model.SourceLine { line_no: 4u64, gutter: .None },
+        glintdiff.model.SourceLine { line_no: 5u64, gutter: .Added },
+        glintdiff.model.SourceLine { line_no: 6u64, gutter: .DeletedBelow },
+        glintdiff.model.SourceLine { line_no: 7u64, gutter: .None },
+    ]
+    let finds: Vec<glintdiff.model.InFileMatch> = [
+        glintdiff.model.InFileMatch { line: 7u64, col_start: 0u64, col_end: 4u64 },
+    ]
+    let src_marks = glintdiff.overview_rail.build_source_overview(src_lines.view_of(), finds.view_of())
+    assert src_marks.total_rows == 7u64
+    assert src_marks.hunks.len() == 2u64
+    assert src_marks.hunks[0u64].start == 1u64 && src_marks.hunks[0u64].end == 3u64
+    assert src_marks.hunks[0u64].kind is .Added
+    assert src_marks.hunks[1u64].start == 4u64 && src_marks.hunks[1u64].end == 6u64
+    assert src_marks.hunks[1u64].kind is .Changed
+    assert src_marks.ticks.len() == 2u64
+    assert (src_marks.ticks[0u64].kind is .Comment) && src_marks.ticks[0u64].pos == 2u64
+    assert (src_marks.ticks[1u64].kind is .FindMatch) && src_marks.ticks[1u64].pos == 6u64
+
+    let src_buckets = glintdiff.overview_rail.project_overview(src_marks, 7u64)
+    assert src_buckets.len() == 7u64
+    assert src_buckets[1u64].has_hunk && (src_buckets[1u64].hunk_kind is .Added) && !src_buckets[1u64].has_comment
+    assert src_buckets[2u64].has_hunk && (src_buckets[2u64].hunk_kind is .Added) && src_buckets[2u64].has_comment
+    assert src_buckets[4u64].has_hunk && (src_buckets[4u64].hunk_kind is .Changed)
+    assert !src_buckets[6u64].has_hunk && src_buckets[6u64].has_find && src_buckets[6u64].target_row == 6u64
+
+    // Empty marks produce clean empty buckets
+    let empty_buckets = glintdiff.overview_rail.project_overview(glintdiff.model.OverviewMarks {}, 4u64)
+    assert empty_buckets.len() == 4u64
+    assert !empty_buckets[0u64].has_hunk && !empty_buckets[0u64].has_comment && !empty_buckets[0u64].has_find
+}

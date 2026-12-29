@@ -1,0 +1,2525 @@
+namespace glintdiff.review_queue
+
+// =============================================================================
+// Review Queue Engine (Built-in Views, 3-Valued Query Language, Source Planner,
+// Snooze Persistence, Local Clone Matching, Live `gh` Fetch & Demo Seeder)
+// =============================================================================
+
+/// Single parsed filter predicate inside a Review Queue query.
+@derive(Eq, Show)
+pub struct QueryTerm {
+    pub negated: bool = false
+    pub qualifier: str = ""
+    pub value: str = ""
+}
+
+/// Parsed representation of a Review Queue view or ad-hoc filter query.
+@derive(Eq, Show)
+pub struct ParsedQuery {
+    pub ok: bool = true
+    pub error: str = ""
+    pub shows_snoozed: bool = false
+    pub sort_key: str = "updated"
+    pub sort_desc: bool = true
+    pub has_explicit_sort: bool = false
+    pub terms: Vec<QueryTerm> = []
+}
+
+/// Row entry after applying view + ad-hoc 3-valued filtering and sorting.
+@derive(Copy, Eq, Show)
+pub struct VisibleQueueRow {
+    pub row_index: u64 = 0
+    pub uncertain: bool = false
+    pub snoozed: bool = false
+}
+
+priv struct RawToken {
+    pub negated: bool = false
+    pub has_qualifier: bool = false
+    pub qualifier: str = ""
+    pub value: str = ""
+    pub was_quoted: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct NumRange {
+    pub ok: bool = false
+    pub has_min: bool = false
+    pub min_val: u64 = 0
+    pub min_inclusive: bool = true
+    pub has_max: bool = false
+    pub max_val: u64 = 0
+    pub max_inclusive: bool = true
+}
+
+@derive(Copy, Eq)
+priv struct SourcePlan {
+    pub fetch_review_requested: bool = true
+    pub fetch_authored: bool = true
+    pub fetch_reviewed_by: bool = true
+}
+
+priv struct RawRepoCandidate {
+    pub path: str = ""
+    pub branch: str = ""
+    pub has_glance: bool = false
+    pub glance: glintdiff.model.ReviewGlance = glintdiff.model.ReviewGlance {}
+}
+
+priv struct LocalCloneCandidate {
+    pub clone_path: str = ""
+    pub remote: str = ""
+    pub host: str = "github.com"
+    pub repo_path: str = ""
+    pub git_common_dir: str = ""
+    pub branch: str = ""
+    pub has_glance: bool = false
+    pub glance: glintdiff.model.ReviewGlance = glintdiff.model.ReviewGlance {}
+}
+
+// =============================================================================
+// String, Number & OID Helpers
+// =============================================================================
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { break }
+    } else {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn eq_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    ascii_lower(a) == ascii_lower(b)
+}
+
+priv fn contains_icase(haystack: str, needle: str) -> bool {
+    if needle == "" { return true }
+    if haystack == "" { return false }
+    ascii_lower(haystack).contains(ascii_lower(needle))
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_qualifier_head(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_qualifier_char(b: u8) -> bool {
+    is_qualifier_head(b) || b == '-'
+}
+
+priv fn find_byte_from(s: str, target: u8, start: u64) -> Option<u64> {
+    for i in start..s.len() {
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_first_ws(s: str) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if is_ascii_ws(s.byte(i)) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9') { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn oids_match(a: str, b: str) -> bool {
+    let la = ascii_lower(a.trim())
+    let lb = ascii_lower(b.trim())
+    if la == "" || lb == "" { return false }
+    if la == lb { return true }
+    if la.len() >= 7u64 && lb.starts_with(la) { return true }
+    if lb.len() >= 7u64 && la.starts_with(lb) { return true }
+    false
+}
+
+priv fn effective_host(host: str) -> str {
+    let t = ascii_lower(host.trim())
+    if t == "" { "github.com" } else { t }
+}
+
+priv fn repo_org(repo_path: str) -> str {
+    if find_byte_from(repo_path, '/', 0u64) is .Some(i) {
+        let v: view str = repo_path[0u64..i]
+        return v.to_owned()
+    }
+    ""
+}
+
+priv fn team_matches(row_team: str, query_team: str) -> bool {
+    if row_team == "" || query_team == "" { return false }
+    let rt = ascii_lower(row_team.trim())
+    let qt = ascii_lower(query_team.trim())
+    if rt == qt { return true }
+    if find_byte_from(rt, '/', 0u64) is .Some(i) {
+        if i + 1u64 < rt.len() {
+            let slug: view str = rt[i + 1u64..rt.len()]
+            if slug.to_owned() == qt { return true }
+        }
+    }
+    false
+}
+
+priv fn author_matches(row_author: str, expected: str) -> bool {
+    let ra = ascii_lower(row_author.trim())
+    let ex = ascii_lower(expected.trim())
+    if ra == "" || ex == "" { return false }
+    if ra == ex { return true }
+    if ex.starts_with("app/") && ex.len() > 4u64 {
+        let base_view: view str = ex[4u64..ex.len()]
+        let base = base_view.to_owned()
+        if ra == base || ra == "${base}[bot]" { return true }
+    }
+    false
+}
+
+priv fn normalize_path_key(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed == "" { return "" }
+    let norm = std.path.normalize(trimmed)
+    let n = norm.len()
+    if n > 1u64 && (norm.byte(n - 1u64) == '/' || norm.byte(n - 1u64) == '\\') {
+        if !(n == 3u64 && norm.byte(1u64) == ':') {
+            let v: view str = norm[0u64..n - 1u64]
+            return v.to_owned()
+        }
+    }
+    norm
+}
+
+// =============================================================================
+// 1. Built-in Views & Config
+// =============================================================================
+
+/// Returns the 6 built-in Review Queue views matching Rust GlintDiff.
+pub fn builtin_views() -> Vec<glintdiff.model.QueueView> {
+    [
+        glintdiff.model.QueueView {
+            name: "Needs review"
+            query: "review-requested:@me"
+        }
+        glintdiff.model.QueueView {
+            name: "Re-review"
+            query: "re-review:yes"
+        }
+        glintdiff.model.QueueView {
+            name: "No open threads"
+            query: "review-requested:@me threads:resolved"
+        }
+        glintdiff.model.QueueView {
+            name: "Has local drafts"
+            query: "in:queue local:drafts"
+        }
+        glintdiff.model.QueueView {
+            name: "Mine"
+            query: "author:@me"
+        }
+        glintdiff.model.QueueView {
+            name: "Snoozed"
+            query: "is:snoozed"
+        }
+    ]
+}
+
+/// Returns the configured valid views, falling back to `builtin_views()` if none are valid.
+pub fn usable_views(cfg: glintdiff.model.ReviewQueueConfig) -> Vec<glintdiff.model.QueueView> {
+    let out: Vec<glintdiff.model.QueueView> = []
+    for v in cfg.views {
+        let name = v.name.trim()
+        let query = v.query.trim()
+        if name == "" || query == "" { continue }
+        let parsed = parse_query(query)
+        if !parsed.ok { continue }
+        out.push(glintdiff.model.QueueView {
+            name: move name
+            query: move query
+        })
+    }
+    if out.len() == 0u64 {
+        return builtin_views()
+    }
+    out
+}
+
+/// Resolves the configured `home_view` name into a valid index in `usable_views(cfg)`.
+pub fn home_view_index(cfg: glintdiff.model.ReviewQueueConfig) -> u64 {
+    let views = usable_views(cfg)
+    let want = cfg.home_view.trim()
+    if want == "" { return 0u64 }
+    for i in 0u64..views.len() {
+        if eq_icase(views[i].name, want) {
+            return i
+        }
+    }
+    0u64
+}
+
+// =============================================================================
+// 2. 3-Valued Query Language (`Tri::{ Yes, No, Unknown }`)
+// =============================================================================
+
+/// Kleene 3-valued negation.
+pub fn tri_not(t: glintdiff.model.Tri) -> glintdiff.model.Tri {
+    match t {
+        .Yes => .No
+        .No => .Yes
+        .Unknown => .Unknown
+    }
+}
+
+/// Kleene 3-valued conjunction (`No` dominates `Unknown`).
+pub fn tri_and(a: glintdiff.model.Tri, b: glintdiff.model.Tri) -> glintdiff.model.Tri {
+    match a {
+        .No => .No
+        .Yes => b
+        .Unknown => match b {
+            .No => .No
+            .Yes | .Unknown => .Unknown
+        }
+    }
+}
+
+priv fn parse_num_range(raw: str) -> NumRange {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0u64 { return NumRange {} }
+
+    if s.starts_with("<=") {
+        let rest: view str = s[2u64..n]
+        let .Some(v) = parse_u64_strict(rest.to_owned()) else { return NumRange {} }
+        return NumRange { ok: true, has_max: true, max_val: v, max_inclusive: true }
+    }
+    if s.starts_with(">=") {
+        let rest: view str = s[2u64..n]
+        let .Some(v) = parse_u64_strict(rest.to_owned()) else { return NumRange {} }
+        return NumRange { ok: true, has_min: true, min_val: v, min_inclusive: true }
+    }
+    if s.starts_with("<") {
+        let rest: view str = s[1u64..n]
+        let .Some(v) = parse_u64_strict(rest.to_owned()) else { return NumRange {} }
+        return NumRange { ok: true, has_max: true, max_val: v, max_inclusive: false }
+    }
+    if s.starts_with(">") {
+        let rest: view str = s[1u64..n]
+        let .Some(v) = parse_u64_strict(rest.to_owned()) else { return NumRange {} }
+        return NumRange { ok: true, has_min: true, min_val: v, min_inclusive: false }
+    }
+
+    let dots_opt: Option<u64> = try {
+        .Some(s.find("..")?)
+    } catch {
+        NotFound {} => .None
+    }
+    if dots_opt is .Some(pos) {
+        let left_view: view str = s[0u64..pos]
+        let left = left_view.to_owned()
+        let rhs_start = if pos + 2u64 < n && s.byte(pos + 2u64) == '=' { pos + 3u64 } else { pos + 2u64 }
+        let right_view: view str = s[rhs_start..n]
+        let right = right_view.to_owned()
+        if left == "" && right == "" { return NumRange {} }
+
+        let has_min = false
+        let min_val: u64 = 0u64
+        if left != "" {
+            let .Some(lo) = parse_u64_strict(left) else { return NumRange {} }
+            has_min = true
+            min_val = lo
+        }
+        let has_max = false
+        let max_val: u64 = 0u64
+        if right != "" {
+            let .Some(hi) = parse_u64_strict(right) else { return NumRange {} }
+            has_max = true
+            max_val = hi
+        }
+        if has_min && has_max && min_val > max_val { return NumRange {} }
+        return NumRange {
+            ok: true
+            has_min
+            min_val
+            min_inclusive: true
+            has_max
+            max_val
+            max_inclusive: true
+        }
+    }
+
+    let .Some(exact) = parse_u64_strict(s) else { return NumRange {} }
+    NumRange {
+        ok: true
+        has_min: true
+        min_val: exact
+        min_inclusive: true
+        has_max: true
+        max_val: exact
+        max_inclusive: true
+    }
+}
+
+priv fn num_range_matches(r: NumRange, v: u64) -> bool {
+    if !r.ok { return false }
+    if r.has_min {
+        if r.min_inclusive {
+            if v < r.min_val { return false }
+        } else {
+            if v <= r.min_val { return false }
+        }
+    }
+    if r.has_max {
+        if r.max_inclusive {
+            if v > r.max_val { return false }
+        } else {
+            if v >= r.max_val { return false }
+        }
+    }
+    true
+}
+
+priv fn read_quoted_segment(raw: str, start_quote: u64) -> (bool, str, u64) {
+    let n = raw.len()
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    let i = start_quote + 1u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1u64 < n {
+            let next = raw.byte(i + 1u64)
+            if next == '"' || next == '\\' {
+                buf.push_byte(next)
+                i += 2u64
+                continue
+            }
+        }
+        if b == '"' {
+            let s = buf.to_str() ?? ""
+            return (true, move s, i + 1u64)
+        }
+        buf.push_byte(b)
+        i += 1u64
+    }
+    (false, "Unclosed quote in filter query", n)
+}
+
+priv fn find_unquoted_colon(raw: str, start: u64) -> Option<u64> {
+    let n = raw.len()
+    let scan = start
+    while scan < n && !is_ascii_ws(raw.byte(scan)) {
+        let b = raw.byte(scan)
+        if b == '"' { return .None }
+        if b == ':' { return .Some(scan) }
+        scan += 1u64
+    }
+    .None
+}
+
+priv fn is_valid_qualifier_slice(raw: str, start: u64, end: u64) -> bool {
+    if end <= start || !is_qualifier_head(raw.byte(start)) { return false }
+    for k in (start + 1u64)..end {
+        if !is_qualifier_char(raw.byte(k)) { return false }
+    }
+    true
+}
+
+priv fn tokenize_query(raw: str) -> (Vec<RawToken>, str) {
+    let out: Vec<RawToken> = []
+    let n = raw.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        while i < n && is_ascii_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        if i >= n { break }
+
+        let negated = false
+        if raw.byte(i) == '-' {
+            negated = true
+            i += 1u64
+            if i >= n || is_ascii_ws(raw.byte(i)) {
+                return ([], "Unexpected bare '-' in filter query")
+            }
+        }
+
+        // Quoted bare text: `"foo bar"` or `-"foo bar"`
+        if raw.byte(i) == '"' {
+            let (qok, qval, next_i) = read_quoted_segment(raw, i)
+            if !qok { return ([], move qval) }
+            i = next_i
+            if i < n && !is_ascii_ws(raw.byte(i)) {
+                return ([], "Expected whitespace after closing quote")
+            }
+            out.push(RawToken {
+                negated
+                has_qualifier: false
+                qualifier: ""
+                value: move qval
+                was_quoted: true
+            })
+            continue
+        }
+
+        // Scan unquoted token or `qualifier:value`
+        let start = i
+        if find_unquoted_colon(raw, start) is .Some(colon_pos) {
+            if is_valid_qualifier_slice(raw, start, colon_pos) {
+                let qv: view str = raw[start..colon_pos]
+                let qual = ascii_lower(qv.to_owned())
+                let vstart = colon_pos + 1u64
+                if vstart >= n || is_ascii_ws(raw.byte(vstart)) {
+                    return ([], "Missing value for qualifier '${qual}:'")
+                }
+                if raw.byte(vstart) == '"' {
+                    let (qok, qval, next_i) = read_quoted_segment(raw, vstart)
+                    if !qok { return ([], move qval) }
+                    i = next_i
+                    if i < n && !is_ascii_ws(raw.byte(i)) {
+                        return ([], "Expected whitespace after closing quote")
+                    }
+                    out.push(RawToken {
+                        negated
+                        has_qualifier: true
+                        qualifier: move qual
+                        value: move qval
+                        was_quoted: true
+                    })
+                } else {
+                    let vend = vstart
+                    while vend < n && !is_ascii_ws(raw.byte(vend)) {
+                        if raw.byte(vend) == '"' {
+                            return ([], "Unexpected quote inside value for '${qual}:'")
+                        }
+                        vend += 1u64
+                    }
+                    let vv: view str = raw[vstart..vend]
+                    i = vend
+                    out.push(RawToken {
+                        negated
+                        has_qualifier: true
+                        qualifier: move qual
+                        value: vv.to_owned()
+                        was_quoted: false
+                    })
+                }
+                continue
+            }
+        }
+
+        let end = start
+        while end < n && !is_ascii_ws(raw.byte(end)) {
+            if raw.byte(end) == '"' {
+                return ([], "Unexpected quote inside bare text token")
+            }
+            end += 1u64
+        }
+        let tv: view str = raw[start..end]
+        i = end
+        out.push(RawToken {
+            negated
+            has_qualifier: false
+            qualifier: ""
+            value: tv.to_owned()
+            was_quoted: false
+        })
+    }
+
+    (move out, "")
+}
+
+priv fn query_error(msg: str) -> ParsedQuery {
+    ParsedQuery {
+        ok: false
+        error: msg.clone()
+    }
+}
+
+priv fn parse_sort_spec(raw_val: str) -> Option<(str, bool)> {
+    let v = ascii_lower(raw_val.trim())
+    if v == "updated" || v == "updated-desc" { return .Some(("updated", true)) }
+    if v == "updated-asc" { return .Some(("updated", false)) }
+    if v == "created" || v == "created-desc" { return .Some(("created", true)) }
+    if v == "created-asc" { return .Some(("created", false)) }
+    if v == "size" || v == "size-desc" { return .Some(("size", true)) }
+    if v == "size-asc" { return .Some(("size", false)) }
+    if v == "repo" || v == "repo-asc" { return .Some(("repo", false)) }
+    if v == "repo-desc" { return .Some(("repo", true)) }
+    .None
+}
+
+/// Parses a Review Queue query string (built-in view query or ad-hoc filter bar input).
+pub fn parse_query(raw: str) -> ParsedQuery {
+    let (tokens, tok_err) = tokenize_query(raw)
+    if tok_err != "" {
+        return query_error(tok_err)
+    }
+
+    let result = ParsedQuery {}
+    for tok in tokens {
+        if !tok.has_qualifier {
+            if tok.value == "" && !tok.was_quoted {
+                continue
+            }
+            result.terms.push(QueryTerm {
+                negated: tok.negated
+                qualifier: ""
+                value: tok.value.clone()
+            })
+            continue
+        }
+
+        let q = tok.qualifier.clone()
+        let v = tok.value.trim()
+        if v == "" {
+            return query_error("Missing value for qualifier '${q}:'")
+        }
+        let vl = ascii_lower(v)
+
+        if q == "sort" {
+            if tok.negated {
+                return query_error("Cannot negate 'sort:' qualifier")
+            }
+            let .Some(spec) = parse_sort_spec(vl) else {
+                return query_error("Invalid sort value '${v}' (expected updated|created|size|repo with optional -asc/-desc)")
+            }
+            let (skey, sdesc) = spec
+            result.sort_key = move skey
+            result.sort_desc = sdesc
+            result.has_explicit_sort = true
+            continue
+        }
+
+        if q == "is" {
+            if vl != "draft" && vl != "ready" && vl != "bot" && vl != "snoozed" {
+                return query_error("Invalid 'is:' value '${v}' (expected draft|ready|bot|snoozed)")
+            }
+            if !tok.negated && vl == "snoozed" {
+                result.shows_snoozed = true
+            }
+            result.terms.push(QueryTerm { negated: tok.negated, qualifier: "is", value: move vl })
+            continue
+        }
+
+        if q == "threads" {
+            if vl != "resolved" && vl != "unresolved" {
+                return query_error("Invalid 'threads:' value '${v}' (expected resolved|unresolved)")
+            }
+            result.terms.push(QueryTerm { negated: tok.negated, qualifier: "threads", value: move vl })
+            continue
+        }
+
+        if q == "re-review" {
+            if vl != "yes" && vl != "no" {
+                return query_error("Invalid 're-review:' value '${v}' (expected yes|no)")
+            }
+            result.terms.push(QueryTerm { negated: tok.negated, qualifier: "re-review", value: move vl })
+            continue
+        }
+
+        if q == "ci" {
+            if vl != "passing" && vl != "failing" && vl != "pending" && vl != "none" {
+                return query_error("Invalid 'ci:' value '${v}' (expected passing|failing|pending|none)")
+            }
+            result.terms.push(QueryTerm { negated: tok.negated, qualifier: "ci", value: move vl })
+            continue
+        }
+
+        if q == "size" || q == "files" {
+            let r = parse_num_range(vl)
+            if !r.ok {
+                return query_error("Invalid numeric range '${v}' for '${q}:'")
+            }
+            result.terms.push(QueryTerm { negated: tok.negated, qualifier: move q, value: move vl })
+            continue
+        }
+
+        if q == "why" {
+            let norm = if vl == "code-owner" { "codeowner" } else { vl }
+            if norm != "me" && norm != "team" && norm != "codeowner" {
+                return query_error("Invalid 'why:' value '${v}' (expected me|team|codeowner)")
+            }
+            result.terms.push(QueryTerm { negated: tok.negated, qualifier: "why", value: move norm })
+            continue
+        }
+
+        if q == "local" {
+            if vl != "cloned" && vl != "started" && vl != "drafts" && vl != "changed" {
+                return query_error("Invalid 'local:' value '${v}' (expected cloned|started|drafts|changed)")
+            }
+            result.terms.push(QueryTerm { negated: tok.negated, qualifier: "local", value: move vl })
+            continue
+        }
+
+        if q == "in" {
+            if vl != "queue" {
+                return query_error("Invalid 'in:' value '${v}' (expected queue)")
+            }
+            result.terms.push(QueryTerm { negated: tok.negated, qualifier: "in", value: "queue" })
+            continue
+        }
+
+        if q == "review-requested"
+            || q == "user-review-requested"
+            || q == "team-review-requested"
+            || q == "reviewed-by"
+            || q == "author"
+            || q == "assignee"
+            || q == "repo"
+            || q == "org"
+            || q == "label"
+            || q == "base"
+        {
+            result.terms.push(QueryTerm { negated: tok.negated, qualifier: move q, value: move v })
+            continue
+        }
+
+        return query_error("Unknown qualifier '${q}:'")
+    }
+
+    result
+}
+
+/// Reports whether a PR's head commit has changed since the user last opened it locally.
+/// Returns `.None` when local facts are unknown or the remote head OID is unavailable.
+pub fn changed_since_opened(row: glintdiff.model.QueueRow) -> Option<bool> {
+    if !row.local.known { return .None }
+    if row.local.last_opened_head.trim() == "" { return .Some(false) }
+    if row.head_oid.trim() == "" { return .None }
+    .Some(!oids_match(row.head_oid, row.local.last_opened_head))
+}
+
+priv fn resolve_me(value: str, viewer: str) -> Option<str> {
+    if eq_icase(value, "@me") {
+        let v = viewer.trim()
+        if v == "" { return .None }
+        return .Some(v)
+    }
+    .Some(value.clone())
+}
+
+priv fn evaluate_rereview(row: glintdiff.model.QueueRow) -> glintdiff.model.Tri {
+    if row.reviewed_by_me {
+        if row.my_review_commit_oid != "" && row.head_oid != "" {
+            if !oids_match(row.my_review_commit_oid, row.head_oid) {
+                return .Yes
+            }
+            if row.review_requested { return .Yes }
+            return .No
+        }
+        if row.review_requested { return .Yes }
+        if changed_since_opened(row) is .Some(true) { return .Yes }
+        if row.my_review_commit_oid == "" && row.head_oid == "" { return .Unknown }
+        return .No
+    }
+    if changed_since_opened(row) is .Some(true) {
+        if row.local.reviewed_files > 0u64 || row.local.flagged_files > 0u64 {
+            return .Yes
+        }
+    }
+    .No
+}
+
+priv fn evaluate_bare_text(row: glintdiff.model.QueueRow, needle: str) -> glintdiff.model.Tri {
+    if needle == "" { return .Yes }
+    if contains_icase(row.title, needle) { return .Yes }
+    if contains_icase(row.repo_path, needle) { return .Yes }
+    if contains_icase(row.author, needle) { return .Yes }
+    if contains_icase(row.head_ref, needle) { return .Yes }
+    if contains_icase(row.base_ref, needle) { return .Yes }
+    let num_s = "#${row.number}"
+    if contains_icase(num_s, needle) { return .Yes }
+    for lbl in row.labels {
+        if contains_icase(lbl, needle) { return .Yes }
+    }
+    .No
+}
+
+priv fn evaluate_term(
+    term: QueryTerm,
+    row: glintdiff.model.QueueRow,
+    viewer: str,
+    is_snoozed: bool,
+) -> glintdiff.model.Tri {
+    if term.qualifier == "" {
+        return evaluate_bare_text(row, term.value)
+    }
+    if term.qualifier == "sort" {
+        return .Yes
+    }
+    if term.qualifier == "in" {
+        return .Yes
+    }
+    if term.qualifier == "review-requested" {
+        if eq_icase(term.value, "@me") || (viewer != "" && eq_icase(term.value, viewer)) {
+            if row.review_requested || row.directly_requested || row.team_requested != "" {
+                return .Yes
+            }
+            return .No
+        }
+        if team_matches(row.team_requested, term.value) { return .Yes }
+        return .No
+    }
+    if term.qualifier == "user-review-requested" {
+        if eq_icase(term.value, "@me") || (viewer != "" && eq_icase(term.value, viewer)) {
+            return if row.directly_requested { .Yes } else { .No }
+        }
+        return .No
+    }
+    if term.qualifier == "team-review-requested" {
+        return if team_matches(row.team_requested, term.value) { .Yes } else { .No }
+    }
+    if term.qualifier == "reviewed-by" {
+        if eq_icase(term.value, "@me") || (viewer != "" && eq_icase(term.value, viewer)) {
+            return if row.reviewed_by_me { .Yes } else { .No }
+        }
+        for rev in row.reviews {
+            if author_matches(rev.author, term.value) { return .Yes }
+        }
+        return .No
+    }
+    if term.qualifier == "author" {
+        let .Some(target) = resolve_me(term.value, viewer) else { return .Unknown }
+        if row.author == "" { return .Unknown }
+        return if author_matches(row.author, target) { .Yes } else { .No }
+    }
+    if term.qualifier == "assignee" {
+        let .Some(target) = resolve_me(term.value, viewer) else { return .Unknown }
+        for a in row.assignees {
+            if author_matches(a, target) { return .Yes }
+        }
+        return .No
+    }
+    if term.qualifier == "repo" {
+        return if eq_icase(row.repo_path, term.value) { .Yes } else { .No }
+    }
+    if term.qualifier == "org" {
+        let org = repo_org(row.repo_path)
+        return if eq_icase(org, term.value) { .Yes } else { .No }
+    }
+    if term.qualifier == "label" {
+        for lbl in row.labels {
+            if eq_icase(lbl, term.value) { return .Yes }
+        }
+        return .No
+    }
+    if term.qualifier == "base" {
+        return if eq_icase(row.base_ref, term.value) { .Yes } else { .No }
+    }
+    if term.qualifier == "is" {
+        if term.value == "draft" { return if row.is_draft { .Yes } else { .No } }
+        if term.value == "ready" { return if !row.is_draft { .Yes } else { .No } }
+        if term.value == "bot" { return if row.is_bot { .Yes } else { .No } }
+        if term.value == "snoozed" { return if is_snoozed { .Yes } else { .No } }
+        return .No
+    }
+    if term.qualifier == "threads" {
+        if !row.threads_known { return .Unknown }
+        if term.value == "resolved" { return if row.unresolved_threads == 0u64 { .Yes } else { .No } }
+        if term.value == "unresolved" { return if row.unresolved_threads > 0u64 { .Yes } else { .No } }
+        return .No
+    }
+    if term.qualifier == "re-review" {
+        let base = evaluate_rereview(row)
+        return if term.value == "yes" { base } else { tri_not(base) }
+    }
+    if term.qualifier == "ci" {
+        match row.ci {
+            .Unknown => return .Unknown
+            .Passing => return if term.value == "passing" { .Yes } else { .No }
+            .Failing => return if term.value == "failing" { .Yes } else { .No }
+            .Pending => return if term.value == "pending" { .Yes } else { .No }
+            .None => return if term.value == "none" { .Yes } else { .No }
+        }
+    }
+    if term.qualifier == "size" {
+        if !row.has_size { return .Unknown }
+        let r = parse_num_range(term.value)
+        let total = row.additions + row.deletions
+        return if num_range_matches(r, total) { .Yes } else { .No }
+    }
+    if term.qualifier == "files" {
+        if !row.has_size { return .Unknown }
+        let r = parse_num_range(term.value)
+        return if num_range_matches(r, row.changed_files) { .Yes } else { .No }
+    }
+    if term.qualifier == "why" {
+        if term.value == "me" { return if row.directly_requested { .Yes } else { .No } }
+        if term.value == "team" { return if row.team_requested != "" { .Yes } else { .No } }
+        if term.value == "codeowner" { return if row.code_owner { .Yes } else { .No } }
+        return .No
+    }
+    if term.qualifier == "local" {
+        if !row.local.known { return .Unknown }
+        if term.value == "cloned" { return if row.local.clone_path != "" { .Yes } else { .No } }
+        if term.value == "started" {
+            let started = row.local.reviewed_files > 0u64
+                || row.local.flagged_files > 0u64
+                || row.local.open_comments > 0u64
+                || row.local.unpublished_comments > 0u64
+                || row.local.last_opened_head != ""
+            return if started { .Yes } else { .No }
+        }
+        if term.value == "drafts" {
+            return if row.local.unpublished_comments > 0u64 { .Yes } else { .No }
+        }
+        if term.value == "changed" {
+            return match changed_since_opened(row) {
+                .Some(true) => .Yes
+                .Some(false) => .No
+                .None => .Unknown
+            }
+        }
+        return .No
+    }
+
+    .Unknown
+}
+
+/// Evaluates a parsed query against a single `QueueRow` using Kleene 3-valued logic.
+pub fn evaluate_query(
+    q: ParsedQuery,
+    row: glintdiff.model.QueueRow,
+    viewer: str,
+    is_snoozed: bool,
+) -> glintdiff.model.Tri {
+    if !q.ok { return .No }
+    let acc: glintdiff.model.Tri = .Yes
+    for term in q.terms {
+        let raw = evaluate_term(term, row, viewer, is_snoozed)
+        let matched = if term.negated { tri_not(raw) } else { raw }
+        acc = tri_and(acc, matched)
+        if acc is .No { return .No }
+    }
+    acc
+}
+
+priv fn invert_ordering(ord: Ordering) -> Ordering {
+    match ord {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_opt_str_key(a: str, b: str, desc: bool) -> Ordering {
+    if a == "" && b == "" { return .Equal }
+    if a == "" { return .Greater }
+    if b == "" { return .Less }
+    let base = std.text.cmp(a, b)
+    if desc { invert_ordering(base) } else { base }
+}
+
+priv fn compare_queue_rows(
+    a: glintdiff.model.QueueRow,
+    b: glintdiff.model.QueueRow,
+    sort_key: str,
+    sort_desc: bool,
+) -> Ordering {
+    let primary: Ordering = if sort_key == "created" {
+        cmp_opt_str_key(a.created_at, b.created_at, sort_desc)
+    } else if sort_key == "size" {
+        if a.has_size && !b.has_size {
+            .Less
+        } else if !a.has_size && b.has_size {
+            .Greater
+        } else if !a.has_size && !b.has_size {
+            .Equal
+        } else {
+            let sa = a.additions + a.deletions
+            let sb = b.additions + b.deletions
+            let c = cmp_u64(sa, sb)
+            let ord = if c is .Equal { cmp_u64(a.changed_files, b.changed_files) } else { c }
+            if sort_desc { invert_ordering(ord) } else { ord }
+        }
+    } else if sort_key == "repo" {
+        let rc = std.text.cmp(ascii_lower(a.repo_path), ascii_lower(b.repo_path))
+        let ord = if rc is .Equal { cmp_u64(a.number, b.number) } else { rc }
+        if sort_desc { invert_ordering(ord) } else { ord }
+    } else {
+        cmp_opt_str_key(a.updated_at, b.updated_at, sort_desc)
+    }
+
+    if !(primary is .Equal) { return primary }
+    let tie_repo = std.text.cmp(ascii_lower(a.repo_path), ascii_lower(b.repo_path))
+    if !(tie_repo is .Equal) { return tie_repo }
+    invert_ordering(cmp_u64(a.number, b.number))
+}
+
+/// Applies the active view query and ad-hoc filter using 3-valued logic (hides `No`, keeps
+/// `Unknown` with `uncertain: true`, hides snoozed rows unless `shows_snoozed`), and sorts rows.
+pub fn filter_and_sort_rows(
+    rows: [glintdiff.model.QueueRow],
+    snoozes: [glintdiff.model.SnoozeEntry],
+    view_query: str,
+    adhoc_filter: str,
+    viewer: str,
+    now_epoch: i64,
+) -> Vec<VisibleQueueRow> {
+    let vq = parse_query(view_query)
+    if !vq.ok { return [] }
+    let aq = parse_query(adhoc_filter)
+
+    let shows_snoozed = vq.shows_snoozed || (aq.ok && aq.shows_snoozed)
+    let sort_key = if aq.ok && aq.has_explicit_sort {
+        aq.sort_key.clone()
+    } else if vq.has_explicit_sort {
+        vq.sort_key.clone()
+    } else {
+        "updated"
+    }
+    let sort_desc = if aq.ok && aq.has_explicit_sort {
+        aq.sort_desc
+    } else if vq.has_explicit_sort {
+        vq.sort_desc
+    } else {
+        true
+    }
+
+    let out: Vec<VisibleQueueRow> = []
+    for i in 0u64..rows.len() {
+        let snoozed = is_row_snoozed(rows[i], snoozes, now_epoch)
+        if snoozed && !shows_snoozed { continue }
+
+        let tv = evaluate_query(vq, rows[i], viewer, snoozed)
+        let ta: glintdiff.model.Tri = if aq.ok { evaluate_query(aq, rows[i], viewer, snoozed) } else { .Yes }
+        let combined = tri_and(tv, ta)
+        match combined {
+            .No => continue
+            .Yes => out.push(VisibleQueueRow { row_index: i, uncertain: false, snoozed })
+            .Unknown => out.push(VisibleQueueRow { row_index: i, uncertain: true, snoozed })
+        }
+    }
+
+    out.sort_by { a, b =>
+        compare_queue_rows(rows[a.row_index], rows[b.row_index], sort_key, sort_desc)
+    }
+    out
+}
+
+// =============================================================================
+// 3. Snooze Engine & JSON Persistence (`review_queue_snoozed.json` v1)
+// =============================================================================
+
+/// Returns the platform-appropriate snooze persistence file path (`review_queue_snoozed.json`).
+pub fn snooze_file_path() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .Windows => {
+            let appdata = std.sys.Env.var("APPDATA") ?? ""
+            if appdata != "" {
+                let dir = std.path.join(appdata, "glintdiff")
+                return std.path.join(dir, "review_queue_snoozed.json")
+            }
+            let profile = std.sys.Env.var("USERPROFILE") ?? ""
+            if profile != "" {
+                let cfg = std.path.join(profile, ".config")
+                let dir = std.path.join(cfg, "glintdiff")
+                return std.path.join(dir, "review_queue_snoozed.json")
+            }
+        }
+        .Linux => {
+            let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+            if xdg != "" {
+                let dir = std.path.join(xdg, "glintdiff")
+                return std.path.join(dir, "review_queue_snoozed.json")
+            }
+        }
+        _ => {}
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home != "" {
+        let cfg = std.path.join(home, ".config")
+        let dir = std.path.join(cfg, "glintdiff")
+        return std.path.join(dir, "review_queue_snoozed.json")
+    }
+    ".config/glintdiff/review_queue_snoozed.json"
+}
+
+priv fn snooze_matches_row(entry: glintdiff.model.SnoozeEntry, row: glintdiff.model.QueueRow) -> bool {
+    if entry.number != row.number { return false }
+    if !eq_icase(entry.repo_path, row.repo_path) { return false }
+    effective_host(entry.host) == effective_host(row.host)
+}
+
+priv fn is_snooze_active(
+    entry: glintdiff.model.SnoozeEntry,
+    row: glintdiff.model.QueueRow,
+    now_epoch: i64,
+) -> bool {
+    if entry.until_changed {
+        if entry.updated_at != "" && row.updated_at != "" && row.updated_at != entry.updated_at {
+            return false
+        }
+        return true
+    }
+    entry.until_epoch > now_epoch
+}
+
+priv fn find_active_snooze(
+    row: glintdiff.model.QueueRow,
+    snoozes: [glintdiff.model.SnoozeEntry],
+    now_epoch: i64,
+) -> Option<glintdiff.model.SnoozeEntry> {
+    let i = snoozes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if snooze_matches_row(snoozes[i], row) {
+            if is_snooze_active(snoozes[i], row, now_epoch) {
+                return .Some(snoozes[i].clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `row` has an active, unexpired snooze entry.
+pub fn is_row_snoozed(
+    row: glintdiff.model.QueueRow,
+    snoozes: [glintdiff.model.SnoozeEntry],
+    now_epoch: i64,
+) -> bool {
+    find_active_snooze(row, snoozes, now_epoch).is_some()
+}
+
+/// Returns a human-readable snooze badge for `row`, or `""` when not snoozed.
+pub fn snooze_label(
+    row: glintdiff.model.QueueRow,
+    snoozes: [glintdiff.model.SnoozeEntry],
+    now_epoch: i64,
+) -> str {
+    let .Some(entry) = find_active_snooze(row, snoozes, now_epoch) else { return "" }
+    if entry.until_changed {
+        "snoozed until it changes"
+    } else {
+        "snoozed until tomorrow"
+    }
+}
+
+priv fn find_matching_row_updated_at(
+    entry: glintdiff.model.SnoozeEntry,
+    rows: [glintdiff.model.QueueRow],
+) -> Option<str> {
+    for row in rows {
+        if snooze_matches_row(entry, row) {
+            return .Some(row.updated_at.clone())
+        }
+    }
+    .None
+}
+
+priv fn snooze_dedup_key(e: glintdiff.model.SnoozeEntry) -> str {
+    "${effective_host(e.host)}/${ascii_lower(e.repo_path)}#${e.number}"
+}
+
+/// Drops expired snooze entries (past `until_epoch` or whose PR `updated_at` changed)
+/// and deduplicates by `(host, repo_path, number)`.
+pub fn expire_snoozes(
+    snoozes: [glintdiff.model.SnoozeEntry],
+    rows: [glintdiff.model.QueueRow],
+    now_epoch: i64,
+) -> Vec<glintdiff.model.SnoozeEntry> {
+    let kept_rev: Vec<glintdiff.model.SnoozeEntry> = []
+    let seen: Set<str> = Set.new()
+    let i = snoozes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let key = snooze_dedup_key(snoozes[i])
+        if seen.contains(key) { continue }
+        let _ = seen.insert(move key)
+
+        if !snoozes[i].until_changed {
+            if snoozes[i].until_epoch <= now_epoch { continue }
+            kept_rev.push(snoozes[i].clone())
+            continue
+        }
+
+        if find_matching_row_updated_at(snoozes[i], rows) is .Some(cur_updated) {
+            if cur_updated != "" && snoozes[i].updated_at != "" && cur_updated != snoozes[i].updated_at {
+                continue
+            }
+        }
+        kept_rev.push(snoozes[i].clone())
+    }
+    kept_rev.reverse()
+    kept_rev
+}
+
+priv fn json_str_field(obj: std.json.Cursor, key: str) -> str {
+    let opt: Option<std.json.Cursor> = obj.get_field(key) ?? .None
+    let .Some(c) = opt else { return "" }
+    c.as_str() ?? ""
+}
+
+priv fn json_u64_field(obj: std.json.Cursor, key: str) -> u64 {
+    let opt: Option<std.json.Cursor> = obj.get_field(key) ?? .None
+    let .Some(c) = opt else { return 0u64 }
+    c.as_u64() ?? 0u64
+}
+
+priv fn json_i64_field(obj: std.json.Cursor, key: str) -> i64 {
+    let opt: Option<std.json.Cursor> = obj.get_field(key) ?? .None
+    let .Some(c) = opt else { return 0i64 }
+    c.as_i64() ?? 0i64
+}
+
+priv fn json_bool_field(obj: std.json.Cursor, key: str, default_val: bool) -> bool {
+    let opt: Option<std.json.Cursor> = obj.get_field(key) ?? .None
+    let .Some(c) = opt else { return default_val }
+    c.as_bool() ?? default_val
+}
+
+priv fn parse_snoozes_json(bytes: [u8]) -> Vec<glintdiff.model.SnoozeEntry> fails { std.json.Bad } {
+    let out: Vec<glintdiff.model.SnoozeEntry> = []
+    let cur = std.json.Cursor.new(bytes)
+    let arr: std.json.Cursor = match cur.kind()? {
+        .Object => {
+            match cur.get_field("entries")? {
+                .Some(ac) => ac
+                .None => match cur.get_field("snoozes")? {
+                    .Some(ac2) => ac2
+                    .None => return out
+                }
+            }
+        }
+        .Array => cur
+        _ => return out
+    }
+
+    while arr.next_elem()? is .Some(item) {
+        if !(item.kind()? is .Object) { continue }
+        let repo_path = json_str_field(item, "repo_path")
+        let number = json_u64_field(item, "number")
+        if repo_path == "" || number == 0u64 { continue }
+        let host = effective_host(json_str_field(item, "host"))
+        let until_changed = json_bool_field(item, "until_changed", true)
+        let updated_at = json_str_field(item, "updated_at")
+        let until_epoch = json_i64_field(item, "until_epoch")
+        out.push(glintdiff.model.SnoozeEntry {
+            host: move host
+            repo_path: move repo_path
+            number
+            until_changed
+            updated_at: move updated_at
+            until_epoch
+        })
+    }
+    out
+}
+
+/// Loads persisted snooze entries from `review_queue_snoozed.json` (version 1).
+pub fn load_snoozes() -> Vec<glintdiff.model.SnoozeEntry> needs { std.sys.Env, std.sys.Fs } {
+    let file_path = snooze_file_path()
+    if !(std.sys.Fs.exists(file_path) ?? false) {
+        return []
+    }
+    let bytes = std.sys.Fs.read(file_path) ?? []
+    if bytes.len() == 0u64 { return [] }
+    parse_snoozes_json(bytes.view_of()) ?? []
+}
+
+/// Persists snooze entries to `review_queue_snoozed.json` (version 1) atomically.
+pub fn save_snoozes(snoozes: [glintdiff.model.SnoozeEntry]) needs { std.sys.Env, std.sys.Fs } {
+    let file_path = snooze_file_path()
+    let parent = std.path.parent(file_path) ?? ""
+    if parent != "" {
+        let _ = (try std.sys.Fs.make_dir_all(parent)).ok()
+    }
+
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_u64("version", 1u64)
+    w.key("entries")
+    w.begin_array()
+    for e in snoozes {
+        w.begin_object()
+        w.field_str("host", effective_host(e.host))
+        w.field_str("repo_path", e.repo_path)
+        w.field_u64("number", e.number)
+        w.field_bool("until_changed", e.until_changed)
+        w.field_str("updated_at", e.updated_at)
+        w.field_i64("until_epoch", e.until_epoch)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+
+    let compact = std.json.Writer.finish(move w)
+    let pretty = std.json.format_pretty(compact) ?? compact
+    let _ = (try std.sys.Fs.write_atomic(file_path, pretty)).ok()
+}
+
+// =============================================================================
+// 4. Text Formatting, Summary Counts & `Next in Review Queue (N)`
+// =============================================================================
+
+/// Formats the "why is this PR in my queue?" summary (`"you"`, `"team: <slug>"`, `" · code owner"`).
+pub fn row_why_text(row: glintdiff.model.QueueRow) -> str {
+    let parts: Vec<str> = []
+    if row.directly_requested {
+        parts.push("you")
+    }
+    if row.team_requested != "" {
+        parts.push("team: ${row.team_requested}")
+    }
+    if parts.len() == 0u64 && row.review_requested {
+        parts.push("you")
+    }
+    if row.code_owner {
+        parts.push("code owner")
+    }
+    if parts.len() == 0u64 { return "" }
+    std.text.join(parts, " · ")
+}
+
+/// Formats the local clone and review progress summary line for a `QueueRow`.
+pub fn row_local_line(row: glintdiff.model.QueueRow) -> str {
+    if !row.local.known { return "" }
+    if row.local.clone_path == "" { return "not cloned" }
+
+    let parts: Vec<str> = []
+    if changed_since_opened(row) is .Some(true) {
+        parts.push("changed since you opened it")
+    }
+    if row.local.reviewed_files > 0u64 {
+        if row.has_size && row.changed_files > 0u64 {
+            parts.push("${row.local.reviewed_files} of ${row.changed_files} files reviewed")
+        } else {
+            let unit = if row.local.reviewed_files == 1u64 { "file" } else { "files" }
+            parts.push("${row.local.reviewed_files} $unit reviewed")
+        }
+    }
+    if row.local.flagged_files > 0u64 {
+        parts.push("${row.local.flagged_files} flagged")
+    }
+    if row.local.unpublished_comments > 0u64 {
+        let unit = if row.local.unpublished_comments == 1u64 { "local draft" } else { "local drafts" }
+        parts.push("${row.local.unpublished_comments} $unit")
+    } else if row.local.open_comments > 0u64 {
+        let unit = if row.local.open_comments == 1u64 { "local note" } else { "local notes" }
+        parts.push("${row.local.open_comments} $unit")
+    }
+
+    if parts.len() == 0u64 {
+        return "cloned locally"
+    }
+    std.text.join(parts, " · ")
+}
+
+/// Computes Start Page summary counts: `(in_home_view, changed_since_opened_count, reviews_under_way)`.
+pub fn home_summary_counts(
+    q: glintdiff.model.ReviewQueueState,
+    cfg: glintdiff.model.ReviewQueueConfig,
+    recent: [glintdiff.model.RecentRepo],
+    now_epoch: i64,
+) -> (u64, u64, u64) {
+    let views = usable_views(cfg)
+    let idx = home_view_index(cfg)
+    let view_query = if idx < views.len() { views[idx].query.clone() } else { "review-requested:@me" }
+
+    let visible = filter_and_sort_rows(
+        q.rows.view_of(),
+        q.snoozes.view_of(),
+        view_query,
+        cfg.home_filter,
+        q.account_login,
+        now_epoch,
+    )
+    let in_home_view = visible.len()
+
+    let changed_count: u64 = 0u64
+    let review_keys: Set<str> = Set.new()
+    for v in visible {
+        let ri = v.row_index
+        if changed_since_opened(q.rows[ri]) is .Some(true) {
+            changed_count += 1u64
+        }
+        let has_local_progress = q.rows[ri].local.known
+            && q.rows[ri].local.clone_path != ""
+            && (q.rows[ri].local.reviewed_files > 0u64
+                || q.rows[ri].local.flagged_files > 0u64
+                || q.rows[ri].local.open_comments > 0u64
+                || q.rows[ri].local.unpublished_comments > 0u64)
+        if has_local_progress {
+            let key = normalize_path_key(q.rows[ri].local.clone_path)
+            if key != "" {
+                let _ = review_keys.insert("${key}#${q.rows[ri].head_ref}")
+            }
+        }
+    }
+
+    for r in recent {
+        let active = r.exists
+            && (r.has_review
+                || r.glance.reviewed_files > 0u64
+                || r.glance.flagged_files > 0u64
+                || r.glance.open_comments > 0u64)
+        if active {
+            let key = normalize_path_key(r.path)
+            if key != "" {
+                let _ = review_keys.insert("${key}#${r.branch}")
+            }
+        }
+    }
+
+    (in_home_view, changed_count, review_keys.len())
+}
+
+priv fn is_row_eligible_for_next(row: glintdiff.model.QueueRow) -> bool {
+    if row.local.known && row.local.clone_path == "" {
+        return false
+    }
+    true
+}
+
+priv fn find_visible_pos(
+    rows: [glintdiff.model.QueueRow],
+    visible: [VisibleQueueRow],
+    current_repo: str,
+    current_num: u64,
+) -> Option<u64> {
+    for i in 0u64..visible.len() {
+        let ridx = visible[i].row_index
+        if ridx >= rows.len() { continue }
+        if rows[ridx].number == current_num && eq_icase(rows[ridx].repo_path, current_repo) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns the `rows` index of the next visible PR after `(current_repo, current_num)`,
+/// skipping PRs known to have `clone_path == ""` and never wrapping around.
+pub fn next_cloned_row_after(
+    rows: [glintdiff.model.QueueRow],
+    visible: [VisibleQueueRow],
+    current_repo: str,
+    current_num: u64,
+) -> Option<u64> {
+    if visible.len() == 0u64 { return .None }
+
+    if current_repo == "" && current_num == 0u64 {
+        for v in visible {
+            if v.row_index < rows.len() && is_row_eligible_for_next(rows[v.row_index]) {
+                return .Some(v.row_index)
+            }
+        }
+        return .None
+    }
+
+    let .Some(cur_pos) = find_visible_pos(rows, visible, current_repo, current_num) else {
+        return .None
+    }
+    let start_pos = cur_pos + 1u64
+    if start_pos >= visible.len() { return .None }
+
+    for j in start_pos..visible.len() {
+        let ridx = visible[j].row_index
+        if ridx < rows.len() && is_row_eligible_for_next(rows[ridx]) {
+            return .Some(ridx)
+        }
+    }
+    .None
+}
+
+// =============================================================================
+// 5. Source Planner, Local Clone Matching, Live `gh` Queue Refresh & Demo Seeder
+// =============================================================================
+
+priv fn plan_sources(q: ParsedQuery) -> SourcePlan {
+    let plan = SourcePlan {
+        fetch_review_requested: false
+        fetch_authored: false
+        fetch_reviewed_by: false
+    }
+    if !q.ok || q.terms.len() == 0u64 {
+        return SourcePlan {}
+    }
+    for term in q.terms {
+        if term.negated { continue }
+        if term.qualifier == "in" && term.value == "queue" {
+            return SourcePlan {}
+        }
+        if term.qualifier == "review-requested"
+            || term.qualifier == "user-review-requested"
+            || term.qualifier == "team-review-requested"
+            || term.qualifier == "why"
+        {
+            plan.fetch_review_requested = true
+        } else if term.qualifier == "author" {
+            plan.fetch_authored = true
+        } else if term.qualifier == "reviewed-by" || term.qualifier == "re-review" {
+            plan.fetch_reviewed_by = true
+            plan.fetch_review_requested = true
+        }
+    }
+    if !plan.fetch_review_requested && !plan.fetch_authored && !plan.fetch_reviewed_by {
+        return SourcePlan {}
+    }
+    plan
+}
+
+priv fn run_gh(args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("gh")
+    cmd.args = args.clone()
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("GitHub CLI (gh) unavailable (${kind}): $path")
+        std.sys.Nonzero { output } => {
+            let err_msg = output.stderr.trim()
+            let fallback = output.stdout.trim()
+            let detail = if err_msg != "" { err_msg } else if fallback != "" { fallback } else { "gh command failed" }
+            return .Err(detail)
+        }
+    }
+    .Ok(out.stdout)
+}
+
+priv fn extract_url_host(url: str) -> str {
+    let s = url.trim()
+    let start: u64 = if s.starts_with("https://") {
+        8u64
+    } else if s.starts_with("http://") {
+        7u64
+    } else {
+        0u64
+    }
+    if start >= s.len() { return "github.com" }
+    let end = start
+    while end < s.len() && s.byte(end) != '/' && s.byte(end) != ':' {
+        end += 1u64
+    }
+    if end <= start { return "github.com" }
+    let hv: view str = s[start..end]
+    effective_host(hv.to_owned())
+}
+
+priv fn parse_gh_user_json(bytes: [u8]) -> (str, str) fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { return ("", "github.com") }
+    let login = json_str_field(cur, "login")
+    let html_url = json_str_field(cur, "html_url")
+    let host = if html_url != "" { extract_url_host(html_url) } else { "github.com" }
+    (move login, move host)
+}
+
+priv fn parse_gh_search_prs_json(
+    bytes: [u8],
+    default_host: str,
+    mark_review_requested: bool,
+    mark_reviewed_by_me: bool,
+) -> Vec<glintdiff.model.QueueRow> fails { std.json.Bad } {
+    let out: Vec<glintdiff.model.QueueRow> = []
+    let arr = std.json.Cursor.new(bytes)
+    if !(arr.kind()? is .Array) { return out }
+
+    while arr.next_elem()? is .Some(item) {
+        if !(item.kind()? is .Object) { continue }
+        let number = json_u64_field(item, "number")
+        if number == 0u64 { continue }
+
+        let title = json_str_field(item, "title")
+        let url = json_str_field(item, "url")
+        let host = if url != "" { extract_url_host(url) } else { effective_host(default_host) }
+        let is_draft = json_bool_field(item, "isDraft", false)
+        let created_at = json_str_field(item, "createdAt")
+        let updated_at = json_str_field(item, "updatedAt")
+        let body = json_str_field(item, "body")
+
+        let repo_path = ""
+        match item.get_field("repository")? {
+            .Some(rc) => {
+                if rc.kind()? is .Object {
+                    repo_path = json_str_field(rc, "nameWithOwner")
+                    if repo_path == "" {
+                        repo_path = json_str_field(rc, "name")
+                    }
+                }
+            }
+            .None => {}
+        }
+        if repo_path == "" { continue }
+
+        let author = ""
+        let is_bot = false
+        match item.get_field("author")? {
+            .Some(ac) => {
+                if ac.kind()? is .Object {
+                    author = json_str_field(ac, "login")
+                    is_bot = json_bool_field(ac, "is_bot", false)
+                    if !is_bot {
+                        let typ = json_str_field(ac, "type")
+                        if eq_icase(typ, "Bot") || ascii_lower(author).ends_with("[bot]") {
+                            is_bot = true
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        let labels: Vec<str> = []
+        match item.get_field("labels")? {
+            .Some(lc_val) => {
+                let lc = lc_val
+                if lc.kind()? is .Array {
+                    while lc.next_elem()? is .Some(li) {
+                        if li.kind()? is .Object {
+                            let lname = json_str_field(li, "name")
+                            if lname != "" { labels.push(move lname) }
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        let assignees: Vec<str> = []
+        match item.get_field("assignees")? {
+            .Some(ac_val) => {
+                let ac = ac_val
+                if ac.kind()? is .Array {
+                    while ac.next_elem()? is .Some(ai) {
+                        if ai.kind()? is .Object {
+                            let alogin = json_str_field(ai, "login")
+                            if alogin != "" { assignees.push(move alogin) }
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        out.push(glintdiff.model.QueueRow {
+            host: move host
+            repo_path: move repo_path
+            number
+            url: move url
+            title: move title
+            author: move author
+            is_bot
+            is_draft
+            base_ref: "main"
+            created_at: move created_at
+            updated_at: move updated_at
+            labels: move labels
+            assignees: move assignees
+            review_requested: mark_review_requested
+            directly_requested: mark_review_requested
+            reviewed_by_me: mark_reviewed_by_me
+            body: move body
+        })
+    }
+
+    out
+}
+
+priv fn merge_queue_rows(
+    mut target: Vec<glintdiff.model.QueueRow>,
+    mut index_by_key: Map<str, u64>,
+    incoming: [glintdiff.model.QueueRow],
+) {
+    for row in incoming {
+        let key = "${effective_host(row.host)}/${ascii_lower(row.repo_path)}#${row.number}"
+        if index_by_key.lookup(key) is .Some(idx) {
+            if row.review_requested { target[idx].review_requested = true }
+            if row.directly_requested { target[idx].directly_requested = true }
+            if row.reviewed_by_me { target[idx].reviewed_by_me = true }
+            if target[idx].team_requested == "" && row.team_requested != "" {
+                target[idx].team_requested = row.team_requested.clone()
+            }
+        } else {
+            let new_idx = target.len()
+            index_by_key.insert(move key, new_idx)
+            target.push(row.clone())
+        }
+    }
+}
+
+priv fn strip_git_suffix(path: str) -> str {
+    let s = path.trim()
+    while s.len() > 0u64 && s.byte(0u64) == '/' {
+        let v: view str = s[1u64..s.len()]
+        s = v.to_owned()
+    }
+    while s.len() > 0u64 && s.byte(s.len() - 1u64) == '/' {
+        let v: view str = s[0u64..s.len() - 1u64]
+        s = v.to_owned()
+    }
+    if ascii_lower(s).ends_with(".git") && s.len() > 4u64 {
+        let v: view str = s[0u64..s.len() - 4u64]
+        s = v.to_owned()
+    }
+    s
+}
+
+priv fn parse_git_remote_slug(url: str) -> Option<(str, str)> {
+    let s = url.trim()
+    if s == "" { return .None }
+
+    let scheme_opt: Option<u64> = try {
+        .Some(s.find("://")?)
+    } catch {
+        NotFound {} => .None
+    }
+    if scheme_opt is .Some(pos) {
+        let rest_start = pos + 3u64
+        if rest_start >= s.len() { return .None }
+        let .Some(slash) = find_byte_from(s, '/', rest_start) else { return .None }
+        if slash <= rest_start { return .None }
+        let auth_v: view str = s[rest_start..slash]
+        let auth = auth_v.to_owned()
+        let host_start: u64 = 0u64
+        for i in 0u64..auth.len() {
+            if auth.byte(i) == '@' { host_start = i + 1u64 }
+        }
+        let host_end = find_byte_from(auth, ':', host_start) ?? auth.len()
+        if host_end <= host_start { return .None }
+        let hv: view str = auth[host_start..host_end]
+        let pv: view str = s[slash + 1u64..s.len()]
+        let repo = strip_git_suffix(pv.to_owned())
+        if !repo.contains("/") { return .None }
+        return .Some((effective_host(hv.to_owned()), move repo))
+    }
+
+    // SCP-style SSH URL: `git@github.com:owner/repo.git`
+    let .Some(at_pos) = find_byte_from(s, '@', 0u64) else { return .None }
+    let .Some(colon_pos) = find_byte_from(s, ':', at_pos + 1u64) else { return .None }
+    if colon_pos <= at_pos + 1u64 || colon_pos + 1u64 >= s.len() { return .None }
+    let hv: view str = s[at_pos + 1u64..colon_pos]
+    let pv: view str = s[colon_pos + 1u64..s.len()]
+    let repo = strip_git_suffix(pv.to_owned())
+    if !repo.contains("/") { return .None }
+    .Some((effective_host(hv.to_owned()), move repo))
+}
+
+priv fn resolve_git_common_dir(repo_path: str) -> str needs { std.sys.Process } {
+    let root = repo_path.trim().replace("\\", "/")
+    let args: Vec<str> = ["rev-parse", "--git-common-dir"]
+    match glintdiff.git_ops.run_git_ro(repo_path, args) {
+        .Ok(raw) => {
+            let t = raw.trim().replace("\\", "/")
+            if t == "" { return std.path.normalize(std.path.join(root, ".git")) }
+            let is_abs = t.byte(0u64) == '/' || (t.len() >= 2u64 && t.byte(1u64) == ':')
+            if is_abs { return std.path.normalize(t) }
+            std.path.normalize(std.path.join(root, t))
+        }
+        .Err(_) => std.path.normalize(std.path.join(root, ".git"))
+    }
+}
+
+priv fn collect_local_candidates(
+    recent: [glintdiff.model.RecentRepo],
+    open_repo: str,
+) -> Vec<LocalCloneCandidate> needs { std.sys.Process, std.sys.Fs } {
+    let out: Vec<LocalCloneCandidate> = []
+    let seen_paths: Set<str> = Set.new()
+
+    let raw_paths: Vec<RawRepoCandidate> = []
+    if open_repo.trim() != "" {
+        let norm = normalize_path_key(open_repo)
+        if norm != "" && (std.sys.Fs.exists(norm) ?? false) {
+            let _ = seen_paths.insert(norm.clone())
+            raw_paths.push(RawRepoCandidate { path: move norm })
+        }
+    }
+    for r in recent {
+        if !r.exists || r.path.trim() == "" { continue }
+        let norm = normalize_path_key(r.path)
+        if norm == "" || seen_paths.contains(norm) { continue }
+        if !(std.sys.Fs.exists(norm) ?? false) { continue }
+        let _ = seen_paths.insert(norm.clone())
+        raw_paths.push(RawRepoCandidate {
+            path: move norm
+            branch: r.branch.clone()
+            has_glance: r.has_review
+            glance: r.glance.clone()
+        })
+    }
+
+    for entry in raw_paths {
+        let repo_path = entry.path.clone()
+        let args: Vec<str> = ["remote", "-v"]
+        let remotes_out = match glintdiff.git_ops.run_git_ro(repo_path, args) {
+            .Ok(s) => s
+            .Err(_) => continue
+        }
+        let common_dir = resolve_git_common_dir(repo_path)
+        let seen_slugs: Set<str> = Set.new()
+        for line in remotes_out.lines() {
+            let trimmed = line.trim()
+            if trimmed == "" { continue }
+            let .Some(tab_pos) = find_first_ws(trimmed) else { continue }
+            if tab_pos == 0u64 { continue }
+            let rv: view str = trimmed[0u64..tab_pos]
+            let remote_name = rv.to_owned()
+            let rest_start = tab_pos + 1u64
+            while rest_start < trimmed.len() && is_ascii_ws(trimmed.byte(rest_start)) {
+                rest_start += 1u64
+            }
+            let url_end = rest_start
+            while url_end < trimmed.len() && !is_ascii_ws(trimmed.byte(url_end)) {
+                url_end += 1u64
+            }
+            if url_end <= rest_start { continue }
+            let uv: view str = trimmed[rest_start..url_end]
+            let .Some(slug) = parse_git_remote_slug(uv.to_owned()) else { continue }
+            let (slug_host, slug_repo) = slug
+            let slug_key = "${slug_host}/${ascii_lower(slug_repo)}"
+            if seen_slugs.contains(slug_key) { continue }
+            let _ = seen_slugs.insert(move slug_key)
+            out.push(LocalCloneCandidate {
+                clone_path: repo_path.clone()
+                remote: move remote_name
+                host: move slug_host
+                repo_path: move slug_repo
+                git_common_dir: common_dir.clone()
+                branch: entry.branch.clone()
+                has_glance: entry.has_glance
+                glance: entry.glance.clone()
+            })
+        }
+    }
+
+    out
+}
+
+priv fn enrich_rows_with_local_clones(
+    mut rows: Vec<glintdiff.model.QueueRow>,
+    recent: [glintdiff.model.RecentRepo],
+    open_repo: str,
+) needs { std.sys.Process, std.sys.Fs } {
+    let candidates = collect_local_candidates(recent, open_repo)
+    for row in mut rows {
+        let row_host = effective_host(row.host)
+        let row_repo = row.repo_path.clone()
+        let row_head_ref = row.head_ref.clone()
+        row.local.known = true
+
+        for cand in candidates {
+            if cand.host != row_host || !eq_icase(cand.repo_path, row_repo) { continue }
+            row.local.clone_path = cand.clone_path.clone()
+            row.local.remote = cand.remote.clone()
+
+            let db_path = glintdiff.store.db_path_for(cand.git_common_dir)
+            let lookup_branch = if row_head_ref != "" { row_head_ref.clone() } else { cand.branch.clone() }
+            if lookup_branch != "" {
+                if glintdiff.store.read_review_glance(db_path, lookup_branch) is .Some(g) {
+                    row.local.reviewed_files = g.reviewed_files
+                    row.local.flagged_files = g.flagged_files
+                    row.local.open_comments = g.open_comments
+                    row.local.unpublished_comments = g.open_comments
+                    row.local.last_opened_head = g.last_opened_head.clone()
+                    break
+                }
+            }
+            if cand.has_glance && (row_head_ref == "" || eq_icase(row_head_ref, cand.branch)) {
+                row.local.reviewed_files = cand.glance.reviewed_files
+                row.local.flagged_files = cand.glance.flagged_files
+                row.local.open_comments = cand.glance.open_comments
+                row.local.unpublished_comments = cand.glance.open_comments
+                row.local.last_opened_head = cand.glance.last_opened_head.clone()
+            }
+            break
+        }
+    }
+}
+
+/// Refreshes the Review Queue from GitHub via `gh` CLI and enriches rows with local clone
+/// review glances from `recent` and `open_repo`.
+/// Returns `(login, host, rows, status_line, error)`.
+pub fn refresh_queue_live(
+    recent: [glintdiff.model.RecentRepo],
+    open_repo: str,
+) -> (str, str, Vec<glintdiff.model.QueueRow>, str, str) needs { std.sys.Process, std.sys.Fs } {
+    let user_args: Vec<str> = ["api", "user"]
+    let user_raw = match run_gh(user_args) {
+        .Ok(s) => s
+        .Err(e) => return ("", "github.com", [], "GitHub sign-in required", e.clone())
+    }
+    let user_bytes = std.bytes.of_str(user_raw)
+    let (login, host) = parse_gh_user_json(user_bytes.view_of()) ?? ("", "github.com")
+    if login == "" {
+        return ("", move host, [], "GitHub sign-in required", "Could not read GitHub login from `gh api user`")
+    }
+
+    let plan = plan_sources(parse_query("in:queue"))
+    let json_fields = "number,title,url,repository,author,isDraft,createdAt,updatedAt,labels,assignees,body"
+    let rows: Vec<glintdiff.model.QueueRow> = []
+    let index_by_key: Map<str, u64> = Map.new()
+    let any_ok = false
+    let first_err = ""
+
+    if plan.fetch_review_requested {
+        let req_args: Vec<str> = [
+            "search", "prs",
+            "--review-requested=@me",
+            "--state=open",
+            "--limit=50",
+            "--json", json_fields.clone(),
+        ]
+        match run_gh(req_args) {
+            .Ok(raw) => {
+                any_ok = true
+                let bs = std.bytes.of_str(raw)
+                let parsed = parse_gh_search_prs_json(bs.view_of(), host, true, false) ?? []
+                merge_queue_rows(mut rows, mut index_by_key, parsed.view_of())
+            }
+            .Err(e) => {
+                if first_err == "" { first_err = e.clone() }
+            }
+        }
+    }
+
+    if plan.fetch_authored {
+        let auth_args: Vec<str> = [
+            "search", "prs",
+            "--author=@me",
+            "--state=open",
+            "--limit=50",
+            "--json", json_fields.clone(),
+        ]
+        match run_gh(auth_args) {
+            .Ok(raw) => {
+                any_ok = true
+                let bs = std.bytes.of_str(raw)
+                let parsed = parse_gh_search_prs_json(bs.view_of(), host, false, false) ?? []
+                merge_queue_rows(mut rows, mut index_by_key, parsed.view_of())
+            }
+            .Err(e) => {
+                if first_err == "" { first_err = e.clone() }
+            }
+        }
+    }
+
+    if plan.fetch_reviewed_by {
+        let rev_args: Vec<str> = [
+            "search", "prs",
+            "--reviewed-by=@me",
+            "--state=open",
+            "--limit=50",
+            "--json", json_fields,
+        ]
+        match run_gh(rev_args) {
+            .Ok(raw) => {
+                any_ok = true
+                let bs = std.bytes.of_str(raw)
+                let parsed = parse_gh_search_prs_json(bs.view_of(), host, false, true) ?? []
+                merge_queue_rows(mut rows, mut index_by_key, parsed.view_of())
+            }
+            .Err(e) => {
+                if first_err == "" { first_err = e.clone() }
+            }
+        }
+    }
+
+    if !any_ok {
+        return (move login, move host, [], "Refresh failed", move first_err)
+    }
+
+    enrich_rows_with_local_clones(mut rows, recent, open_repo)
+
+    let count = rows.len()
+    let noun = if count == 1u64 { "PR" } else { "PRs" }
+    let status_line = "$count $noun · @$login"
+    (move login, move host, move rows, move status_line, "")
+}
+
+priv fn parse_gh_pr_detail_json(
+    bytes: [u8],
+    default_host: str,
+    repo_path: str,
+    fallback_number: u64,
+) -> glintdiff.model.QueueRow fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) {
+        return glintdiff.model.QueueRow {}
+    }
+    let number = json_u64_field(cur, "number")
+    let eff_num = if number > 0u64 { number } else { fallback_number }
+    let url = json_str_field(cur, "url")
+    let host = if url != "" { extract_url_host(url) } else { effective_host(default_host) }
+    let author = ""
+    match cur.get_field("author")? {
+        .Some(ac) => {
+            if ac.kind()? is .Object {
+                author = json_str_field(ac, "login")
+            }
+        }
+        .None => {}
+    }
+
+    let labels: Vec<str> = []
+    match cur.get_field("labels")? {
+        .Some(lc_val) => {
+            let lc = lc_val
+            if lc.kind()? is .Array {
+                while lc.next_elem()? is .Some(li) {
+                    if li.kind()? is .Object {
+                        let lname = json_str_field(li, "name")
+                        if lname != "" { labels.push(move lname) }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let checks: Vec<glintdiff.model.CiCheck> = []
+    match cur.get_field("statusCheckRollup")? {
+        .Some(sc_val) => {
+            let sc = sc_val
+            if sc.kind()? is .Array {
+                while sc.next_elem()? is .Some(item) {
+                    if !(item.kind()? is .Object) { continue }
+                    let n1 = json_str_field(item, "name")
+                    let name = if n1 != "" { n1 } else { json_str_field(item, "context") }
+                    let status = ascii_lower(json_str_field(item, "status"))
+                    let c1 = json_str_field(item, "conclusion")
+                    let conclusion = if c1 != "" { ascii_lower(c1) } else { ascii_lower(json_str_field(item, "state")) }
+                    let u1 = json_str_field(item, "detailsUrl")
+                    let details_url = if u1 != "" { u1 } else { json_str_field(item, "targetUrl") }
+                    if name != "" {
+                        checks.push(glintdiff.model.CiCheck {
+                            name: move name
+                            status: move status
+                            conclusion: move conclusion
+                            details_url: move details_url
+                        })
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let reviews: Vec<glintdiff.model.PrReviewSummary> = []
+    match cur.get_field("reviews")? {
+        .Some(rc_val) => {
+            let rc = rc_val
+            if rc.kind()? is .Array {
+                while rc.next_elem()? is .Some(item) {
+                    if !(item.kind()? is .Object) { continue }
+                    let r_auth = ""
+                    match item.get_field("author")? {
+                        .Some(ac) => {
+                            if ac.kind()? is .Object {
+                                r_auth = json_str_field(ac, "login")
+                            }
+                        }
+                        .None => {}
+                    }
+                    reviews.push(glintdiff.model.PrReviewSummary {
+                        id: json_str_field(item, "id")
+                        author: move r_auth
+                        state: json_str_field(item, "state")
+                        body: json_str_field(item, "body")
+                        submitted_at: json_str_field(item, "submittedAt")
+                        url: json_str_field(item, "url")
+                    })
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let closing_issues: Vec<glintdiff.model.IssueReference> = []
+    match cur.get_field("closingIssuesReferences")? {
+        .Some(ic_val) => {
+            let ic = ic_val
+            if ic.kind()? is .Array {
+                while ic.next_elem()? is .Some(item) {
+                    if !(item.kind()? is .Object) { continue }
+                    let inum = json_u64_field(item, "number")
+                    let ititle = json_str_field(item, "title")
+                    let iurl = json_str_field(item, "url")
+                    let istate = json_str_field(item, "state")
+                    if inum > 0u64 {
+                        closing_issues.push(glintdiff.model.IssueReference {
+                            key: "#${inum}"
+                            title: move ititle
+                            state: move istate
+                            url: move iurl
+                        })
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let ci_rollup: glintdiff.model.CiRollup = if checks.len() == 0u64 {
+        .None
+    } else {
+        let any_fail = false
+        let any_pend = false
+        let any_pass = false
+        for ch in checks {
+            let cc = ch.conclusion
+            let st = ch.status
+            if cc == "failure" || cc == "error" || cc == "timed_out" || cc == "cancelled" || cc == "action_required" {
+                any_fail = true
+            } else if st == "in_progress" || st == "queued" || st == "pending" || st == "waiting" || cc == "pending" {
+                any_pend = true
+            } else if cc == "success" || cc == "neutral" || cc == "skipped" {
+                any_pass = true
+            }
+        }
+        if any_fail {
+            .Failing
+        } else if any_pend {
+            .Pending
+        } else if any_pass {
+            .Passing
+        } else {
+            .Unknown
+        }
+    }
+
+    glintdiff.model.QueueRow {
+        host: move host
+        repo_path: repo_path.clone()
+        number: eff_num
+        url: move url
+        title: json_str_field(cur, "title")
+        author: move author
+        is_draft: json_bool_field(cur, "isDraft", false)
+        base_ref: json_str_field(cur, "baseRefName")
+        head_ref: json_str_field(cur, "headRefName")
+        head_oid: json_str_field(cur, "headRefOid")
+        has_size: true
+        additions: json_u64_field(cur, "additions")
+        deletions: json_u64_field(cur, "deletions")
+        changed_files: json_u64_field(cur, "changedFiles")
+        created_at: json_str_field(cur, "createdAt")
+        updated_at: json_str_field(cur, "updatedAt")
+        labels: move labels
+        review_decision: json_str_field(cur, "reviewDecision")
+        ci: ci_rollup
+        checks: move checks
+        reviews: move reviews
+        closing_issues: move closing_issues
+        body: json_str_field(cur, "body")
+    }
+}
+
+priv fn parse_graphql_thread_counts(bytes: [u8]) -> Option<(u64, u64)> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { return .None }
+    let .Some(data_c) = cur.get_field("data")? else { return .None }
+    let .Some(repo_c) = data_c.get_field("repository")? else { return .None }
+    let .Some(pr_c) = repo_c.get_field("pullRequest")? else { return .None }
+    let .Some(rt_c) = pr_c.get_field("reviewThreads")? else { return .None }
+    let total = json_u64_field(rt_c, "totalCount")
+    let unresolved: u64 = 0u64
+    match rt_c.get_field("nodes")? {
+        .Some(nc_val) => {
+            let nc = nc_val
+            if nc.kind()? is .Array {
+                while nc.next_elem()? is .Some(node) {
+                    if node.kind()? is .Object {
+                        if !json_bool_field(node, "isResolved", false) {
+                            unresolved += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    .Some((unresolved, total))
+}
+
+/// Fetches full PR details (branches, diff size, labels, CI checks, reviews, closing issues,
+/// body, and best-effort review thread counts) on demand for a hovered or selected queue row.
+pub fn fetch_queue_row_details(
+    host: str,
+    repo_path: str,
+    number: u64,
+) -> Result<glintdiff.model.QueueRow, str> needs { std.sys.Process } {
+    if repo_path.trim() == "" || number == 0u64 {
+        return .Err("Invalid pull request target")
+    }
+    let full_repo = if host != "" && !eq_icase(host, "github.com") {
+        "${host}/${repo_path}"
+    } else {
+        repo_path.clone()
+    }
+    let args: Vec<str> = [
+        "pr", "view", "${number}",
+        "--repo", full_repo,
+        "--json", "number,title,url,state,isDraft,author,baseRefName,headRefName,headRefOid,additions,deletions,changedFiles,createdAt,updatedAt,body,labels,reviewDecision,reviews,statusCheckRollup,closingIssuesReferences",
+    ]
+    let raw = match run_gh(args) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let bs = std.bytes.of_str(raw)
+    let row = try {
+        parse_gh_pr_detail_json(bs.view_of(), host, repo_path, number)?
+    } catch {
+        std.json.Bad { .. } => return .Err("Failed to parse PR details JSON")
+    }
+    // Best-effort GraphQL query for exact review thread counts
+    let slash_pos = repo_path.find("/") catch { NotFound { .. } => 0u64 }
+    if slash_pos > 0u64 && slash_pos + 1u64 < repo_path.len() {
+        let ov: view str = repo_path[0u64..slash_pos]
+        let rv: view str = repo_path[slash_pos + 1u64..repo_path.len()]
+        let owner = ov.to_owned()
+        let name = rv.to_owned()
+        let q = "query($$o:String!,$$n:String!,$$p:Int!){repository(owner:$$o,name:$$n){pullRequest(number:$$p){reviewThreads(first:100){totalCount nodes{isResolved}}}}}"
+        let g_args: Vec<str> = ["api", "graphql", "-f", "query=$q", "-F", "o=$owner", "-F", "n=$name", "-F", "p=$number"]
+        if host != "" && !eq_icase(host, "github.com") {
+            g_args.push("--hostname")
+            g_args.push(host.clone())
+        }
+        if run_gh(g_args) is .Ok(graw) {
+            let gbs = std.bytes.of_str(graw)
+            if (try parse_graphql_thread_counts(gbs.view_of())).ok() is .Some(Some((unres, tot))) {
+                row.threads_known = true
+                row.unresolved_threads = unres
+                row.total_threads = tot
+            }
+        }
+    }
+    .Ok(move row)
+}
+
+/// Seeds a realistic 6-PR Review Queue across `acme/checkout-totals`, `acme/ledger-service`,
+/// and `acme/design-system` (plus 1 snoozed PR) for offline demos, screenshots, and tests.
+pub fn demo_review_queue(
+    repo_path: str,
+) -> (str, Vec<glintdiff.model.QueueRow>, Vec<glintdiff.model.SnoozeEntry>) {
+    let viewer = "alex"
+    let cloned_path = if repo_path.trim() != "" { repo_path.clone() } else { "/workspace/acme/checkout-totals" }
+
+    let rows: Vec<glintdiff.model.QueueRow> = [
+        glintdiff.model.QueueRow {
+            host: "github.com"
+            repo_path: "acme/checkout-totals"
+            number: 128u64
+            url: "https://github.com/acme/checkout-totals/pull/128"
+            title: "Add tiered volume discounts and negative-subtotal guards"
+            author: "maya"
+            is_bot: false
+            is_draft: false
+            base_ref: "main"
+            head_ref: "feat/volume-discounts"
+            head_oid: "b8c4e19f7a023d4e5f618293a4b5c6d7e8f90128"
+            created_at: "2026-04-13T16:20:00Z"
+            updated_at: "2026-04-15T09:42:00Z"
+            updated_age: "18m ago"
+            labels: ["pricing", "needs-review"]
+            assignees: ["maya"]
+            has_size: true
+            additions: 184u64
+            deletions: 42u64
+            changed_files: 10u64
+            decision: .ReviewRequired
+            review_requested: true
+            directly_requested: true
+            team_requested: ""
+            code_owner: true
+            reviewed_by_me: true
+            my_review_commit_oid: "a1d0f08e6b912c3d4e5f60718293a4b5c6d7e800"
+            threads_known: true
+            unresolved_threads: 2u64
+            total_threads: 5u64
+            ci: .Passing
+            local: glintdiff.model.QueueLocalFacts {
+                known: true
+                clone_path: cloned_path.clone()
+                remote: "origin"
+                reviewed_files: 2u64
+                flagged_files: 0u64
+                open_comments: 3u64
+                unpublished_comments: 3u64
+                last_opened_head: "a1d0f08e6b912c3d4e5f60718293a4b5c6d7e800"
+            }
+            body: "Introduces 15% volume tier at 50+ units, clamps negative subtotals before tax rounding, and validates basis points."
+            checks: [
+                glintdiff.model.CiCheck { name: "cargo test", status: "completed", conclusion: "success" }
+                glintdiff.model.CiCheck { name: "clippy", status: "completed", conclusion: "success" }
+                glintdiff.model.CiCheck { name: "pricing-property-tests", status: "completed", conclusion: "success" }
+            ]
+            reviews: [
+                glintdiff.model.PrReviewSummary {
+                    id: "rev-128-1"
+                    author: "alex"
+                    state: "CHANGES_REQUESTED"
+                    body: "Please clamp negative subtotals before applying volume discounts."
+                    submitted_at: "2026-04-14T15:10:00Z"
+                }
+            ]
+            closing_issues: [
+                glintdiff.model.IssueReference {
+                    key: "#412"
+                    url: "https://github.com/acme/checkout-totals/issues/412"
+                    title: "Volume discount tier 2 and negative subtotal guard"
+                    state: "OPEN"
+                    source_label: "Fixes #412"
+                    is_primary: true
+                }
+            ]
+        }
+        glintdiff.model.QueueRow {
+            host: "github.com"
+            repo_path: "acme/ledger-service"
+            number: 419u64
+            url: "https://github.com/acme/ledger-service/pull/419"
+            title: "Idempotent settlement retries with monotonic sequence keys"
+            author: "devon"
+            is_bot: false
+            is_draft: false
+            base_ref: "main"
+            head_ref: "feat/idempotent-settlements"
+            head_oid: "c9e2a41f8b734d5e6f708192a3b4c5d6e7f80419"
+            created_at: "2026-04-14T11:05:00Z"
+            updated_at: "2026-04-15T08:50:00Z"
+            updated_age: "1h ago"
+            labels: ["reliability", "ledger"]
+            assignees: ["devon"]
+            has_size: true
+            additions: 312u64
+            deletions: 95u64
+            changed_files: 8u64
+            decision: .ReviewRequired
+            review_requested: true
+            directly_requested: false
+            team_requested: "acme/payments-core"
+            code_owner: true
+            reviewed_by_me: false
+            my_review_commit_oid: ""
+            threads_known: true
+            unresolved_threads: 0u64
+            total_threads: 3u64
+            ci: .Failing
+            local: glintdiff.model.QueueLocalFacts {
+                known: true
+                clone_path: ""
+                remote: ""
+            }
+            body: "Deduplicates retried settlement batches using per-account monotonic sequence keys."
+            checks: [
+                glintdiff.model.CiCheck { name: "unit-tests", status: "completed", conclusion: "success" }
+                glintdiff.model.CiCheck { name: "integration/settlement-replay", status: "completed", conclusion: "failure" }
+            ]
+        }
+        glintdiff.model.QueueRow {
+            host: "github.com"
+            repo_path: "acme/checkout-totals"
+            number: 131u64
+            url: "https://github.com/acme/checkout-totals/pull/131"
+            title: "Emit structured currency rounding telemetry spans"
+            author: "priya"
+            is_bot: false
+            is_draft: false
+            base_ref: "main"
+            head_ref: "feat/rounding-telemetry"
+            head_oid: "d4f5a67b8c901e2f3a4b5c6d7e8f901234560131"
+            created_at: "2026-04-14T18:30:00Z"
+            updated_at: "2026-04-15T07:15:00Z"
+            updated_age: "3h ago"
+            labels: ["observability", "pricing"]
+            assignees: ["priya"]
+            has_size: true
+            additions: 74u64
+            deletions: 19u64
+            changed_files: 4u64
+            decision: .ReviewRequired
+            review_requested: true
+            directly_requested: true
+            team_requested: ""
+            code_owner: false
+            reviewed_by_me: false
+            my_review_commit_oid: ""
+            threads_known: true
+            unresolved_threads: 0u64
+            total_threads: 0u64
+            ci: .Pending
+            local: glintdiff.model.QueueLocalFacts {
+                known: true
+                clone_path: move cloned_path
+                remote: "origin"
+                reviewed_files: 1u64
+                flagged_files: 0u64
+                open_comments: 1u64
+                unpublished_comments: 0u64
+                last_opened_head: "d4f5a67b8c901e2f3a4b5c6d7e8f901234560131"
+            }
+            body: "Attaches currency code and basis-point attributes to half-up rounding spans."
+            checks: [
+                glintdiff.model.CiCheck { name: "cargo test", status: "in_progress", conclusion: "" }
+            ]
+        }
+        glintdiff.model.QueueRow {
+            host: "github.com"
+            repo_path: "acme/ledger-service"
+            number: 422u64
+            url: "https://github.com/acme/ledger-service/pull/422"
+            title: "Switch ledger journal checksums to BLAKE3 streaming"
+            author: "sam"
+            is_bot: false
+            is_draft: true
+            base_ref: "main"
+            head_ref: "perf/blake3-journal"
+            head_oid: "e5a6b78c9d012f3a4b5c6d7e8f90123456780422"
+            created_at: "2026-04-12T14:10:00Z"
+            updated_at: "2026-04-14T22:05:00Z"
+            updated_age: "12h ago"
+            labels: ["performance", "wip"]
+            assignees: ["sam"]
+            has_size: true
+            additions: 490u64
+            deletions: 148u64
+            changed_files: 14u64
+            decision: .ChangesRequested
+            review_requested: true
+            directly_requested: false
+            team_requested: "acme/storage"
+            code_owner: false
+            reviewed_by_me: true
+            my_review_commit_oid: "11223344556677889900aabbccddeeff00110422"
+            threads_known: true
+            unresolved_threads: 3u64
+            total_threads: 6u64
+            ci: .Passing
+            local: glintdiff.model.QueueLocalFacts {
+                known: true
+                clone_path: ""
+                remote: ""
+            }
+            body: "Replaces CRC32C segment digests with streaming BLAKE3 checksums and backward-compatible reader."
+            checks: [
+                glintdiff.model.CiCheck { name: "journal-bench", status: "completed", conclusion: "success" }
+            ]
+        }
+        glintdiff.model.QueueRow {
+            host: "github.com"
+            repo_path: "acme/design-system"
+            number: 93u64
+            url: "https://github.com/acme/design-system/pull/93"
+            title: "Liquid-glass focus rings and high-contrast token audit"
+            author: "alex"
+            is_bot: false
+            is_draft: false
+            base_ref: "main"
+            head_ref: "feat/liquid-glass-focus"
+            head_oid: "f6b7c89d0e123a4b5c6d7e8f9012345678900093"
+            created_at: "2026-04-13T09:00:00Z"
+            updated_at: "2026-04-15T06:30:00Z"
+            updated_age: "3h ago"
+            labels: ["tokens", "a11y"]
+            assignees: ["alex"]
+            has_size: true
+            additions: 142u64
+            deletions: 64u64
+            changed_files: 6u64
+            decision: .Approved
+            review_requested: false
+            directly_requested: false
+            team_requested: ""
+            code_owner: false
+            reviewed_by_me: false
+            my_review_commit_oid: ""
+            threads_known: true
+            unresolved_threads: 0u64
+            total_threads: 2u64
+            ci: .Passing
+            local: glintdiff.model.QueueLocalFacts {
+                known: true
+                clone_path: ""
+                remote: ""
+            }
+            body: "Updates accent focus rings and verifies WCAG AA contrast ratios across dark and light glass surfaces."
+            checks: [
+                glintdiff.model.CiCheck { name: "storybook-a11y", status: "completed", conclusion: "success" }
+            ]
+        }
+        glintdiff.model.QueueRow {
+            host: "github.com"
+            repo_path: "acme/design-system"
+            number: 84u64
+            url: "https://github.com/acme/design-system/pull/84"
+            title: "chore(deps): bump lightningcss from 1.28.1 to 1.30.0"
+            author: "dependabot[bot]"
+            is_bot: true
+            is_draft: false
+            base_ref: "main"
+            head_ref: "dependabot/npm_and_yarn/lightningcss-1.30.0"
+            head_oid: "07c8d90e1f234b5c6d7e8f901234567890ab0084"
+            created_at: "2026-04-10T04:00:00Z"
+            updated_at: "2026-04-12T10:15:00Z"
+            updated_age: "3d ago"
+            labels: ["dependencies", "automated"]
+            assignees: []
+            has_size: true
+            additions: 28u64
+            deletions: 24u64
+            changed_files: 2u64
+            decision: .ReviewRequired
+            review_requested: true
+            directly_requested: false
+            team_requested: "acme/design-infra"
+            code_owner: false
+            reviewed_by_me: false
+            my_review_commit_oid: ""
+            threads_known: true
+            unresolved_threads: 0u64
+            total_threads: 0u64
+            ci: .Passing
+            local: glintdiff.model.QueueLocalFacts {
+                known: true
+                clone_path: ""
+                remote: ""
+            }
+            body: "Bumps lightningcss from 1.28.1 to 1.30.0."
+            checks: [
+                glintdiff.model.CiCheck { name: "build-tokens", status: "completed", conclusion: "success" }
+            ]
+        }
+    ]
+
+    let snoozes: Vec<glintdiff.model.SnoozeEntry> = [
+        glintdiff.model.SnoozeEntry {
+            host: "github.com"
+            repo_path: "acme/design-system"
+            number: 84u64
+            until_changed: true
+            updated_at: "2026-04-12T10:15:00Z"
+            until_epoch: 0i64
+        }
+    ]
+
+    (move viewer, move rows, move snoozes)
+}

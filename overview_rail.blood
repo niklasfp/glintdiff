@@ -1,0 +1,354 @@
+namespace glintdiff.overview_rail
+
+// =============================================================================
+// Overview Rail Mark Construction & Bucket Projection
+// =============================================================================
+
+/// Combines two overlapping hunk mark kinds: identical kinds stay unchanged, mixed kinds become `.Changed`.
+pub fn merge_hunk_kind(
+    a: glintdiff.model.HunkMarkKind,
+    b: glintdiff.model.HunkMarkKind,
+) -> glintdiff.model.HunkMarkKind {
+    if a == b { a } else { .Changed }
+}
+
+priv fn find_comment_row_in_hunk(
+    hunk: glintdiff.model.DiffHunk,
+    layout: glintdiff.model.DiffLayout,
+    body_start: u64,
+    comment: glintdiff.model.ReviewComment,
+) -> Option<u64> {
+    match comment.anchor_kind {
+        .Hunk => {
+            if !comment.hunk_hash.is_empty() && comment.hunk_hash == hunk.hunk_hash {
+                return .Some(body_start)
+            }
+            .None
+        }
+        .Line | .Range => {
+            match layout {
+                .Split => {
+                    for r in 0..hunk.side_by_side.len() {
+                        match comment.side {
+                            .Old => {
+                                if hunk.side_by_side[r].has_left
+                                    && hunk.side_by_side[r].left.old_line == comment.start_line {
+                                    return .Some(body_start + r)
+                                }
+                            }
+                            .New => {
+                                if hunk.side_by_side[r].has_right
+                                    && hunk.side_by_side[r].right.new_line == comment.start_line {
+                                    return .Some(body_start + r)
+                                }
+                            }
+                        }
+                    }
+                    .None
+                }
+                .Unified => {
+                    for r in 0..hunk.lines.len() {
+                        match comment.side {
+                            .Old => {
+                                if !(hunk.lines[r].kind is .Added)
+                                    && hunk.lines[r].old_line == comment.start_line {
+                                    return .Some(body_start + r)
+                                }
+                            }
+                            .New => {
+                                if !(hunk.lines[r].kind is .Deleted)
+                                    && hunk.lines[r].new_line == comment.start_line {
+                                    return .Some(body_start + r)
+                                }
+                            }
+                        }
+                    }
+                    .None
+                }
+            }
+        }
+        .File | .Branch => .None
+    }
+}
+
+/// Builds overview rail marks for Diff View (both Split and Unified layouts) including
+/// hunk bands and open/addressed comment ticks.
+pub fn build_diff_overview(
+    file_diff: glintdiff.model.FileDiff,
+    layout: glintdiff.model.DiffLayout,
+    comments: [glintdiff.model.ReviewComment],
+) -> glintdiff.model.OverviewMarks {
+    let hunks: Vec<glintdiff.model.HunkBand> = []
+    let ticks: Vec<glintdiff.model.OverviewTick> = []
+    let placed = Vec.filled<bool>(comments.len(), false)
+    let row: u64 = 0
+
+    for h in file_diff.hunks {
+        if h.hidden_before > 0 {
+            row += 1
+        }
+        // Hunk header row (`@@ ... @@`)
+        row += 1
+        let body_start = row
+
+        let has_add = false
+        let has_del = false
+        let first_line: u64 = 0
+        for dl in h.lines {
+            if dl.kind is .Added {
+                has_add = true
+                if first_line == 0 && dl.new_line > 0 { first_line = dl.new_line }
+            } else if dl.kind is .Deleted {
+                has_del = true
+                if first_line == 0 && dl.old_line > 0 { first_line = dl.old_line }
+            }
+        }
+        if first_line == 0 {
+            first_line = if h.new_start > 0 { h.new_start } else { h.old_start }
+        }
+        let kind: glintdiff.model.HunkMarkKind = if has_add && has_del {
+            .Changed
+        } else if has_add {
+            .Added
+        } else if has_del {
+            .Deleted
+        } else {
+            .Changed
+        }
+        let reviewed = h.status is .Reviewed
+
+        let body_len: u64 = match layout {
+            .Split => h.side_by_side.len()
+            .Unified => h.lines.len()
+        }
+
+        let found_chg = false
+        let chg_first: u64 = body_start
+        let chg_last: u64 = body_start
+        match layout {
+            .Split => {
+                for r in 0..h.side_by_side.len() {
+                    let is_chg = (h.side_by_side[r].has_left && !(h.side_by_side[r].left.kind is .Context))
+                        || (h.side_by_side[r].has_right && !(h.side_by_side[r].right.kind is .Context))
+                    if is_chg {
+                        if !found_chg {
+                            found_chg = true
+                            chg_first = body_start + r
+                        }
+                        chg_last = body_start + r
+                    }
+                }
+            }
+            .Unified => {
+                for r in 0..h.lines.len() {
+                    if !(h.lines[r].kind is .Context) {
+                        if !found_chg {
+                            found_chg = true
+                            chg_first = body_start + r
+                        }
+                        chg_last = body_start + r
+                    }
+                }
+            }
+        }
+
+        let band_start = if found_chg { chg_first } else { body_start }
+        let band_end = if found_chg {
+            chg_last + 1
+        } else if body_len > 0 {
+            body_start + body_len
+        } else {
+            body_start + 1
+        }
+        hunks.push(glintdiff.model.HunkBand {
+            start: band_start,
+            end: band_end,
+            kind,
+            reviewed,
+            first_line,
+            target_row: band_start,
+        })
+
+        for ci in 0..comments.len() {
+            if placed[ci] { continue }
+            if comments[ci].path != file_diff.path || (comments[ci].state is .Resolved) { continue }
+            if find_comment_row_in_hunk(h, layout, body_start, comments[ci]) is .Some(pos) {
+                placed[ci] = true
+                let line_no = if comments[ci].start_line > 0 { comments[ci].start_line } else { first_line }
+                ticks.push(glintdiff.model.OverviewTick {
+                    pos,
+                    kind: .Comment,
+                    line: line_no,
+                    target_row: pos,
+                })
+            }
+        }
+
+        row += body_len
+    }
+
+    if file_diff.hidden_after > 0 {
+        row += 1
+    }
+
+    // Place file-level comments at the top of the rail.
+    for ci in 0..comments.len() {
+        if placed[ci] { continue }
+        if comments[ci].path != file_diff.path || (comments[ci].state is .Resolved) { continue }
+        if comments[ci].anchor_kind is .File {
+            ticks.push(glintdiff.model.OverviewTick {
+                pos: 0,
+                kind: .Comment,
+                line: 1,
+                target_row: 0,
+            })
+        }
+    }
+
+    glintdiff.model.OverviewMarks {
+        total_rows: row,
+        hunks: move hunks,
+        ticks: move ticks,
+    }
+}
+
+priv fn gutter_to_mark_kind(g: glintdiff.model.SourceGutterKind) -> glintdiff.model.HunkMarkKind {
+    match g {
+        .Added => .Added
+        .DeletedBelow => .Deleted
+        .Modified | .None => .Changed
+    }
+}
+
+/// Builds overview rail marks for Source View from diff gutter lines, comments, and in-file find matches.
+pub fn build_source_overview(
+    lines: [glintdiff.model.SourceLine],
+    find_matches: [glintdiff.model.InFileMatch],
+) -> glintdiff.model.OverviewMarks {
+    let total_rows = lines.len()
+    let hunks: Vec<glintdiff.model.HunkBand> = []
+    let ticks: Vec<glintdiff.model.OverviewTick> = []
+
+    let i: u64 = 0
+    while i < total_rows {
+        if lines[i].gutter is .None {
+            i += 1
+            continue
+        }
+        let start = i
+        let kind = gutter_to_mark_kind(lines[i].gutter)
+        i += 1
+        while i < total_rows && !(lines[i].gutter is .None) {
+            kind = merge_hunk_kind(kind, gutter_to_mark_kind(lines[i].gutter))
+            i += 1
+        }
+        hunks.push(glintdiff.model.HunkBand {
+            start,
+            end: i,
+            kind,
+            reviewed: false,
+            first_line: lines[start].line_no,
+            target_row: start,
+        })
+    }
+
+    for li in 0..total_rows {
+        if lines[li].has_comment {
+            ticks.push(glintdiff.model.OverviewTick {
+                pos: li,
+                kind: .Comment,
+                line: lines[li].line_no,
+                target_row: li,
+            })
+        }
+    }
+
+    for m in find_matches {
+        let pos = if m.line > 0 { m.line - 1 } else { 0u64 }
+        if pos < total_rows {
+            ticks.push(glintdiff.model.OverviewTick {
+                pos,
+                kind: .FindMatch,
+                line: m.line,
+                target_row: pos,
+            })
+        }
+    }
+
+    glintdiff.model.OverviewMarks {
+        total_rows,
+        hunks: move hunks,
+        ticks: move ticks,
+    }
+}
+
+priv fn bucket_for_row(row: u64, total_rows: u64, bucket_count: u64) -> u64 {
+    if total_rows == 0 || bucket_count == 0 { return 0u64 }
+    let idx = (row * bucket_count) / total_rows
+    if idx >= bucket_count { bucket_count - 1 } else { idx }
+}
+
+/// Projects raw overview marks into `bucket_count` (clamped to `1..=MAX_BUCKETS`) screen buckets,
+/// merging overlapping hunk bands and foreground comment/find ticks.
+pub fn project_overview(
+    marks: glintdiff.model.OverviewMarks,
+    bucket_count: u64,
+) -> Vec<glintdiff.model.OverviewBucket> {
+    let n = std.num.clamp<u64>(bucket_count, 1u64, glintdiff.model.MAX_BUCKETS)
+    let buckets = Vec.filled<glintdiff.model.OverviewBucket>(n, glintdiff.model.OverviewBucket {})
+    if marks.total_rows == 0 {
+        return buckets
+    }
+
+    // Seed proportional scroll targets so every bucket is clickable.
+    for bi in 0..n {
+        buckets[bi].target_row = (bi * marks.total_rows) / n
+    }
+
+    // Project hunk bands first (background layer).
+    for hi in 0..marks.hunks.len() {
+        let b = marks.hunks[hi]
+        let s = std.num.min(b.start, marks.total_rows - 1)
+        let e_incl = if b.end > b.start {
+            std.num.min(b.end - 1, marks.total_rows - 1)
+        } else {
+            s
+        }
+        let b0 = bucket_for_row(s, marks.total_rows, n)
+        let b1 = bucket_for_row(e_incl, marks.total_rows, n)
+        for bi in b0..=b1 {
+            if !buckets[bi].has_hunk {
+                buckets[bi].has_hunk = true
+                buckets[bi].hunk_kind = b.kind
+                buckets[bi].hunk_reviewed = b.reviewed
+                buckets[bi].target_row = b.target_row
+            } else {
+                buckets[bi].hunk_kind = merge_hunk_kind(buckets[bi].hunk_kind, b.kind)
+                buckets[bi].hunk_reviewed = buckets[bi].hunk_reviewed && b.reviewed
+            }
+        }
+    }
+
+    // Project foreground comment & find-match ticks.
+    for ti in 0..marks.ticks.len() {
+        let t = marks.ticks[ti]
+        let p = std.num.min(t.pos, marks.total_rows - 1)
+        let bi = bucket_for_row(p, marks.total_rows, n)
+        match t.kind {
+            .Comment => {
+                buckets[bi].has_comment = true
+                if !buckets[bi].has_hunk {
+                    buckets[bi].target_row = t.target_row
+                }
+            }
+            .FindMatch => {
+                buckets[bi].has_find = true
+                if !buckets[bi].has_hunk && !buckets[bi].has_comment {
+                    buckets[bi].target_row = t.target_row
+                }
+            }
+        }
+    }
+
+    buckets
+}

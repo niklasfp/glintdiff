@@ -1,0 +1,1330 @@
+namespace glintdiff.diff_engine
+
+// =============================================================================
+// Line Splitting, Normalization & Content-Based SHA-256 Hashing
+// =============================================================================
+
+/// Splits text into lines matching Rust GlintDiff semantics:
+/// empty -> `[]`, strip one trailing `\n`, split on `\n`, strip trailing `\r` per line.
+pub fn split_lines(text: str) -> Vec<str> {
+    if text.is_empty() { return [] }
+    let end = if text.byte(text.len() - 1) == '\n' { text.len() - 1 } else { text.len() }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= end {
+        if i == end || text.byte(i) == '\n' {
+            let line_end = if i > start && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            let seg: view str = text[start..line_end]
+            out.push(seg.to_owned())
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Strips trailing `\r` and `\n` characters for stable hashing.
+pub fn normalize_for_hash(line: str) -> str {
+    let end = line.len()
+    while end > 0 && (line.byte(end - 1) == '\n' || line.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    let seg: view str = line[0..end]
+    seg.to_owned()
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+/// Formats a 32-byte SHA-256 digest as a 64-character lowercase hex string.
+pub fn hex_of_32(digest: [u8; 32]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        let b: u8 = digest[i]
+        buf.push_byte(hex_nibble(b >> 4u8))
+        buf.push_byte(hex_nibble(b & 0x0Fu8))
+    }
+    buf.to_str() ?? ""
+}
+
+/// Exact Rust GlintDiff hunk hash formula:
+/// SHA-256 over `path + "\0-\0" + each(normalize_for_hash(r) + "\n") + "\0+\0" + each(normalize_for_hash(a) + "\n")`.
+pub fn compute_hunk_hash(path: str, removed: [str], added: [str]) -> str {
+    let h = std.crypto.Sha256.new()
+    let pb = std.bytes.of_str(path)
+    h.update(pb)
+    h.update(b"\x00-\x00")
+    for i in 0..removed.len() {
+        let norm = normalize_for_hash(removed[i])
+        let rb = std.bytes.of_str(norm)
+        h.update(rb)
+        h.update(b"\n")
+    }
+    h.update(b"\x00+\x00")
+    for i in 0..added.len() {
+        let norm = normalize_for_hash(added[i])
+        let ab = std.bytes.of_str(norm)
+        h.update(ab)
+        h.update(b"\n")
+    }
+    hex_of_32(h.finish())
+}
+
+/// SHA-256 over `path + "\0OLD\0" + old_bytes + "\0NEW\0" + new_bytes`.
+pub fn hash_raw_pair(path: str, old_bytes: [u8], new_bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    let pb = std.bytes.of_str(path)
+    h.update(pb)
+    h.update(b"\x00OLD\x00")
+    h.update(old_bytes)
+    h.update(b"\x00NEW\x00")
+    h.update(new_bytes)
+    hex_of_32(h.finish())
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11u8 || b == 12u8
+}
+
+/// Trims leading/trailing whitespace and collapses internal runs of whitespace to a single `' '`.
+pub fn collapse_whitespace(line: str) -> str {
+    let n = line.len()
+    let start: u64 = 0
+    while start < n && is_ascii_ws(line.byte(start)) {
+        start += 1
+    }
+    let end = n
+    while end > start && is_ascii_ws(line.byte(end - 1)) {
+        end -= 1
+    }
+    if start >= end { return "" }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let in_ws = false
+    let i = start
+    while i < end {
+        let b = line.byte(i)
+        if is_ascii_ws(b) {
+            if !in_ws {
+                out.push_byte(' ')
+                in_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn lines_to_diff_bytes(lines: [str], ignore_ws: bool) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        if ignore_ws {
+            let collapsed = collapse_whitespace(lines[i])
+            buf.push_str(collapsed)
+        } else {
+            buf.push_str(lines[i])
+        }
+        buf.push_byte('\n')
+    }
+    buf
+}
+
+/// Computes `(additions, deletions, net_diff_hash)` from `old_text` and `new_text` using `diff.diff_lines`.
+pub fn compute_diff_stats(path: str, old_text: str, new_text: str) -> (u64, u64, str) {
+    let old_lines = split_lines(old_text)
+    let new_lines = split_lines(new_text)
+    let old_buf = lines_to_diff_bytes(old_lines, false)
+    let new_buf = lines_to_diff_bytes(new_lines, false)
+    let edits = diff.diff_lines(old_buf, new_buf)
+
+    let additions: u64 = 0
+    let deletions: u64 = 0
+    let h = std.crypto.Sha256.new()
+    let pb = std.bytes.of_str(path)
+    h.update(pb)
+    h.update(b"\x00")
+
+    let i: u64 = 0
+    while i < edits.len() {
+        if edits[i].op == diff.EditOp.Equal {
+            i += 1
+            continue
+        }
+        let j = i
+        while j < edits.len() && edits[j].op != diff.EditOp.Equal {
+            j += 1
+        }
+        h.update(b"H-\x00")
+        for k in i..j {
+            if edits[k].op == diff.EditOp.Delete {
+                let len = edits[k].a_len
+                deletions += len
+                for off in 0..len {
+                    let idx = edits[k].a_start + off
+                    if idx < old_lines.len() {
+                        let norm = normalize_for_hash(old_lines[idx])
+                        let rb = std.bytes.of_str(norm)
+                        h.update(rb)
+                        h.update(b"\n")
+                    }
+                }
+            }
+        }
+        h.update(b"H+\x00")
+        for k in i..j {
+            if edits[k].op == diff.EditOp.Insert {
+                let len = edits[k].b_len
+                additions += len
+                for off in 0..len {
+                    let idx = edits[k].b_start + off
+                    if idx < new_lines.len() {
+                        let norm = normalize_for_hash(new_lines[idx])
+                        let ab = std.bytes.of_str(norm)
+                        h.update(ab)
+                        h.update(b"\n")
+                    }
+                }
+            }
+        }
+        i = j
+    }
+
+    (additions, deletions, hex_of_32(h.finish()))
+}
+
+/// Computes the net diff SHA-256 hash over `path + "\0"` + per change hunk `"H-\0" + removed + "H+\0" + added`.
+pub fn compute_net_diff_hash(path: str, old_text: str, new_text: str) -> str {
+    let (_, _, digest) = compute_diff_stats(path, old_text, new_text)
+    digest
+}
+
+// =============================================================================
+// Intra-Line Word-Diff Tokenizer & Spans
+// =============================================================================
+
+@derive(Copy, Eq)
+priv struct InlineTok {
+    priv start: u64
+    priv end: u64
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b >= 0x80u8
+}
+
+priv fn is_space_or_tab(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// Exact Rust 3-class tokenizer:
+/// 1. Word runs (ASCII alnum / `_` / UTF-8 non-ASCII)
+/// 2. Whitespace runs (`' '` / `'\t'`)
+/// 3. Single-char punctuation
+priv fn tokenize_intraline(s: str) -> Vec<InlineTok> {
+    let toks: Vec<InlineTok> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        let b = s.byte(i)
+        if is_word_byte(b) {
+            i += 1
+            while i < n && is_word_byte(s.byte(i)) {
+                i += 1
+            }
+        } else if is_space_or_tab(b) {
+            i += 1
+            while i < n && is_space_or_tab(s.byte(i)) {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+        toks.push(InlineTok { start, end: i })
+    }
+    toks
+}
+
+priv fn tok_eq(a: str, ta: InlineTok, b: str, tb: InlineTok) -> bool {
+    let la = ta.end - ta.start
+    let lb = tb.end - tb.start
+    if la != lb { return false }
+    for k in 0..la {
+        if a.byte(ta.start + k) != b.byte(tb.start + k) { return false }
+    }
+    true
+}
+
+priv fn merge_inline_spans(toks: [InlineTok], emph: [bool]) -> Vec<glintdiff.model.InlineSpan> {
+    let out: Vec<glintdiff.model.InlineSpan> = []
+    for i in 0..toks.len() {
+        let t = toks[i]
+        let e = emph[i]
+        if out.len() > 0 && out[out.len() - 1].emphasized == e && out[out.len() - 1].end == t.start {
+            let last = out.len() - 1
+            out[last].end = t.end
+        } else {
+            out.push(glintdiff.model.InlineSpan { start: t.start, end: t.end, emphasized: e })
+        }
+    }
+    out
+}
+
+/// Computes word-level intra-line emphasis spans for a paired Delete/Add line pair.
+pub fn compute_intraline_spans(
+    old_line: str,
+    new_line: str,
+) -> (Vec<glintdiff.model.InlineSpan>, Vec<glintdiff.model.InlineSpan>) {
+    if old_line.is_empty() && new_line.is_empty() {
+        return ([], [])
+    }
+    if old_line.len() > glintdiff.model.MAX_INTRALINE_LEN
+        || new_line.len() > glintdiff.model.MAX_INTRALINE_LEN {
+        return ([], [])
+    }
+    if old_line == new_line {
+        let sp = glintdiff.model.InlineSpan { start: 0, end: old_line.len(), emphasized: false }
+        return ([sp], [sp])
+    }
+    if old_line.is_empty() {
+        return ([], [glintdiff.model.InlineSpan { start: 0, end: new_line.len(), emphasized: true }])
+    }
+    if new_line.is_empty() {
+        return ([glintdiff.model.InlineSpan { start: 0, end: old_line.len(), emphasized: true }], [])
+    }
+
+    let a_toks = tokenize_intraline(old_line)
+    let b_toks = tokenize_intraline(new_line)
+    let na = a_toks.len()
+    let nb = b_toks.len()
+
+    let pref: u64 = 0
+    while pref < na && pref < nb && tok_eq(old_line, a_toks[pref], new_line, b_toks[pref]) {
+        pref += 1
+    }
+    let suf: u64 = 0
+    while suf < na - pref
+        && suf < nb - pref
+        && tok_eq(old_line, a_toks[na - 1 - suf], new_line, b_toks[nb - 1 - suf]) {
+        suf += 1
+    }
+
+    let a_emph = Vec.filled<bool>(na, false)
+    let b_emph = Vec.filled<bool>(nb, false)
+    let m = na - pref - suf
+    let n = nb - pref - suf
+
+    if m == 0 {
+        for j in 0..n { b_emph[pref + j] = true }
+    } else if n == 0 {
+        for i in 0..m { a_emph[pref + i] = true }
+    } else if m * n > 131_072 {
+        for i in 0..m { a_emph[pref + i] = true }
+        for j in 0..n { b_emph[pref + j] = true }
+    } else {
+        let cols = n + 1
+        let dp = Vec.filled<u32>((m + 1) * cols, 0u32)
+        for i in 1..=m {
+            let row = i * cols
+            let prev_row = (i - 1) * cols
+            for j in 1..=n {
+                if tok_eq(old_line, a_toks[pref + i - 1], new_line, b_toks[pref + j - 1]) {
+                    dp[row + j] = dp[prev_row + j - 1] + 1u32
+                } else {
+                    let up = dp[prev_row + j]
+                    let left = dp[row + j - 1]
+                    dp[row + j] = if up >= left { up } else { left }
+                }
+            }
+        }
+        let i = m
+        let j = n
+        while i > 0 || j > 0 {
+            if i > 0 && j > 0 && tok_eq(old_line, a_toks[pref + i - 1], new_line, b_toks[pref + j - 1]) {
+                i -= 1
+                j -= 1
+            } else if j > 0 && (i == 0 || dp[i * cols + (j - 1)] >= dp[(i - 1) * cols + j]) {
+                b_emph[pref + j - 1] = true
+                j -= 1
+            } else {
+                a_emph[pref + i - 1] = true
+                i -= 1
+            }
+        }
+    }
+
+    (merge_inline_spans(a_toks, a_emph), merge_inline_spans(b_toks, b_emph))
+}
+
+// =============================================================================
+// Language Detection & Syntax Highlighting
+// =============================================================================
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn path_basename(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' || path.byte(i - 1) == '\\' {
+            let seg: view str = path[i..]
+            return seg.to_owned()
+        }
+        i -= 1
+    }
+    path.clone()
+}
+
+priv fn path_ext_lower(base: str) -> str {
+    let i = base.len()
+    while i > 0 {
+        let b = base.byte(i - 1)
+        if b == '.' {
+            if i == 1 { return "" }
+            let seg: view str = base[i..]
+            return to_ascii_lower(seg.to_owned())
+        }
+        i -= 1
+    }
+    ""
+}
+
+/// Returns the syntax lexer language identifier for `path`.
+pub fn lang_name_for_path(path: str) -> str {
+    let base = path_basename(path)
+    let lower_base = to_ascii_lower(base)
+    if lower_base == ".gitignore"
+        || lower_base == ".dockerignore"
+        || lower_base == ".eslintignore"
+        || lower_base == ".prettierignore"
+        || lower_base == ".rgignore" {
+        return "gitignore"
+    }
+    if lower_base == "makefile"
+        || lower_base == "gnumakefile"
+        || lower_base == "dockerfile"
+        || lower_base == "justfile"
+        || lower_base == "cmakelists.txt" {
+        return "sh"
+    }
+    if lower_base == ".gitattributes" || lower_base == ".editorconfig" || lower_base == ".gitmodules" {
+        return "toml"
+    }
+    let ext = path_ext_lower(base)
+    if ext == "blood" { return "blood" }
+    if ext == "rs" { return "rust" }
+    if ext == "ts" || ext == "mts" || ext == "cts" || ext == "js" || ext == "mjs" || ext == "cjs" {
+        return "ts"
+    }
+    if ext == "tsx" { return "tsx" }
+    if ext == "jsx" { return "jsx" }
+    if ext == "py" || ext == "pyi" || ext == "pyw" { return "python" }
+    if ext == "go" { return "go" }
+    if ext == "c"
+        || ext == "h"
+        || ext == "cc"
+        || ext == "cpp"
+        || ext == "cxx"
+        || ext == "hh"
+        || ext == "hpp"
+        || ext == "hxx"
+        || ext == "m"
+        || ext == "mm" {
+        return "c"
+    }
+    if ext == "swift" { return "swift" }
+    if ext == "kt" || ext == "kts" { return "kotlin" }
+    if ext == "sql" { return "sql" }
+    if ext == "json" || ext == "jsonc" || ext == "json5" { return "json" }
+    if ext == "toml" || ext == "yaml" || ext == "yml" || ext == "ini" || ext == "cfg" || ext == "conf" {
+        return "toml"
+    }
+    if ext == "sh" || ext == "bash" || ext == "zsh" || ext == "fish" || ext == "ksh" {
+        return "sh"
+    }
+    if ext == "md" || ext == "markdown" || ext == "mdx" { return "md" }
+    if ext == "diff" || ext == "patch" { return "diff" }
+    if ext == "txt" || ext == "" { return "generic" }
+    "generic"
+}
+
+/// Returns the human-readable language display name for `path`.
+pub fn language_display_name(path: str) -> str {
+    let base = path_basename(path)
+    let lower_base = to_ascii_lower(base)
+    if lower_base == ".gitignore"
+        || lower_base == ".dockerignore"
+        || lower_base == ".eslintignore"
+        || lower_base == ".prettierignore" {
+        return "Gitignore"
+    }
+    if lower_base == "makefile" || lower_base == "gnumakefile" { return "Makefile" }
+    if lower_base == "dockerfile" { return "Dockerfile" }
+    if lower_base == "justfile" { return "Justfile" }
+    if lower_base == "cmakelists.txt" { return "CMake" }
+    if lower_base == ".gitattributes" || lower_base == ".gitmodules" || lower_base == ".editorconfig" {
+        return "Config"
+    }
+    let ext = path_ext_lower(base)
+    if ext == "blood" { return "Blood" }
+    if ext == "rs" { return "Rust" }
+    if ext == "ts" || ext == "mts" || ext == "cts" { return "TypeScript" }
+    if ext == "tsx" { return "TSX" }
+    if ext == "js" || ext == "mjs" || ext == "cjs" { return "JavaScript" }
+    if ext == "jsx" { return "JSX" }
+    if ext == "py" || ext == "pyi" || ext == "pyw" { return "Python" }
+    if ext == "go" { return "Go" }
+    if ext == "c" || ext == "h" { return "C" }
+    if ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hh" || ext == "hpp" || ext == "hxx" {
+        return "C++"
+    }
+    if ext == "m" || ext == "mm" { return "Objective-C" }
+    if ext == "swift" { return "Swift" }
+    if ext == "kt" || ext == "kts" { return "Kotlin" }
+    if ext == "sql" { return "SQL" }
+    if ext == "json" || ext == "jsonc" || ext == "json5" { return "JSON" }
+    if ext == "toml" { return "TOML" }
+    if ext == "yaml" || ext == "yml" { return "YAML" }
+    if ext == "sh" || ext == "bash" || ext == "zsh" || ext == "fish" || ext == "ksh" {
+        return "Shell"
+    }
+    if ext == "md" || ext == "markdown" || ext == "mdx" { return "Markdown" }
+    if ext == "diff" || ext == "patch" { return "Diff" }
+    if ext == "html" || ext == "htm" { return "HTML" }
+    if ext == "css" || ext == "scss" || ext == "less" { return "CSS" }
+    if ext == "xml" || ext == "svg" { return "XML" }
+    if ext == "java" { return "Java" }
+    if ext == "cs" { return "C#" }
+    if ext == "rb" { return "Ruby" }
+    if ext == "php" { return "PHP" }
+    if ext == "lua" { return "Lua" }
+    if ext == "zig" { return "Zig" }
+    if ext == "nix" { return "Nix" }
+    if ext == "proto" { return "Protobuf" }
+    if ext == "ini" || ext == "cfg" || ext == "conf" { return "Config" }
+    "Plain"
+}
+
+priv fn push_syn_span(mut out: Vec<glintdiff.model.SyntaxSpan>, start: u64, end: u64, tone: syntax.Tone) {
+    if end <= start { return }
+    if out.len() > 0 && out[out.len() - 1].tone == tone && out[out.len() - 1].end == start {
+        let last = out.len() - 1
+        out[last].end = end
+    } else {
+        out.push(glintdiff.model.SyntaxSpan { start, end, tone })
+    }
+}
+
+priv fn highlight_markdown_line(line: str) -> Vec<glintdiff.model.SyntaxSpan> {
+    let out: Vec<glintdiff.model.SyntaxSpan> = []
+    let n = line.len()
+    if n == 0 { return out }
+    let i: u64 = 0
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i > 0 { push_syn_span(mut out, 0, i, .Space) }
+    if i >= n { return out }
+    let first = line.byte(i)
+    if first == '#' {
+        push_syn_span(mut out, i, n, .Keyword)
+        return out
+    }
+    if first == '>' {
+        push_syn_span(mut out, i, n, .Comment)
+        return out
+    }
+    if first == '`' && i + 2 < n && line.byte(i + 1) == '`' && line.byte(i + 2) == '`' {
+        push_syn_span(mut out, i, n, .StringLit)
+        return out
+    }
+    if (first == '-' || first == '*' || first == '+') && i + 1 < n && line.byte(i + 1) == ' ' {
+        push_syn_span(mut out, i, i + 1, .Punctuation)
+        i += 1
+    }
+    let pos = i
+    while pos < n {
+        let b = line.byte(pos)
+        if b == '`' {
+            let end = pos + 1
+            while end < n && line.byte(end) != '`' { end += 1 }
+            if end < n { end += 1 }
+            push_syn_span(mut out, pos, end, .StringLit)
+            pos = end
+        } else if b == '[' {
+            let end = pos + 1
+            while end < n && line.byte(end) != ']' { end += 1 }
+            if end < n { end += 1 }
+            push_syn_span(mut out, pos, end, .Function)
+            pos = end
+        } else if b == '*' && pos + 1 < n && line.byte(pos + 1) == '*' {
+            let end = pos + 2
+            while end + 1 < n && !(line.byte(end) == '*' && line.byte(end + 1) == '*') {
+                end += 1
+            }
+            if end + 1 < n { end += 2 } else { end = n }
+            push_syn_span(mut out, pos, end, .Constant)
+            pos = end
+        } else {
+            let start = pos
+            pos += 1
+            while pos < n {
+                let c = line.byte(pos)
+                if c == '`' || c == '[' || (c == '*' && pos + 1 < n && line.byte(pos + 1) == '*') {
+                    break
+                }
+                pos += 1
+            }
+            push_syn_span(mut out, start, pos, .Plain)
+        }
+    }
+    out
+}
+
+priv fn highlight_gitignore_line(line: str) -> Vec<glintdiff.model.SyntaxSpan> {
+    let out: Vec<glintdiff.model.SyntaxSpan> = []
+    let n = line.len()
+    if n == 0 { return out }
+    let i: u64 = 0
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i > 0 { push_syn_span(mut out, 0, i, .Space) }
+    if i >= n { return out }
+    if line.byte(i) == '#' {
+        push_syn_span(mut out, i, n, .Comment)
+        return out
+    }
+    if line.byte(i) == '!' {
+        push_syn_span(mut out, i, i + 1, .Operator)
+        i += 1
+    }
+    let pos = i
+    while pos < n {
+        let b = line.byte(pos)
+        if b == '*' || b == '?' || b == '[' || b == ']' {
+            push_syn_span(mut out, pos, pos + 1, .Keyword)
+            pos += 1
+        } else if b == '/' {
+            push_syn_span(mut out, pos, pos + 1, .Punctuation)
+            pos += 1
+        } else {
+            let start = pos
+            pos += 1
+            while pos < n {
+                let c = line.byte(pos)
+                if c == '*' || c == '?' || c == '[' || c == ']' || c == '/' { break }
+                pos += 1
+            }
+            push_syn_span(mut out, start, pos, .StringLit)
+        }
+    }
+    out
+}
+
+priv fn is_go_keyword(w: str) -> bool {
+    w == "break" || w == "case" || w == "chan" || w == "const" || w == "continue"
+        || w == "default" || w == "defer" || w == "else" || w == "fallthrough" || w == "for"
+        || w == "func" || w == "go" || w == "goto" || w == "if" || w == "import"
+        || w == "interface" || w == "map" || w == "package" || w == "range" || w == "return"
+        || w == "select" || w == "struct" || w == "switch" || w == "type" || w == "var"
+}
+
+priv fn is_go_type(w: str) -> bool {
+    w == "bool" || w == "byte" || w == "complex64" || w == "complex128" || w == "error"
+        || w == "float32" || w == "float64" || w == "int" || w == "int8" || w == "int16"
+        || w == "int32" || w == "int64" || w == "rune" || w == "string" || w == "uint"
+        || w == "uint8" || w == "uint16" || w == "uint32" || w == "uint64" || w == "uintptr"
+        || w == "any" || w == "comparable"
+}
+
+priv fn is_go_const(w: str) -> bool {
+    w == "true" || w == "false" || w == "nil" || w == "iota"
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn highlight_go_line(line: str) -> Vec<glintdiff.model.SyntaxSpan> {
+    let out: Vec<glintdiff.model.SyntaxSpan> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            let start = i
+            while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+            push_syn_span(mut out, start, i, .Space)
+        } else if b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            push_syn_span(mut out, i, n, .Comment)
+            return out
+        } else if b == '/' && i + 1 < n && line.byte(i + 1) == '*' {
+            let start = i
+            i += 2
+            while i + 1 < n && !(line.byte(i) == '*' && line.byte(i + 1) == '/') { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+            push_syn_span(mut out, start, i, .Comment)
+        } else if b == '"' || b == '\'' || b == '`' {
+            let quote = b
+            let start = i
+            i += 1
+            while i < n {
+                let c = line.byte(i)
+                if quote != '`' && c == '\\' && i + 1 < n {
+                    i += 2
+                } else if c == quote {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            push_syn_span(mut out, start, i, .StringLit)
+        } else if is_ascii_digit(b) {
+            let start = i
+            i += 1
+            while i < n && (is_word_byte(line.byte(i)) || line.byte(i) == '.') { i += 1 }
+            push_syn_span(mut out, start, i, .Number)
+        } else if is_ascii_alpha(b) || b == '_' {
+            let start = i
+            i += 1
+            while i < n && (is_ascii_alpha(line.byte(i)) || is_ascii_digit(line.byte(i)) || line.byte(i) == '_') {
+                i += 1
+            }
+            let word: view str = line[start..i]
+            let tone: syntax.Tone = if is_go_keyword(word) {
+                .Keyword
+            } else if is_go_type(word) {
+                .Type
+            } else if is_go_const(word) {
+                .Constant
+            } else if i < n && line.byte(i) == '(' {
+                .Function
+            } else if b >= 'A' && b <= 'Z' {
+                .Type
+            } else {
+                .Plain
+            }
+            push_syn_span(mut out, start, i, tone)
+        } else if b == '(' || b == ')' || b == '{' || b == '}' || b == '[' || b == ']' || b == ',' || b == ';' || b == '.' {
+            push_syn_span(mut out, i, i + 1, .Punctuation)
+            i += 1
+        } else if b < 0x80u8 {
+            push_syn_span(mut out, i, i + 1, .Operator)
+            i += 1
+        } else {
+            let start = i
+            i += 1
+            while i < n && line.byte(i) >= 0x80u8 { i += 1 }
+            push_syn_span(mut out, start, i, .Plain)
+        }
+    }
+    out
+}
+
+priv fn start_lexer_for_lang(lang: str) -> syntax.Lexer {
+    if lang == "md" || lang == "gitignore" || lang == "go" {
+        return syntax.start("generic")
+    }
+    syntax.start(lang)
+}
+
+/// Highlights one line of source code using `pkg/syntax` (plus dedicated handling for Markdown,
+/// Go, and Gitignore).
+pub fn highlight_line(mut lexer: syntax.Lexer, lang: str, line: str) -> Vec<glintdiff.model.SyntaxSpan> {
+    if line.is_empty() { return [] }
+    if lang == "md" { return highlight_markdown_line(line) }
+    if lang == "gitignore" { return highlight_gitignore_line(line) }
+    if lang == "go" { return highlight_go_line(line) }
+    if (lexer.language is .Plain) && lang != "" && lang != "plain" {
+        let mapped = syntax.lang_from_name(lang)
+        if !(mapped is .Plain) {
+            lexer = syntax.start(lang)
+        }
+    }
+    let raw: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, line, mut raw)
+    let out = Vec.with_capacity<glintdiff.model.SyntaxSpan>(raw.len())
+    for i in 0..raw.len() {
+        let sp = raw[i]
+        out.push(glintdiff.model.SyntaxSpan { start: sp.start, end: sp.end, tone: sp.tone })
+    }
+    out
+}
+
+priv fn lex_all_lines(lang: str, lines: [str]) -> Vec<Vec<glintdiff.model.SyntaxSpan>> {
+    let lexer = start_lexer_for_lang(lang)
+    let out = Vec.with_capacity<Vec<glintdiff.model.SyntaxSpan>>(lines.len())
+    for i in 0..lines.len() {
+        out.push(highlight_line(mut lexer, lang, lines[i]))
+    }
+    out
+}
+
+// =============================================================================
+// Display-Cutoff Metadata & Side-by-Side Alignment
+// =============================================================================
+
+/// Computes `(shown_bytes, hidden_chars)` for `content` under `MAX_LINE_DISPLAY_CHARS`.
+priv fn compute_line_display_cut(content: str) -> (u64, u64) {
+    let n = content.len()
+    if n <= glintdiff.model.MAX_LINE_DISPLAY_CHARS {
+        return (n, 0u64)
+    }
+    let chars: u64 = 0
+    let shown_bytes = n
+    let found_cut = false
+    let i: u64 = 0
+    while i < n {
+        if (content.byte(i) & 0xC0u8) != 0x80u8 {
+            if !found_cut && chars == glintdiff.model.MAX_LINE_DISPLAY_CHARS {
+                shown_bytes = i
+                found_cut = true
+            }
+            chars += 1
+        }
+        i += 1
+    }
+    if !found_cut {
+        (n, 0u64)
+    } else {
+        (shown_bytes, chars - glintdiff.model.MAX_LINE_DISPLAY_CHARS)
+    }
+}
+
+priv fn tail_bytes_differ(a: str, a_from: u64, b: str, b_from: u64) -> bool {
+    let la = if a.len() >= a_from { a.len() - a_from } else { 0u64 }
+    let lb = if b.len() >= b_from { b.len() - b_from } else { 0u64 }
+    if la != lb { return true }
+    for k in 0..la {
+        if a.byte(a_from + k) != b.byte(b_from + k) { return true }
+    }
+    false
+}
+
+priv fn spans_have_change_after(spans: [glintdiff.model.InlineSpan], cut: u64) -> bool {
+    for i in 0..spans.len() {
+        if spans[i].emphasized && spans[i].end > cut {
+            return true
+        }
+    }
+    false
+}
+
+priv fn populate_intraline_and_cuts(mut lines: Vec<glintdiff.model.DiffLine>) {
+    // First apply basic display-cut bounds to every line.
+    for ln in mut lines {
+        let (shown, hidden) = compute_line_display_cut(ln.content)
+        ln.shown_bytes = shown
+        ln.hidden_chars = hidden
+        ln.hides_changes = false
+    }
+
+    // Pair consecutive Deleted runs with immediately following Added runs.
+    let idx: u64 = 0
+    while idx < lines.len() {
+        if lines[idx].kind is .Deleted {
+            let del_start = idx
+            while idx < lines.len() && (lines[idx].kind is .Deleted) {
+                idx += 1
+            }
+            let del_end = idx
+            let add_start = idx
+            while idx < lines.len() && (lines[idx].kind is .Added) {
+                idx += 1
+            }
+            let add_end = idx
+            let del_len = del_end - del_start
+            let add_len = add_end - add_start
+            let paired = std.num.min(del_len, add_len)
+
+            for k in 0..paired {
+                let di = del_start + k
+                let ai = add_start + k
+                let (old_in, new_in) = compute_intraline_spans(lines[di].content, lines[ai].content)
+                let del_cut = lines[di].shown_bytes
+                let add_cut = lines[ai].shown_bytes
+                if lines[di].hidden_chars > 0 {
+                    lines[di].hides_changes = if !old_in.is_empty() {
+                        spans_have_change_after(old_in, del_cut)
+                    } else {
+                        tail_bytes_differ(lines[di].content, del_cut, lines[ai].content, add_cut)
+                    }
+                }
+                if lines[ai].hidden_chars > 0 {
+                    lines[ai].hides_changes = if !new_in.is_empty() {
+                        spans_have_change_after(new_in, add_cut)
+                    } else {
+                        tail_bytes_differ(lines[di].content, del_cut, lines[ai].content, add_cut)
+                    }
+                }
+                lines[di].inline_spans = move old_in
+                lines[ai].inline_spans = move new_in
+            }
+            // Unpaired deleted/added lines with hidden tails always hide changes.
+            for k in paired..del_len {
+                let di = del_start + k
+                if lines[di].hidden_chars > 0 { lines[di].hides_changes = true }
+            }
+            for k in paired..add_len {
+                let ai = add_start + k
+                if lines[ai].hidden_chars > 0 { lines[ai].hides_changes = true }
+            }
+        } else if lines[idx].kind is .Added {
+            if lines[idx].hidden_chars > 0 { lines[idx].hides_changes = true }
+            idx += 1
+        } else {
+            idx += 1
+        }
+    }
+}
+
+priv fn build_side_by_side_rows(lines: [glintdiff.model.DiffLine]) -> Vec<glintdiff.model.SideBySideRow> {
+    let rows: Vec<glintdiff.model.SideBySideRow> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].kind is .Context {
+            rows.push(glintdiff.model.SideBySideRow {
+                has_left: true,
+                left: lines[i].clone(),
+                has_right: true,
+                right: lines[i].clone(),
+            })
+            i += 1
+        } else if lines[i].kind is .Deleted {
+            let d0 = i
+            while i < lines.len() && (lines[i].kind is .Deleted) { i += 1 }
+            let d1 = i
+            let a0 = i
+            while i < lines.len() && (lines[i].kind is .Added) { i += 1 }
+            let a1 = i
+            let dlen = d1 - d0
+            let alen = a1 - a0
+            let count = std.num.max(dlen, alen)
+            for k in 0..count {
+                let has_left = k < dlen
+                let has_right = k < alen
+                rows.push(glintdiff.model.SideBySideRow {
+                    has_left,
+                    left: if has_left { lines[d0 + k].clone() } else { glintdiff.model.DiffLine {} },
+                    has_right,
+                    right: if has_right { lines[a0 + k].clone() } else { glintdiff.model.DiffLine {} },
+                })
+            }
+        } else {
+            rows.push(glintdiff.model.SideBySideRow {
+                has_left: false,
+                left: glintdiff.model.DiffLine {},
+                has_right: true,
+                right: lines[i].clone(),
+            })
+            i += 1
+        }
+    }
+    rows
+}
+
+// =============================================================================
+// Full File Diff Computation & Source Line Builder
+// =============================================================================
+
+priv fn derive_hunk_status(
+    hunk_hash: str,
+    saved_hunks: Map<str, glintdiff.model.ReviewStatus>,
+    file_was_reviewed: bool,
+) -> glintdiff.model.DerivedStatus {
+    match saved_hunks.get_cloned(hunk_hash) {
+        .Some(saved) => match saved {
+            .Reviewed => .Reviewed
+            .Flagged => .Flagged
+            .Question => .Question
+            .Unreviewed => .Unreviewed
+        }
+        .None => if file_was_reviewed { .Stale } else { .Unreviewed }
+    }
+}
+
+pub struct FileDiffInput {
+    pub path: str
+    pub old_path: str = ""
+    pub old_text: str
+    pub new_text: str
+}
+
+/// Computes the complete `FileDiff` including hunks, gap expansion, SHA-256 hunk hashes,
+/// derived review statuses, syntax highlighting, intra-line spans, display cut metadata,
+/// and aligned side-by-side rows.
+pub fn compute_file_diff(
+    input: FileDiffInput,
+    opts: glintdiff.model.DiffOptions,
+    saved_hunks: Map<str, glintdiff.model.ReviewStatus>,
+    file_was_reviewed: bool,
+) -> glintdiff.model.FileDiff {
+    let old_lines = split_lines(input.old_text)
+    let new_lines = split_lines(input.new_text)
+    let total_old = old_lines.len()
+    let total_new = new_lines.len()
+    let truncated_large = input.old_text.len() > glintdiff.model.MAX_FILE_BYTES
+        || input.new_text.len() > glintdiff.model.MAX_FILE_BYTES
+    let syntax_capped = input.old_text.len() > glintdiff.model.MAX_SYNTAX_HIGHLIGHT_BYTES
+        || input.new_text.len() > glintdiff.model.MAX_SYNTAX_HIGHLIGHT_BYTES
+
+    let old_diff_buf = lines_to_diff_bytes(old_lines, opts.ignore_whitespace)
+    let new_diff_buf = lines_to_diff_bytes(new_lines, opts.ignore_whitespace)
+
+    let eff_context = if opts.expand_all_context {
+        std.num.max(total_old, total_new)
+    } else {
+        opts.context_lines
+    }
+    let cmp = diff.compare(old_diff_buf, new_diff_buf, diff.Options {}, eff_context)
+    let st = diff.stats(cmp.edits)
+    let net_diff_hash = compute_net_diff_hash(input.path, input.old_text, input.new_text)
+    let raw_hunks = diff.group_hunks(cmp.edits, eff_context)
+
+    if raw_hunks.is_empty() {
+        return glintdiff.model.FileDiff {
+            path: input.path.clone(),
+            old_path: input.old_path.clone(),
+            is_binary: false,
+            is_submodule: false,
+            truncated_large,
+            syntax_capped,
+            total_old_lines: total_old,
+            total_new_lines: total_new,
+            old_size: input.old_text.len(),
+            new_size: input.new_text.len(),
+            additions: st.added,
+            deletions: st.deleted,
+            net_diff_hash,
+            hunks: [],
+            hidden_after: 0,
+            old_text: input.old_text.clone(),
+            new_text: input.new_text.clone(),
+        }
+    }
+
+    let lang = lang_name_for_path(input.path)
+    let old_syntax: Vec<Vec<glintdiff.model.SyntaxSpan>> = if !syntax_capped {
+        lex_all_lines(lang, old_lines)
+    } else {
+        []
+    }
+    let new_syntax: Vec<Vec<glintdiff.model.SyntaxSpan>> = if !syntax_capped {
+        lex_all_lines(lang, new_lines)
+    } else {
+        []
+    }
+
+    let hunks = Vec.with_capacity<glintdiff.model.DiffHunk>(raw_hunks.len())
+    let prev_a1: u64 = 0
+    let hidden_after: u64 = 0
+
+    for hi in 0..raw_hunks.len() {
+        let a0 = if raw_hunks[hi].a_count == 0 { raw_hunks[hi].a_start } else { raw_hunks[hi].a_start - 1 }
+        let a1 = a0 + raw_hunks[hi].a_count
+        let b0 = if raw_hunks[hi].b_count == 0 { raw_hunks[hi].b_start } else { raw_hunks[hi].b_start - 1 }
+        let b1 = b0 + raw_hunks[hi].b_count
+
+        let gap_avail = if hi == 0 {
+            a0
+        } else if a0 >= prev_a1 {
+            a0 - prev_a1
+        } else {
+            0u64
+        }
+        let expand_lead = if opts.expand_all_context {
+            gap_avail
+        } else {
+            std.num.min(opts.expanded_gaps.get_cloned(hi) ?? 0u64, gap_avail)
+        }
+        let disp_a0 = a0 - expand_lead
+        let disp_b0 = b0 - expand_lead
+        let hidden_before = gap_avail - expand_lead
+
+        let expand_trail: u64 = 0
+        if hi + 1 == raw_hunks.len() {
+            let trail_avail = if total_old >= a1 { total_old - a1 } else { 0u64 }
+            expand_trail = if opts.expand_all_context {
+                trail_avail
+            } else {
+                std.num.min(opts.expanded_gaps.get_cloned(raw_hunks.len()) ?? 0u64, trail_avail)
+            }
+            hidden_after = trail_avail - expand_trail
+        }
+        let disp_a1 = a1 + expand_trail
+        let disp_b1 = b1 + expand_trail
+
+        let hunk_lines: Vec<glintdiff.model.DiffLine> = []
+        let removed_for_hash: Vec<str> = []
+        let added_for_hash: Vec<str> = []
+
+        // Leading expanded context lines.
+        for k in 0..expand_lead {
+            let oi = disp_a0 + k
+            let ni = disp_b0 + k
+            let content = if ni < total_new { new_lines[ni].clone() } else if oi < total_old { old_lines[oi].clone() } else { "" }
+            let syn: Vec<glintdiff.model.SyntaxSpan> = if !syntax_capped && ni < new_syntax.len() {
+                new_syntax[ni].clone()
+            } else if !syntax_capped && oi < old_syntax.len() {
+                old_syntax[oi].clone()
+            } else {
+                []
+            }
+            hunk_lines.push(glintdiff.model.DiffLine {
+                kind: .Context,
+                old_line: oi + 1,
+                new_line: ni + 1,
+                content,
+                syntax_spans: move syn,
+            })
+        }
+
+        // Core hunk edits.
+        for ei in 0..raw_hunks[hi].edits.len() {
+            let e = raw_hunks[hi].edits[ei]
+            match e.op {
+                diff.EditOp.Equal => {
+                    for k in 0..e.a_len {
+                        let oi = e.a_start + k
+                        let ni = e.b_start + k
+                        let content = if ni < total_new { new_lines[ni].clone() } else if oi < total_old { old_lines[oi].clone() } else { "" }
+                        let syn: Vec<glintdiff.model.SyntaxSpan> = if !syntax_capped && ni < new_syntax.len() {
+                            new_syntax[ni].clone()
+                        } else if !syntax_capped && oi < old_syntax.len() {
+                            old_syntax[oi].clone()
+                        } else {
+                            []
+                        }
+                        hunk_lines.push(glintdiff.model.DiffLine {
+                            kind: .Context,
+                            old_line: oi + 1,
+                            new_line: ni + 1,
+                            content,
+                            syntax_spans: move syn,
+                        })
+                    }
+                }
+                diff.EditOp.Delete => {
+                    for k in 0..e.a_len {
+                        let oi = e.a_start + k
+                        let content = if oi < total_old { old_lines[oi].clone() } else { "" }
+                        removed_for_hash.push(content.clone())
+                        let syn: Vec<glintdiff.model.SyntaxSpan> = if !syntax_capped && oi < old_syntax.len() {
+                            old_syntax[oi].clone()
+                        } else {
+                            []
+                        }
+                        hunk_lines.push(glintdiff.model.DiffLine {
+                            kind: .Deleted,
+                            old_line: oi + 1,
+                            new_line: 0,
+                            content,
+                            syntax_spans: move syn,
+                        })
+                    }
+                }
+                diff.EditOp.Insert => {
+                    for k in 0..e.b_len {
+                        let ni = e.b_start + k
+                        let content = if ni < total_new { new_lines[ni].clone() } else { "" }
+                        added_for_hash.push(content.clone())
+                        let syn: Vec<glintdiff.model.SyntaxSpan> = if !syntax_capped && ni < new_syntax.len() {
+                            new_syntax[ni].clone()
+                        } else {
+                            []
+                        }
+                        hunk_lines.push(glintdiff.model.DiffLine {
+                            kind: .Added,
+                            old_line: 0,
+                            new_line: ni + 1,
+                            content,
+                            syntax_spans: move syn,
+                        })
+                    }
+                }
+            }
+        }
+
+        // Trailing expanded context lines on the last hunk.
+        for k in 0..expand_trail {
+            let oi = a1 + k
+            let ni = b1 + k
+            let content = if ni < total_new { new_lines[ni].clone() } else if oi < total_old { old_lines[oi].clone() } else { "" }
+            let syn: Vec<glintdiff.model.SyntaxSpan> = if !syntax_capped && ni < new_syntax.len() {
+                new_syntax[ni].clone()
+            } else if !syntax_capped && oi < old_syntax.len() {
+                old_syntax[oi].clone()
+            } else {
+                []
+            }
+            hunk_lines.push(glintdiff.model.DiffLine {
+                kind: .Context,
+                old_line: oi + 1,
+                new_line: ni + 1,
+                content,
+                syntax_spans: move syn,
+            })
+        }
+
+        populate_intraline_and_cuts(mut hunk_lines)
+        let side_by_side = build_side_by_side_rows(hunk_lines)
+        let hunk_hash = compute_hunk_hash(input.path, removed_for_hash, added_for_hash)
+        let status = derive_hunk_status(hunk_hash, saved_hunks, file_was_reviewed)
+
+        let old_count = disp_a1 - disp_a0
+        let old_start = if old_count == 0 { disp_a0 } else { disp_a0 + 1 }
+        let new_count = disp_b1 - disp_b0
+        let new_start = if new_count == 0 { disp_b0 } else { disp_b0 + 1 }
+        let header = "@@ -${old_start},${old_count} +${new_start},${new_count} @@"
+
+        hunks.push(glintdiff.model.DiffHunk {
+            index: hi,
+            hunk_hash,
+            header,
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            hidden_before,
+            status,
+            lines: move hunk_lines,
+            side_by_side: move side_by_side,
+        })
+        prev_a1 = disp_a1
+    }
+
+    glintdiff.model.FileDiff {
+        path: input.path.clone(),
+        old_path: input.old_path.clone(),
+        is_binary: false,
+        is_submodule: false,
+        truncated_large,
+        syntax_capped,
+        total_old_lines: total_old,
+        total_new_lines: total_new,
+        old_size: input.old_text.len(),
+        new_size: input.new_text.len(),
+        additions: st.added,
+        deletions: st.deleted,
+        net_diff_hash,
+        hunks: move hunks,
+        hidden_after,
+        old_text: input.old_text.clone(),
+        new_text: input.new_text.clone(),
+    }
+}
+
+/// Highlights source lines for `path` and populates diff gutter markers (`Added`/`Modified`/`DeletedBelow`)
+/// from `file_diff` plus `has_comment` from open/addressed comments on `path`.
+pub fn build_source_lines(
+    path: str,
+    text: str,
+    file_diff: glintdiff.model.FileDiff,
+    comments: [glintdiff.model.ReviewComment],
+) -> Vec<glintdiff.model.SourceLine> {
+    let raw_lines = split_lines(text)
+    let n = raw_lines.len()
+    if n == 0 { return [] }
+
+    let gutters = Vec.filled<glintdiff.model.SourceGutterKind>(n, .None)
+    for h in file_diff.hunks {
+        let last_new: u64 = if h.new_start > 1 { h.new_start - 1 } else { 0u64 }
+        let li: u64 = 0
+        while li < h.lines.len() {
+            if h.lines[li].kind is .Context {
+                if h.lines[li].new_line > 0 { last_new = h.lines[li].new_line }
+                li += 1
+            } else {
+                let d0 = li
+                while li < h.lines.len() && (h.lines[li].kind is .Deleted) { li += 1 }
+                let d1 = li
+                let a0 = li
+                while li < h.lines.len() && (h.lines[li].kind is .Added) { li += 1 }
+                let a1 = li
+                let dlen = d1 - d0
+                let alen = a1 - a0
+                if alen > 0 {
+                    let gkind: glintdiff.model.SourceGutterKind = if dlen > 0 { .Modified } else { .Added }
+                    for k in a0..a1 {
+                        let ln = h.lines[k].new_line
+                        if ln >= 1 && ln <= n {
+                            gutters[ln - 1] = gkind
+                            last_new = ln
+                        }
+                    }
+                } else if dlen > 0 {
+                    let mark_line = if last_new >= 1 { last_new } else { 1u64 }
+                    if mark_line >= 1 && mark_line <= n && (gutters[mark_line - 1] is .None) {
+                        gutters[mark_line - 1] = .DeletedBelow
+                    }
+                }
+            }
+        }
+    }
+
+    let commented = Vec.filled<bool>(n, false)
+    for c in comments {
+        if c.path != path { continue }
+        if c.state is .Resolved { continue }
+        if !(c.side is .New) { continue }
+        match c.anchor_kind {
+            .Line | .Hunk => {
+                if c.start_line >= 1 && c.start_line <= n {
+                    commented[c.start_line - 1] = true
+                }
+            }
+            .Range => {
+                if c.start_line >= 1 && c.start_line <= n {
+                    let hi = if c.end_line >= c.start_line {
+                        std.num.min(c.end_line, n)
+                    } else {
+                        c.start_line
+                    }
+                    for ln in c.start_line..=hi {
+                        commented[ln - 1] = true
+                    }
+                }
+            }
+            .File | .Branch => ()
+        }
+    }
+
+    let syntax_capped = text.len() > glintdiff.model.MAX_SYNTAX_HIGHLIGHT_BYTES
+    let lang = lang_name_for_path(path)
+    let lexer = start_lexer_for_lang(lang)
+    let out = Vec.with_capacity<glintdiff.model.SourceLine>(n)
+    for i in 0..n {
+        let spans: Vec<glintdiff.model.SyntaxSpan> = if !syntax_capped {
+            highlight_line(mut lexer, lang, raw_lines[i])
+        } else {
+            []
+        }
+        out.push(glintdiff.model.SourceLine {
+            line_no: i + 1,
+            content: raw_lines[i].clone(),
+            spans: move spans,
+            gutter: gutters[i],
+            has_comment: commented[i],
+        })
+    }
+    out
+}

@@ -1,0 +1,2490 @@
+namespace glintdiff.gui_modals
+
+// =============================================================================
+// String & Layout Helpers
+// =============================================================================
+
+priv fn split_lines_capped(text: str, max_lines: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    if n == 0u64 { return out }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n && out.len() < max_lines {
+        if text.byte(i) == '\n' {
+            let end = if i > start && text.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+            let slice: view str = text[start..end]
+            out.push(slice.to_owned())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n && out.len() < max_lines {
+        let end = if n > start && text.byte(n - 1u64) == '\r' { n - 1u64 } else { n }
+        let slice: view str = text[start..end]
+        out.push(slice.to_owned())
+    }
+    out
+}
+
+priv fn truncate_safe(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let cut = max_bytes
+    while cut > 0u64 && (text.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    let slice: view str = text[0u64..cut]
+    "${slice.to_owned()}…"
+}
+
+priv fn short_oid(oid: str) -> str {
+    if oid.len() <= 8u64 { return oid.clone() }
+    let slice: view str = oid[0u64..8u64]
+    slice.to_owned()
+}
+
+priv fn path_basename(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "" }
+    let end = n
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let idx = end
+    while idx > 0u64 {
+        idx -= 1u64
+        if path.byte(idx) == '/' {
+            let slice: view str = path[(idx + 1u64)..end]
+            return slice.to_owned()
+        }
+    }
+    let slice: view str = path[0u64..end]
+    slice.to_owned()
+}
+
+priv fn single_line_trim(text: str, max_bytes: u64) -> str {
+    let trimmed = text.trim()
+    let lines = split_lines_capped(trimmed, 1u64)
+    if lines.len() == 0u64 { return "" }
+    truncate_safe(lines[0u64], max_bytes)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? s.clone()
+}
+
+priv fn contains_icase(haystack: str, needle: str) -> bool {
+    let q = needle.trim()
+    if q == "" { return true }
+    ascii_lower(haystack).contains(ascii_lower(q))
+}
+
+priv fn settings_item_visible(s: glintdiff.model.AppState, keywords: str, modified: bool) -> bool {
+    if s.settings_modified_only && !modified {
+        return false
+    }
+    contains_icase(keywords, s.settings_search)
+}
+
+priv fn label_color_swatch(p: glintdiff.theme.GuiPalette, key: str) -> ui.Color {
+    if key == "danger" { return p.danger }
+    if key == "warn" { return p.warn }
+    if key == "info" { return p.info }
+    if key == "muted" { return p.muted }
+    if key == "add" { return p.add_fg }
+    p.accent
+}
+
+priv fn queue_query_badge(
+    p: glintdiff.theme.GuiPalette,
+    query: str,
+) -> (str, ui.Color, ui.Color) {
+    let parsed = glintdiff.review_queue.parse_query(query)
+    if !parsed.ok {
+        let msg = if parsed.error != "" { truncate_safe(parsed.error, 32u64) } else { "Invalid query" }
+        return ("Error: $msg", p.danger, p.danger_bg)
+    }
+    if parsed.shows_snoozed {
+        return ("Snoozed", p.warn, p.warn_bg)
+    }
+    for term in parsed.terms {
+        let q = term.qualifier
+        if q == "review-requested" || q == "re-review" || q == "author" || q == "in" || q == "reviewed-by" {
+            return ("Involvement", p.info, p.info_bg)
+        }
+    }
+    ("Custom Search", p.accent, p.accent_soft)
+}
+
+// =============================================================================
+// Shared Liquid-Glass Modal Primitives
+// =============================================================================
+
+priv fn pill_button(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    label: str,
+    icon_sym: str,
+    active: bool,
+    move msg: glintdiff.model.Msg,
+) {
+    let tint = if active { p.accent_soft } else { p.glass_pill }
+    let bdr = if active { p.border_glow } else { p.border }
+    let btn_st = glintdiff.theme.glass_pill_style(
+        mut v,
+        tint,
+        bdr,
+        if p.is_glass { if active { 0.34 } else { 0.14 } } else { 0.0 },
+        p.is_glass,
+    )
+    let txt_st = v.style(ui.Style {
+        font: if active { glintdiff.theme.font_semibold(12.0) } else { glintdiff.theme.font_medium(12.0) }
+        color: .Some(if active { p.accent } else { p.text })
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: btn_st }) { mut v =>
+        v.on_click(move msg)
+        if icon_sym != "" {
+            glintdiff.theme.sf_icon(mut v, "ic", icon_sym, 12.5, if active { p.accent } else { p.text_secondary })
+        }
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn accent_action_btn(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    label: str,
+    icon_sym: str,
+    move msg: glintdiff.model.Msg,
+) {
+    let btn_st = glintdiff.theme.accent_button_style(mut v, p)
+    let txt_st = v.style(ui.Style {
+        font: glintdiff.theme.font_semibold(12.5)
+        color: .Some(p.on_accent)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: btn_st }) { mut v =>
+        v.on_click(move msg)
+        if icon_sym != "" {
+            glintdiff.theme.sf_icon(mut v, "ic", icon_sym, 13.0, p.on_accent)
+        }
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn danger_action_btn(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    label: str,
+    icon_sym: str,
+    move msg: glintdiff.model.Msg,
+) {
+    let btn_st = v.style(ui.Style {
+        bg: .Some(p.danger)
+        hover_bg: .Some(p.danger.mix_srgb(p.on_accent, 0.14))
+        border_w: 1.0
+        border: .Some(p.danger.with_alpha(0.90))
+        corners: .Capsule
+        pad: ui.Insets.xy(12.0, 5.5)
+        shadow_blur: 12.0
+        shadow_dy: 2.0
+        shadow_alpha: if p.is_light { 0.16 } else { 0.32 }
+        animate: true
+    })
+    let txt_st = v.style(ui.Style {
+        font: glintdiff.theme.font_semibold(12.5)
+        color: .Some(p.on_accent)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: btn_st }) { mut v =>
+        v.on_click(move msg)
+        if icon_sym != "" {
+            glintdiff.theme.sf_icon(mut v, "ic", icon_sym, 13.0, p.on_accent)
+        }
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn tag_badge(
+    mut v: ui.View<glintdiff.model.Msg>,
+    key: str,
+    label: str,
+    fg: ui.Color,
+    bg: ui.Color,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(fg.with_alpha(0.36))
+        corners: .Capsule
+        pad: ui.Insets.xy(7.0, 2.0)
+    })
+    let txt_st = v.style(ui.Style {
+        font: glintdiff.theme.font_semibold(10.5)
+        color: .Some(fg)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+}
+
+priv fn modal_field_style(mut v: ui.View<glintdiff.model.Msg>, p: glintdiff.theme.GuiPalette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.input_bg)
+        border_w: 1.2
+        border: .Some(p.border_glow)
+        radius: 10.0
+        corners: .Squircle
+        color: .Some(p.text)
+        font: glintdiff.theme.font_mono(13.0)
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+}
+
+priv fn modal_row_style(mut v: ui.View<glintdiff.model.Msg>, p: glintdiff.theme.GuiPalette, selected: bool) -> ui.StyleId {
+    if selected {
+        v.style(ui.Style {
+            gradient: .Some(ui.Gradient {
+                from: p.selected_from
+                to: p.selected_to
+                vertical: false
+                rim_alpha: 0.28
+            })
+            border_w: 1.0
+            border: .Some(p.border_glow)
+            radius: 10.0
+            corners: .Squircle
+            pad: ui.Insets.xy(10.0, 7.0)
+            animate: true
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(p.hover)
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
+            hover_border: .Some(p.border)
+            radius: 10.0
+            corners: .Squircle
+            pad: ui.Insets.xy(10.0, 7.0)
+            animate: true
+        })
+    }
+}
+
+priv fn separator_line(mut v: ui.View<glintdiff.model.Msg>, p: glintdiff.theme.GuiPalette, key: str) {
+    let sep_st = v.style(ui.Style { bg: .Some(p.border_subtle) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+}
+
+priv fn segment_item(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: glintdiff.model.Msg,
+) {
+    let st = if active {
+        v.style(ui.Style {
+            gradient: .Some(ui.Gradient {
+                from: p.accent
+                to: p.accent_alt
+                vertical: false
+                rim_alpha: 0.30
+            })
+            corners: .Capsule
+            pad: ui.Insets.xy(12.0, 4.5)
+            shadow_blur: 8.0
+            shadow_dy: 1.0
+            shadow_alpha: if p.is_light { 0.14 } else { 0.28 }
+            animate: true
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(p.hover)
+            corners: .Capsule
+            pad: ui.Insets.xy(12.0, 4.5)
+            animate: true
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        font: if active { glintdiff.theme.font_semibold(12.0) } else { glintdiff.theme.font_medium(12.0) }
+        color: .Some(if active { p.on_accent } else { p.text_secondary })
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn toggle_chip(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    label: str,
+    on: bool,
+    move msg: glintdiff.model.Msg,
+) {
+    let st = if on {
+        v.style(ui.Style {
+            bg: .Some(p.accent_soft)
+            border_w: 1.2
+            border: .Some(p.border_glow)
+            radius: 9.0
+            corners: .Squircle
+            pad: ui.Insets.xy(9.0, 6.0)
+            animate: true
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.glass_pill)
+            hover_bg: .Some(p.hover)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 9.0
+            corners: .Squircle
+            pad: ui.Insets.xy(9.0, 6.0)
+            animate: true
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        font: glintdiff.theme.font_semibold(12.0)
+        color: .Some(if on { p.accent } else { p.muted })
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, txt_st)
+    }
+}
+
+// =============================================================================
+// 1. Start Page (`draw_start_page`)
+// =============================================================================
+
+pub fn draw_start_page(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    s: glintdiff.model.AppState,
+) {
+    let sec_title_st = v.style(ui.Style { font: glintdiff.theme.font_semibold(13.5), color: .Some(p.text) })
+    let muted_st = v.style(ui.Style { font: glintdiff.theme.font_sans(12.0), color: .Some(p.muted) })
+    let repo_name_st = v.style(ui.Style { font: glintdiff.theme.font_semibold(13.0), color: .Some(p.text) })
+    let repo_path_st = v.style(ui.Style { font: glintdiff.theme.font_mono(11.0), color: .Some(p.muted) })
+    let glance_st = v.style(ui.Style { font: glintdiff.theme.font_medium(11.0), color: .Some(p.text_secondary) })
+
+    v.col("start_page_root", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        style: v.style(ui.Style { pad: ui.Insets.xy(28.0, 22.0) })
+    }) { mut v =>
+        v.row("start_wide_row", ui.Box {
+            w: .Fixed { pt: 1120.0 }
+            h: .Hug
+            gap: 18.0
+            align: .Start
+        }) { mut v =>
+            // ---- Left/Main Column: Summary Hero + Suggested Reviews ----
+            v.col("start_left_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                glintdiff.gui_queue.draw_start_summary_and_suggestions(mut v, p, s)
+            }
+
+            // ---- Right Column: Recent Repositories Card ----
+            let recent_card_st = if !p.is_glass {
+                v.style(ui.Style {
+                    bg: .Some(p.glass_surface)
+                    border_w: 1.0
+                    border: .Some(p.border)
+                    radius: 12.0
+                    corners: .Rounded
+                    glass: .Flat
+                    glass_rim: .None
+                    pad: ui.Insets.all(18.0)
+                    shadow_blur: 8.0
+                    shadow_dy: 2.0
+                    shadow_alpha: if p.is_light { 0.07 } else { 0.20 }
+                    clip_children: true
+                    animate: true
+                })
+            } else {
+                v.style(ui.Style {
+                    bg: .Some(p.glass_surface)
+                    border_w: 1.0
+                    border: .Some(p.border)
+                    radius: 16.0
+                    corners: .Squircle
+                    glass: .Surface
+                    glass_rim: .Some(ui.GlassRim {
+                        width: if p.is_crystal { 1.35 } else { 1.0 }
+                        glow_spread: if p.is_crystal { 18.0 } else { 12.0 }
+                        glow: if p.is_crystal { 0.16 } else { 0.07 }
+                        prism: if p.is_crystal { 0.42 } else { 0.16 }
+                        sheen: if p.is_crystal { 0.78 } else { 0.42 }
+                        corner: if p.is_crystal { 0.62 } else { 0.36 }
+                        wash: if p.is_crystal { 0.06 } else { 0.03 }
+                    })
+                    pad: ui.Insets.all(18.0)
+                    shadow_blur: 20.0
+                    shadow_dy: 8.0
+                    shadow_alpha: if p.is_light { 0.09 } else { 0.30 }
+                    clip_children: true
+                    animate: true
+                })
+            }
+            v.col("recent_card", ui.Box {
+                w: .Fixed { pt: 400.0 }
+                h: .Fixed { pt: 540.0 }
+                gap: 12.0
+                style: recent_card_st
+            }) { mut v =>
+                v.row("recent_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.row("recent_hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        glintdiff.theme.sf_icon(mut v, "rec_ic", "clock.arrow.circlepath", 15.0, p.accent)
+                        v.text("rec_title", "Recent Repositories", sec_title_st)
+                        tag_badge(mut v, "rec_cnt", "${s.recent_repos.len()}", p.text_secondary, p.glass_pill)
+                    }
+                    if s.recent_repos.len() > 0u64 {
+                        pill_button(mut v, p, "clear_recents", "Clear", "trash", false, .ClearRecentRepos)
+                    }
+                }
+
+                separator_line(mut v, p, "rec_sep")
+
+                if s.recent_repos.len() == 0u64 {
+                    v.col("rec_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                        glintdiff.theme.sf_icon(mut v, "rec_e_ic", "folder", 28.0, p.muted)
+                        v.text("rec_e_t", "No recent repositories yet", sec_title_st)
+                        let open_k2 = if std.os.macos() { "⌘O" } else { "Ctrl+Shift+O" }
+                        v.text_box(
+                            "rec_e_sub",
+                            "Click Open Repository… ($open_k2) to start reviewing a local Git branch.",
+                            .Fill,
+                            .Hug,
+                            muted_st,
+                        )
+                    }
+                } else {
+                    v.scroll("rec_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                        for i in 0u64..s.recent_repos.len() {
+                            let repo = s.recent_repos[i].clone()
+                            let is_sel = i == s.start_cursor
+                            let row_st = modal_row_style(mut v, p, is_sel)
+                            let display_name = if repo.name != "" { repo.name.clone() } else { path_basename(repo.path) }
+                            let open_path = repo.path.clone()
+                            let rem_path = repo.path.clone()
+                            let btn_open_path = repo.path.clone()
+
+                            v.col("rec_$i", ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: row_st }) { mut v =>
+                                v.row("rec_top_l", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 6.0 }) { mut v =>
+                                    v.row("rec_name_w", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                        v.on_click(.OpenRepoPath { path: move open_path })
+                                        glintdiff.theme.sf_icon(
+                                            mut v,
+                                            "rec_f_ic",
+                                            if repo.exists { "folder.fill" } else { "exclamationmark.triangle.fill" },
+                                            13.0,
+                                            if repo.exists { p.accent } else { p.danger },
+                                        )
+                                        v.text("rec_name", truncate_safe(display_name, 20u64), repo_name_st)
+                                    }
+                                    v.row("rec_btns", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                                        if repo.exists {
+                                            pill_button(mut v, p, "rec_open", "Open", "", is_sel, .OpenRepoPath { path: move btn_open_path })
+                                        }
+                                        pill_button(mut v, p, "rec_rem", "×", "", false, .RemoveRecentRepo { path: move rem_path })
+                                    }
+                                }
+
+                                v.row("rec_meta_l", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    if repo.branch != "" {
+                                        tag_badge(mut v, "rec_br", truncate_safe(repo.branch, 22u64), p.info, p.info_bg)
+                                    }
+                                    if !repo.exists {
+                                        tag_badge(mut v, "rec_miss", "Missing", p.danger, p.danger_bg)
+                                    }
+                                    if repo.exists {
+                                        if repo.has_review {
+                                            v.text("rec_gl", "${repo.glance.reviewed_files} rev · ${repo.glance.open_comments} notes", glance_st)
+                                        } else {
+                                            v.text("rec_gl", "Ready to review", muted_st)
+                                        }
+                                    }
+                                }
+
+                                v.text_box("rec_path", truncate_safe(repo.path, 42u64), .Fill, .Hug, repo_path_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Theme Studio Swatch Helpers
+// =============================================================================
+
+priv fn draw_theme_mode_card(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    mode: glintdiff.model.ThemeMode,
+    selected: bool,
+) {
+    let (sw_bg, sw_panel, sw_add, sw_del) = glintdiff.theme.theme_swatch_colors(mode)
+    let is_glass = mode.is_glass()
+    let card_st = if selected {
+        v.style(ui.Style {
+            gradient: .Some(ui.Gradient {
+                from: p.selected_from
+                to: p.selected_to
+                vertical: false
+                rim_alpha: 0.34
+            })
+            border_w: 1.5
+            border: .Some(p.accent)
+            radius: 11.0
+            corners: .Squircle
+            pad: ui.Insets.xy(10.0, 8.0)
+            animate: true
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.glass_pill)
+            hover_bg: .Some(p.hover)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 11.0
+            corners: .Squircle
+            pad: ui.Insets.xy(10.0, 8.0)
+            animate: true
+        })
+    }
+    let sw_frame_st = v.style(ui.Style {
+        bg: .Some(sw_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        corners: .Squircle
+        pad: ui.Insets.xy(4.0, 4.0)
+    })
+    let bg_dot_st = v.style(ui.Style { bg: .Some(sw_bg), border_w: 1.0, border: .Some(p.border), radius: 3.0 })
+    let panel_dot_st = v.style(ui.Style { bg: .Some(sw_panel), border_w: 1.0, border: .Some(p.border), radius: 3.0 })
+    let add_dot_st = v.style(ui.Style { bg: .Some(sw_add), radius: 3.0 })
+    let del_dot_st = v.style(ui.Style { bg: .Some(sw_del), radius: 3.0 })
+    let lbl_st = v.style(ui.Style {
+        font: if selected { glintdiff.theme.font_semibold(12.0) } else { glintdiff.theme.font_medium(12.0) }
+        color: .Some(p.text)
+    })
+    let chk_st = v.style(ui.Style {
+        font: glintdiff.theme.font_bold(12.5)
+        color: .Some(p.accent)
+    })
+
+    v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0, style: card_st }) { mut v =>
+        v.on_click(.SetThemeMode { mode })
+        v.row("tm_left", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+            // 4 mini color swatches (bg, panel, add_fg, del_fg)
+            v.row("tm_sw", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center, style: sw_frame_st }) { mut v =>
+                v.rect("s_bg", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 14.0 }, style: bg_dot_st })
+                v.rect("s_pn", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 14.0 }, style: panel_dot_st })
+                v.rect("s_ad", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 14.0 }, style: add_dot_st })
+                v.rect("s_dl", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 14.0 }, style: del_dot_st })
+            }
+            v.text("tm_lbl", mode.label(), lbl_st)
+        }
+        v.row("tm_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            tag_badge(
+                mut v,
+                "tm_kind",
+                if is_glass { "Glass" } else { "Matte" },
+                if is_glass { p.info } else { p.text_secondary },
+                if is_glass { p.info_bg } else { p.tray_bg },
+            )
+            if selected {
+                v.text("tm_chk", "✓", chk_st)
+            }
+        }
+    }
+}
+
+priv fn draw_accent_chip(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    preset: glintdiff.model.AccentPreset,
+    selected: bool,
+) {
+    let (c1, c2) = glintdiff.theme.accent_pair(preset)
+    let card_st = if selected {
+        v.style(ui.Style {
+            gradient: .Some(ui.Gradient {
+                from: c1.with_alpha(0.28)
+                to: c2.with_alpha(0.20)
+                vertical: false
+                rim_alpha: 0.36
+            })
+            border_w: 1.4
+            border: .Some(c1)
+            corners: .Capsule
+            pad: ui.Insets.xy(10.0, 5.5)
+            animate: true
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.glass_pill)
+            hover_bg: .Some(p.hover)
+            border_w: 1.0
+            border: .Some(p.border)
+            corners: .Capsule
+            pad: ui.Insets.xy(10.0, 5.5)
+            animate: true
+        })
+    }
+    let orb_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: c1, to: c2, vertical: false })
+        corners: .Circle
+    })
+    let lbl_st = v.style(ui.Style {
+        font: if selected { glintdiff.theme.font_semibold(11.5) } else { glintdiff.theme.font_medium(11.5) }
+        color: .Some(p.text)
+    })
+
+    v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 6.0, style: card_st }) { mut v =>
+        v.on_click(.SetAccent { accent: preset })
+        v.row("ac_l", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            v.rect("orb", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, style: orb_st })
+            v.text("lbl", preset.label(), lbl_st)
+        }
+        if selected {
+            v.text("chk", "✓", v.style(ui.Style { font: glintdiff.theme.font_bold(11.5), color: .Some(c1) }))
+        }
+    }
+}
+
+// =============================================================================
+// Settings Helpers
+// =============================================================================
+
+priv fn settings_nav_item(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    label: str,
+    icon_sym: str,
+    section: glintdiff.model.SettingsSection,
+    active: bool,
+) {
+    let row_st = modal_row_style(mut v, p, active)
+    let txt_st = v.style(ui.Style {
+        font: if active { glintdiff.theme.font_semibold(12.5) } else { glintdiff.theme.font_medium(12.5) }
+        color: .Some(if active { p.text } else { p.text_secondary })
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(.SetSettingsSection { section })
+        glintdiff.theme.sf_icon(mut v, "ic", icon_sym, 13.5, if active { p.accent } else { p.muted })
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn settings_toggle_row(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    title: str,
+    desc: str,
+    enabled: bool,
+    move msg: glintdiff.model.Msg,
+) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(p.glass_surface)
+        border_w: 1.0
+        border: .Some(p.border_subtle)
+        radius: 12.0
+        corners: .Squircle
+        pad: ui.Insets.xy(14.0, 11.0)
+    })
+    let title_st = v.style(ui.Style { font: glintdiff.theme.font_semibold(12.5), color: .Some(p.text) })
+    let desc_st = v.style(ui.Style { font: glintdiff.theme.font_sans(11.5), color: .Some(p.muted) })
+
+    v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 12.0, style: box_st }) { mut v =>
+        v.col("st_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("st_t", title, title_st)
+            v.text_box("st_d", desc, .Fill, .Hug, desc_st)
+        }
+        pill_button(
+            mut v,
+            p,
+            "st_tog",
+            if enabled { "On" } else { "Off" },
+            if enabled { "checkmark.circle.fill" } else { "circle" },
+            enabled,
+            move msg,
+        )
+    }
+}
+
+priv struct StepperText {
+    key: str
+    title: str
+    desc: str
+    value_label: str
+}
+
+priv fn settings_stepper_row(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    txt: StepperText,
+    move dec_msg: glintdiff.model.Msg,
+    move inc_msg: glintdiff.model.Msg,
+) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(p.glass_surface)
+        border_w: 1.0
+        border: .Some(p.border_subtle)
+        radius: 12.0
+        corners: .Squircle
+        pad: ui.Insets.xy(14.0, 11.0)
+    })
+    let title_st = v.style(ui.Style { font: glintdiff.theme.font_semibold(12.5), color: .Some(p.text) })
+    let desc_st = v.style(ui.Style { font: glintdiff.theme.font_sans(11.5), color: .Some(p.muted) })
+    let val_st = v.style(ui.Style { font: glintdiff.theme.font_mono(12.5), color: .Some(p.text) })
+
+    v.row(txt.key, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 12.0, style: box_st }) { mut v =>
+        v.col("ss_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("ss_t", txt.title, title_st)
+            v.text_box("ss_d", txt.desc, .Fill, .Hug, desc_st)
+        }
+        v.row("ss_ctrl", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            pill_button(mut v, p, "ss_dec", "−", "", false, move dec_msg)
+            v.text("ss_val", txt.value_label, val_st)
+            pill_button(mut v, p, "ss_inc", "+", "", false, move inc_msg)
+        }
+    }
+}
+
+priv fn draw_update_action_btn(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    st: glintdiff.model.UpdateStatus,
+) {
+    if st.is_busy() {
+        v.row("${key}_busy_w", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "${key}_spin", 13.0, p.accent)
+            tag_badge(mut v, "${key}_busy", "Working…", p.info, p.info_bg)
+        }
+        return
+    }
+    match st {
+        .Available { update } => {
+            let url = if update.release_url != "" {
+                update.release_url.clone()
+            } else {
+                glintdiff.updates.RELEASES_PAGE_URL
+            }
+            accent_action_btn(mut v, p, "${key}_open", "Open release ↗", "arrow.up.right.square", .OpenExternalUrl { url: move url })
+        }
+        .ReadyToRestart { .. } => {
+            accent_action_btn(mut v, p, "${key}_rst", "Restart to Update", "arrow.clockwise.circle.fill", .RestartToUpdate)
+        }
+        _ => {
+            pill_button(mut v, p, "${key}_chk", "Check Now", "arrow.clockwise", false, .CheckForUpdates)
+        }
+    }
+}
+
+// =============================================================================
+// 2. Modal Overlay Router (`draw_modal_overlay`)
+// =============================================================================
+
+pub fn draw_modal_overlay(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    s: glintdiff.model.AppState,
+) {
+    if s.modal is .None { return }
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.backdrop)
+        fade_enter: s.settings.animations.modal_transitions
+        animate: s.settings.animations.modal_transitions
+    })
+    let card_st = glintdiff.theme.modal_card_style(mut v, p)
+    let title_st = v.style(ui.Style { font: glintdiff.theme.font_bold(15.5), color: .Some(p.text) })
+    let sec_st = v.style(ui.Style { font: glintdiff.theme.font_semibold(12.5), color: .Some(p.text_secondary) })
+    let sub_st = v.style(ui.Style { font: glintdiff.theme.font_sans(12.0), color: .Some(p.muted) })
+    let mono_st = v.style(ui.Style { font: glintdiff.theme.font_mono(12.0), color: .Some(p.text) })
+    let mono_muted_st = v.style(ui.Style { font: glintdiff.theme.font_mono(11.5), color: .Some(p.muted) })
+    let danger_st = v.style(ui.Style { font: glintdiff.theme.font_medium(11.5), color: .Some(p.danger) })
+    let field_st = modal_field_style(mut v, p)
+    let compact_field_st = v.style(ui.Style {
+        bg: .Some(p.input_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        hover_border: .Some(p.border_glow)
+        radius: 9.0
+        corners: .Squircle
+        color: .Some(p.text)
+        font: glintdiff.theme.font_sans(12.0)
+        pad: ui.Insets.xy(9.0, 5.5)
+    })
+    let tray_st = v.style(ui.Style {
+        bg: .Some(p.tray_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        corners: .Capsule
+        pad: ui.Insets.all(3.0)
+    })
+
+    v.stack("modal_scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        // Layer 1: full-bleed clickable backdrop behind dialog card
+        v.rect("modal_backdrop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        if !(s.modal is .UnsavedConfirm) {
+            v.on_click(.CloseModal)
+        }
+        v.decorative()
+
+        // Layer 2: centered dialog card + ALL modal-scoped keyboard shortcuts INSIDE the overlay!
+        v.col("modal_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(28.0) }) { mut v =>
+            let no_mod = ui.Mods {}
+            let shift_mod = ui.Mods { shift: true }
+            let cmd_mod = ui.Mods { cmd: true }
+            let ctrl_mod = ui.Mods { ctrl: true }
+            // Escape ALWAYS closes the active modal (works even when a text field inside has focus!)
+            v.key(ui.KeyIn.Escape, no_mod, .CloseModal)
+            // Modal-specific shortcuts scoped inside overlay:
+            match s.modal {
+                .CommandPalette | .RepoSearch | .PeekDefinition | .WorktreeSwitcher => {
+                    v.key(ui.KeyIn.Down, no_mod, .ModalMove { delta: 1i64 })
+                    v.key(ui.KeyIn.Up, no_mod, .ModalMove { delta: -1i64 })
+                    v.key(ui.KeyIn.Enter, no_mod, .ModalAccept)
+                }
+                .ThemeStudio => {
+                    v.key(ui.KeyIn.Char { ch: 'T' }, shift_mod, .CycleThemeMode)
+                    v.key(ui.KeyIn.Char { ch: 't' }, no_mod, .CycleThemeMode)
+                    v.key(ui.KeyIn.Char { ch: 'A' }, shift_mod, .CycleAccent)
+                    v.key(ui.KeyIn.Char { ch: 'a' }, no_mod, .CycleAccent)
+                    v.key(ui.KeyIn.Enter, no_mod, .CloseModal)
+                }
+                .CommentComposer => {
+                    v.key(ui.KeyIn.Tab, no_mod, .CommentCycleLabel)
+                    v.key(ui.KeyIn.Enter, cmd_mod, .SubmitComment)
+                    v.key(ui.KeyIn.Enter, ctrl_mod, .SubmitComment)
+                    v.key(ui.KeyIn.Char { ch: 'b' }, cmd_mod, .CommentToggleBlocking)
+                    v.key(ui.KeyIn.Char { ch: 'b' }, ctrl_mod, .CommentToggleBlocking)
+                }
+                .OpenPullRequest => {
+                    v.key(ui.KeyIn.Enter, no_mod, .SubmitOpenPr)
+                }
+                .PublishReview => {
+                    v.key(ui.KeyIn.Tab, no_mod, .CyclePublishVerdict)
+                    v.key(ui.KeyIn.Enter, cmd_mod, .SubmitPublishReview)
+                    v.key(ui.KeyIn.Enter, ctrl_mod, .SubmitPublishReview)
+                }
+                .ThreadAction => {
+                    v.key(ui.KeyIn.Enter, cmd_mod, .SubmitThreadAction)
+                    v.key(ui.KeyIn.Enter, ctrl_mod, .SubmitThreadAction)
+                }
+                .SnoozePrompt => {
+                    v.key(ui.KeyIn.Char { ch: 'c' }, no_mod, .SetSnoozeChoice { choice: .Changed })
+                    v.key(ui.KeyIn.Char { ch: 't' }, no_mod, .SetSnoozeChoice { choice: .Tomorrow })
+                    v.key(ui.KeyIn.Enter, no_mod, .ConfirmSnooze)
+                }
+                .About => {
+                    v.key(ui.KeyIn.Char { ch: 'u' }, no_mod, .CheckForUpdates)
+                    v.key(ui.KeyIn.Enter, no_mod, .CloseModal)
+                }
+                .Settings => {
+                    v.key(ui.KeyIn.Char { ch: ',' }, cmd_mod, .CloseModal)
+                    v.key(ui.KeyIn.Char { ch: ',' }, ctrl_mod, .CloseModal)
+                }
+                .UnsavedConfirm => {
+                    v.key(ui.KeyIn.Enter, no_mod, .ConfirmDiscardAndProceed)
+                }
+                _ => {}
+            }
+
+            if glintdiff.gui_queue.draw_pr_queue_modals(mut v, p, s) { return }
+            match s.modal {
+                .None | .OpenPullRequest | .PublishReview | .ThreadAction | .SnoozePrompt => {}
+
+                // -------------------------------------------------------------
+                // 1. Command Palette (620×450)
+                // -------------------------------------------------------------
+                .CommandPalette => {
+                    let items = glintdiff.state.palette_items(s)
+                    let cur_idx = if items.len() == 0u64 {
+                        0u64
+                    } else if s.palette_cursor >= items.len() {
+                        items.len() - 1u64
+                    } else {
+                        s.palette_cursor
+                    }
+                    v.col("mod_palette", ui.Box { w: .Fixed { pt: 620.0 }, h: .Fixed { pt: 450.0 }, gap: 12.0, style: card_st }) { mut v =>
+                        v.describe_dialog()
+                        v.row("pal_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.row("pal_hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                                glintdiff.theme.sf_icon(mut v, "pal_ic", "command", 16.5, p.accent)
+                                v.text("pal_t", "Command Palette", title_st)
+                            }
+                            tag_badge(mut v, "pal_cnt", "${items.len()} matches", p.text_secondary, p.glass_pill)
+                        }
+
+                        v.field(
+                            "pal_field",
+                            "Jump to files, changed AST symbols, or commands…",
+                            s.palette_query,
+                            ui.FieldSpec { style: field_st },
+                            { move txt => .PaletteQueryChanged { query: move txt } },
+                        )
+
+                        v.scroll("pal_list", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                            if items.len() == 0u64 {
+                                v.col("pal_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                                    glintdiff.theme.sf_icon(mut v, "pe_ic", "magnifyingglass", 20.0, p.muted)
+                                    v.text("pe_t", "No matching files, symbols, or commands.", sub_st)
+                                }
+                            } else {
+                                let lim = if items.len() > 40u64 { 40u64 } else { items.len() }
+                                for i in 0u64..lim {
+                                    let cat = items[i].0.clone()
+                                    let lbl = items[i].1.clone()
+                                    let hint = items[i].2.clone()
+                                    let is_sel = i == cur_idx
+                                    let r_st = modal_row_style(mut v, p, is_sel)
+                                    let lbl_st = v.style(ui.Style {
+                                        font: if is_sel { glintdiff.theme.font_semibold(12.5) } else { glintdiff.theme.font_medium(12.5) }
+                                        color: .Some(p.text)
+                                    })
+                                    let (cat_label, cat_fg, cat_bg) = if cat == "File" {
+                                        ("FILE", p.accent, p.accent_soft)
+                                    } else if cat == "Symbol" {
+                                        ("SYMBOL", p.info, p.info_bg)
+                                    } else {
+                                        ("COMMAND", p.warn, p.warn_bg)
+                                    }
+                                    let click_msg: glintdiff.model.Msg = if is_sel {
+                                        .PaletteAccept
+                                    } else {
+                                        .PaletteMove { delta: i.to_i64() - cur_idx.to_i64() }
+                                    }
+
+                                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, style: r_st }) { mut v =>
+                                        v.on_click(move click_msg)
+                                        tag_badge(mut v, "p_cat", cat_label, cat_fg, cat_bg)
+                                        v.text_box("p_lbl", lbl, .Fill, .Hug, lbl_st)
+                                        if hint != "" {
+                                            v.text("p_hint", hint, mono_muted_st)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        separator_line(mut v, p, "pal_sep")
+                        v.row("pal_ftr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.text("pal_tip", "↑/↓ move · Click selected or Enter to run · Esc close", sub_st)
+                            v.row("pal_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                pill_button(mut v, p, "pal_close", "Close", "", false, .CloseModal)
+                                accent_action_btn(mut v, p, "pal_go", "Run (↵)", "return", .PaletteAccept)
+                            }
+                        }
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // 2. Theme & Accent Studio (680×560 — 19 Themes + 8 Accents)
+                // -------------------------------------------------------------
+                .ThemeStudio => {
+                    v.col("mod_theme", ui.Box { w: .Fixed { pt: 680.0 }, h: .Fixed { pt: 560.0 }, gap: 11.0, style: card_st }) { mut v =>
+                        v.describe_dialog()
+                        v.row("ts_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.row("ts_hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                glintdiff.theme.sf_icon(mut v, "ts_ic", "paintbrush.fill", 17.5, p.accent)
+                                v.text("ts_t", "Theme & Accent Studio", title_st)
+                            }
+                            v.row("ts_hdr_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                tag_badge(
+                                    mut v,
+                                    "ts_kind",
+                                    if s.theme_mode.is_glass() { "Liquid Glass" } else { "Matte" },
+                                    if s.theme_mode.is_glass() { p.info } else { p.text_secondary },
+                                    if s.theme_mode.is_glass() { p.info_bg } else { p.glass_pill },
+                                )
+                                tag_badge(mut v, "ts_cur", "${s.theme_mode.label()} · ${s.accent.label()}", p.accent, p.accent_soft)
+                            }
+                        }
+
+                        // Accent Color (8 swatches in compact 2×4 grid)
+                        v.col("ts_a_sec_w", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                            v.text("ts_a_sec", "Accent Color (8)", sec_st)
+                            v.row("ts_a_r1", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                                draw_accent_chip(mut v, p, "sw_indigo", .Indigo, s.accent is .Indigo)
+                                draw_accent_chip(mut v, p, "sw_blue", .Blue, s.accent is .Blue)
+                                draw_accent_chip(mut v, p, "sw_emerald", .Emerald, s.accent is .Emerald)
+                                draw_accent_chip(mut v, p, "sw_crimson", .Crimson, s.accent is .Crimson)
+                            }
+                            v.row("ts_a_r2", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                                draw_accent_chip(mut v, p, "sw_amber", .Amber, s.accent is .Amber)
+                                draw_accent_chip(mut v, p, "sw_cyan", .Cyan, s.accent is .Cyan)
+                                draw_accent_chip(mut v, p, "sw_rose", .Rose, s.accent is .Rose)
+                                draw_accent_chip(mut v, p, "sw_violet", .Violet, s.accent is .Violet)
+                            }
+                        }
+
+                        separator_line(mut v, p, "ts_sep1")
+
+                        // Scrollable 21-Theme Gallery grouped into Glass / Dark Matte / Light Matte
+                        v.scroll("ts_themes_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                            // Group 1: Liquid Glass & Shiny Crystal Glass (6)
+                            v.text("ts_g1", "Liquid Glass & Crystal (6)", sec_st)
+                            v.col("ts_g1_grid", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                                v.row("ts_g1_r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    draw_theme_mode_card(mut v, p, "tm_dark", .Dark, s.theme_mode is .Dark)
+                                    draw_theme_mode_card(mut v, p, "tm_crys_d", .CrystalDark, s.theme_mode is .CrystalDark)
+                                }
+                                v.row("ts_g1_r2", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    draw_theme_mode_card(mut v, p, "tm_mid", .Midnight, s.theme_mode is .Midnight)
+                                    draw_theme_mode_card(mut v, p, "tm_light", .Light, s.theme_mode is .Light)
+                                }
+                                v.row("ts_g1_r3", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    draw_theme_mode_card(mut v, p, "tm_crys_l", .CrystalLight, s.theme_mode is .CrystalLight)
+                                    draw_theme_mode_card(mut v, p, "tm_paper", .Paper, s.theme_mode is .Paper)
+                                }
+                            }
+
+                            // Group 2: Original Non-Glass Dark (10)
+                            v.text("ts_g2", "Original Non-Glass Dark (10)", sec_st)
+                            v.col("ts_g2_grid", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                                v.row("ts_g2_r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    draw_theme_mode_card(mut v, p, "tm_gdark", .GlintDark, s.theme_mode is .GlintDark)
+                                    draw_theme_mode_card(mut v, p, "tm_blk", .Black, s.theme_mode is .Black)
+                                }
+                                v.row("ts_g2_r2", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    draw_theme_mode_card(mut v, p, "tm_hcd", .HighContrastDark, s.theme_mode is .HighContrastDark)
+                                    draw_theme_mode_card(mut v, p, "tm_cbd", .ColorblindDark, s.theme_mode is .ColorblindDark)
+                                }
+                                v.row("ts_g2_r3", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    draw_theme_mode_card(mut v, p, "tm_mocha", .CatppuccinMocha, s.theme_mode is .CatppuccinMocha)
+                                    draw_theme_mode_card(mut v, p, "tm_tokyo", .TokyoNight, s.theme_mode is .TokyoNight)
+                                }
+                                v.row("ts_g2_r4", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    draw_theme_mode_card(mut v, p, "tm_nord", .Nord, s.theme_mode is .Nord)
+                                    draw_theme_mode_card(mut v, p, "tm_gruv", .GruvboxDark, s.theme_mode is .GruvboxDark)
+                                }
+                                v.row("ts_g2_r5", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    draw_theme_mode_card(mut v, p, "tm_drac", .Dracula, s.theme_mode is .Dracula)
+                                    draw_theme_mode_card(mut v, p, "tm_sold", .SolarizedDark, s.theme_mode is .SolarizedDark)
+                                }
+                            }
+
+                            // Group 3: Original Non-Glass Light (5)
+                            v.text("ts_g3", "Original Non-Glass Light (5)", sec_st)
+                            v.col("ts_g3_grid", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                                v.row("ts_g3_r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    draw_theme_mode_card(mut v, p, "tm_glight", .GlintLight, s.theme_mode is .GlintLight)
+                                    draw_theme_mode_card(mut v, p, "tm_hcl", .HighContrastLight, s.theme_mode is .HighContrastLight)
+                                }
+                                v.row("ts_g3_r2", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    draw_theme_mode_card(mut v, p, "tm_cbl", .ColorblindLight, s.theme_mode is .ColorblindLight)
+                                    draw_theme_mode_card(mut v, p, "tm_latte", .CatppuccinLatte, s.theme_mode is .CatppuccinLatte)
+                                }
+                                v.row("ts_g3_r3", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    draw_theme_mode_card(mut v, p, "tm_soll", .SolarizedLight, s.theme_mode is .SolarizedLight)
+                                    v.spacer("tm_g3_pad", .Fill, .Fixed { pt: 1.0 })
+                                }
+                            }
+                        }
+
+                        separator_line(mut v, p, "ts_sep2")
+                        v.row("ts_ftr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.text("ts_hint", "T cycles all 21 themes · A cycles accent · Esc close", sub_st)
+                            accent_action_btn(mut v, p, "ts_done", "Done", "checkmark", .CloseModal)
+                        }
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // 3. Comment Composer (560pt)
+                // -------------------------------------------------------------
+                .CommentComposer => {
+                    let d = s.comment_draft.clone()
+                    let is_edit = d.editing_id > 0i64
+                    let anchor_loc = if (d.anchor_kind is .Branch) || d.path == "" {
+                        "Branch Review"
+                    } else if d.start_line > 0u64 {
+                        "${d.path}:${d.start_line}"
+                    } else {
+                        d.path.clone()
+                    }
+                    let hdr_title = if is_edit {
+                        "Edit comment on ${anchor_loc}"
+                    } else {
+                        "Comment on ${anchor_loc}"
+                    }
+                    let labels = glintdiff.store.all_labels(s.settings.custom_labels.view_of())
+                    let snip_st = v.style(ui.Style {
+                        bg: .Some(p.tray_bg)
+                        border_w: 1.0
+                        border: .Some(p.border_subtle)
+                        radius: 8.0
+                        corners: .Squircle
+                        pad: ui.Insets.xy(10.0, 6.0)
+                    })
+
+                    v.col("mod_comment", ui.Box { w: .Fixed { pt: 560.0 }, h: .Hug, gap: 13.0, style: card_st }) { mut v =>
+                        v.describe_dialog()
+                        v.row("cc_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                            v.row("cc_hdr_l", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                                glintdiff.theme.sf_icon(mut v, "cc_ic", "text.bubble.fill", 17.0, p.accent)
+                                v.text_box("cc_t", hdr_title, .Fill, .Hug, title_st)
+                            }
+                            tag_badge(mut v, "cc_kind", d.anchor_kind.db_str(), p.text_secondary, p.glass_pill)
+                        }
+
+                        if d.snippet != "" {
+                            v.row("cc_snip", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: snip_st }) { mut v =>
+                                v.text("cc_sn_ln", "L${d.start_line}", mono_muted_st)
+                                v.text_box("cc_sn_tx", single_line_trim(d.snippet, 68u64), .Fill, .Hug, mono_st)
+                            }
+                        }
+
+                        // Label pills + Blocking toggle
+                        v.row("cc_lbl_bar", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                            v.row("cc_lbls", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                for i in 0u64..labels.len() {
+                                    let ld = labels[i].clone()
+                                    let active = d.label == ld.name
+                                    let lc = glintdiff.theme.label_color(p, ld.name, ld.blocks_default)
+                                    let lp_st = v.style(ui.Style {
+                                        bg: .Some(if active { lc.with_alpha(0.24) } else { p.glass_pill })
+                                        hover_bg: .Some(lc.with_alpha(0.18))
+                                        border_w: if active { 1.3 } else { 1.0 }
+                                        border: .Some(if active { lc } else { p.border })
+                                        corners: .Capsule
+                                        pad: ui.Insets.xy(9.0, 4.5)
+                                        animate: true
+                                    })
+                                    let ltxt_st = v.style(ui.Style {
+                                        font: if active { glintdiff.theme.font_semibold(11.5) } else { glintdiff.theme.font_medium(11.5) }
+                                        color: .Some(if active { lc } else { p.text_secondary })
+                                    })
+                                    let pick_name = ld.name.clone()
+                                    v.row_ix(i, ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: lp_st }) { mut v =>
+                                        v.on_click(.CommentSelectLabel { label: move pick_name })
+                                        glintdiff.theme.sf_icon(mut v, "lic", ld.icon.symbol(), 12.0, lc)
+                                        v.text("lt", ld.display, ltxt_st)
+                                    }
+                                }
+                            }
+
+                            // Blocking toggle pill
+                            let blk_fg = if d.blocking { p.danger } else { p.muted }
+                            let blk_bg = if d.blocking { p.danger_bg } else { p.glass_pill }
+                            let blk_st = v.style(ui.Style {
+                                bg: .Some(blk_bg)
+                                hover_bg: .Some(p.danger_bg)
+                                border_w: if d.blocking { 1.3 } else { 1.0 }
+                                border: .Some(if d.blocking { p.danger } else { p.border })
+                                corners: .Capsule
+                                pad: ui.Insets.xy(10.0, 4.5)
+                                animate: true
+                            })
+                            let blk_txt_st = v.style(ui.Style {
+                                font: if d.blocking { glintdiff.theme.font_semibold(11.5) } else { glintdiff.theme.font_medium(11.5) }
+                                color: .Some(blk_fg)
+                            })
+                            v.row("cc_blk", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: blk_st }) { mut v =>
+                                v.on_click(.CommentToggleBlocking)
+                                glintdiff.theme.sf_icon(mut v, "bic", "octagon.fill", 12.0, blk_fg)
+                                v.text("bt", "Blocking", blk_txt_st)
+                            }
+                        }
+
+                        v.field(
+                            "cc_body",
+                            "Type nit: or blocker: to auto-select label",
+                            d.body,
+                            ui.FieldSpec { style: field_st },
+                            { move txt => .CommentBodyChanged { body: move txt } },
+                        )
+
+                        v.text("cc_hint", "Tip: Prefix with blocker:, change:, question:, or nit: to auto-classify. Tab cycles label · ⌘↵ saves.", sub_st)
+
+                        separator_line(mut v, p, "cc_sep")
+                        v.row("cc_ftr", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0, align: .Center }) { mut v =>
+                            pill_button(mut v, p, "cc_cancel", "Cancel", "", false, .CloseModal)
+                            accent_action_btn(
+                                mut v,
+                                p,
+                                "cc_save",
+                                if is_edit { "Save Edit" } else { "Save Comment" },
+                                "checkmark.circle.fill",
+                                .SubmitComment,
+                            )
+                        }
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // 4. Repository Search & Textual References (760×480)
+                // -------------------------------------------------------------
+                .RepoSearch => {
+                    let hdr_text = if s.search_is_refs && s.search_symbol != "" {
+                        "Textual References — ${s.search_symbol}"
+                    } else {
+                        "Search Repository"
+                    }
+                    let cur_idx = if s.search_results.len() == 0u64 {
+                        0u64
+                    } else if s.search_cursor >= s.search_results.len() {
+                        s.search_results.len() - 1u64
+                    } else {
+                        s.search_cursor
+                    }
+
+                    v.col("mod_search", ui.Box { w: .Fixed { pt: 760.0 }, h: .Fixed { pt: 480.0 }, gap: 11.0, style: card_st }) { mut v =>
+                        v.describe_dialog()
+                        v.row("rs_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.row("rs_hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                                glintdiff.theme.sf_icon(mut v, "rs_ic", "magnifyingglass", 16.5, p.accent)
+                                v.text("rs_t", hdr_text, title_st)
+                            }
+                            v.row("rs_hdr_r", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                if s.in_flight_ops > 0u64 {
+                                    ui.kit.spinner(mut v, "rs_spin", 13.0, p.accent)
+                                    v.text("rs_busy", "Searching…", sub_st)
+                                }
+                                tag_badge(mut v, "rs_cnt", "${s.search_results.len()} results", p.text_secondary, p.glass_pill)
+                            }
+                        }
+
+                        v.row("rs_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.row("rs_fld_w", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                v.field(
+                                    "rs_query",
+                                    "Search repository text or regex…",
+                                    s.search_query,
+                                    ui.FieldSpec { style: field_st },
+                                    { move txt => .SearchQueryChanged { query: move txt } },
+                                )
+                            }
+                            toggle_chip(mut v, p, "rs_re", ".*", s.search_regex, .ToggleSearchRegex)
+                            toggle_chip(mut v, p, "rs_cs", "Aa", s.search_case, .ToggleSearchCase)
+                            accent_action_btn(mut v, p, "rs_go", "Search", "magnifyingglass", .RunRepoSearch)
+                        }
+
+                        let status_line = if s.search_status != "" {
+                            s.search_status.clone()
+                        } else {
+                            "Press Search or Enter to scan tracked repository files."
+                        }
+                        v.text("rs_stat", status_line, sub_st)
+
+                        v.scroll("rs_list", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                            if s.search_results.len() == 0u64 {
+                                v.col("rs_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                                    glintdiff.theme.sf_icon(mut v, "rse_ic", "doc.text.magnifyingglass", 22.0, p.muted)
+                                    v.text("rse_t", "No matches yet.", sub_st)
+                                }
+                            } else {
+                                let lim = if s.search_results.len() > 120u64 { 120u64 } else { s.search_results.len() }
+                                for i in 0u64..lim {
+                                    let m = s.search_results[i].clone()
+                                    let is_sel = i == cur_idx
+                                    let r_st = modal_row_style(mut v, p, is_sel)
+                                    let path_st = v.style(ui.Style {
+                                        font: glintdiff.theme.font_semibold(11.5)
+                                        color: .Some(p.accent)
+                                    })
+                                    let click_msg: glintdiff.model.Msg = if is_sel {
+                                        .SearchAccept
+                                    } else {
+                                        .ModalMove { delta: i.to_i64() - cur_idx.to_i64() }
+                                    }
+
+                                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: r_st }) { mut v =>
+                                        v.on_click(move click_msg)
+                                        v.text("rm_loc", "${m.path}:${m.line}", path_st)
+                                        if m.is_def {
+                                            tag_badge(mut v, "rm_def", "def", p.add_fg, p.add_bg)
+                                        }
+                                        v.text_box("rm_txt", single_line_trim(m.text, 78u64), .Fill, .Hug, mono_st)
+                                    }
+                                }
+                            }
+                        }
+
+                        separator_line(mut v, p, "rs_sep")
+                        v.row("rs_ftr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.text("rs_tip", "↑/↓ move · Click selected or Enter to jump · Esc close", sub_st)
+                            v.row("rs_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                pill_button(mut v, p, "rs_close", "Close", "", false, .CloseModal)
+                                if s.search_results.len() > 0u64 {
+                                    accent_action_btn(mut v, p, "rs_jump", "Jump to Match", "arrow.right.circle.fill", .SearchAccept)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // 5. Peek Definition (720pt)
+                // -------------------------------------------------------------
+                .PeekDefinition => {
+                    let count = s.peek_matches.len()
+                    let code_box_st = v.style(ui.Style {
+                        bg: .Some(p.input_bg)
+                        border_w: 1.0
+                        border: .Some(p.border)
+                        radius: 12.0
+                        corners: .Squircle
+                        pad: ui.Insets.all(12.0)
+                    })
+
+                    v.col("mod_peek", ui.Box { w: .Fixed { pt: 720.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                        v.describe_dialog()
+                        if count == 0u64 {
+                            v.row("pk_ehdr", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                                glintdiff.theme.sf_icon(mut v, "pk_eic", "chevron.left.forwardslash.chevron.right", 17.0, p.accent)
+                                v.text("pk_et", "Peek Definition", title_st)
+                            }
+                            v.text("pk_enone", "No definition matches found for the symbol under cursor.", sub_st)
+                            v.row("pk_eftr", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                                pill_button(mut v, p, "pk_eclose", "Close", "", false, .CloseModal)
+                            }
+                        } else {
+                            let cur_idx = if s.peek_cursor >= count { count - 1u64 } else { s.peek_cursor }
+                            let active = s.peek_matches[cur_idx].clone()
+
+                            v.row("pk_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0 }) { mut v =>
+                                v.row("pk_hdr_l", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                                    glintdiff.theme.sf_icon(mut v, "pk_ic", "chevron.left.forwardslash.chevron.right", 17.0, p.syn_func)
+                                    v.text("pk_sym", active.name, title_st)
+                                    tag_badge(mut v, "pk_kind", active.kind.short_label(), p.syn_type, p.warn_bg)
+                                    if active.is_changed_file {
+                                        tag_badge(mut v, "pk_chg", "changed", p.add_fg, p.add_bg)
+                                    }
+                                }
+                                v.text("pk_loc", "${active.path}:${active.line}", mono_muted_st)
+                            }
+
+                            if active.signature != "" {
+                                v.text("pk_sig", truncate_safe(active.signature, 92u64), mono_muted_st)
+                            }
+
+                            // Candidate list when multiple definitions exist
+                            if count > 1u64 {
+                                v.text("pk_cand_lbl", "Definitions (${cur_idx + 1u64}/${count})", sec_st)
+                                v.scroll("pk_cands", ui.Box { w: .Fill, h: .Fixed { pt: 104.0 }, gap: 3.0 }) { mut v =>
+                                    for i in 0u64..count {
+                                        let cm = s.peek_matches[i].clone()
+                                        let is_sel = i == cur_idx
+                                        let r_st = modal_row_style(mut v, p, is_sel)
+                                        let delta = i.to_i64() - cur_idx.to_i64()
+                                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: r_st }) { mut v =>
+                                            v.on_click(.ModalMove { delta })
+                                            tag_badge(mut v, "ck", cm.kind.short_label(), p.info, p.info_bg)
+                                            v.text("cl", "${cm.path}:${cm.line}", mono_st)
+                                            if cm.container != "" {
+                                                v.text("cc", "in ${cm.container}", sub_st)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Syntax-toned code snippet box around definition
+                            let base_line = if active.line > 2u64 { active.line - 2u64 } else { 1u64 }
+                            v.scroll("pk_code", ui.Box { w: .Fill, h: .Fixed { pt: 210.0 }, gap: 3.0, style: code_box_st }) { mut v =>
+                                if active.snippet.len() == 0u64 {
+                                    v.text("pk_nosnip", "(No code snippet available)", sub_st)
+                                } else {
+                                    for si in 0u64..active.snippet.len() {
+                                        let line_no = base_line + si
+                                        let is_def_line = line_no == active.line
+                                        let line_row_st = if is_def_line {
+                                            v.style(ui.Style {
+                                                bg: .Some(p.accent_soft)
+                                                radius: 5.0
+                                                pad: ui.Insets.xy(6.0, 2.0)
+                                            })
+                                        } else {
+                                            v.style(ui.Style { pad: ui.Insets.xy(6.0, 2.0) })
+                                        }
+                                        let line_txt_st = v.style(ui.Style {
+                                            font: if is_def_line { glintdiff.theme.font_semibold(12.0) } else { glintdiff.theme.font_mono(12.0) }
+                                            color: .Some(if is_def_line { p.syn_func } else { p.text })
+                                        })
+                                        v.row_ix(si, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: line_row_st }) { mut v =>
+                                            v.text("sln", "${line_no}", mono_muted_st)
+                                            v.text_box("stx", truncate_safe(active.snippet[si], 92u64), .Fill, .Hug, line_txt_st)
+                                        }
+                                    }
+                                }
+                            }
+
+                            separator_line(mut v, p, "pk_sep")
+                            v.row("pk_ftr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                pill_button(mut v, p, "pk_ed", "Open in Editor", "arrow.up.forward.app", false, .OpenInEditor)
+                                v.row("pk_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    pill_button(mut v, p, "pk_close", "Close", "", false, .CloseModal)
+                                    accent_action_btn(mut v, p, "pk_jump", "Jump in Diff", "arrow.right.circle.fill", .SearchAccept)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // 6. Worktree Switcher (700pt)
+                // -------------------------------------------------------------
+                .WorktreeSwitcher => {
+                    v.col("mod_wt", ui.Box { w: .Fixed { pt: 700.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                        v.describe_dialog()
+                        v.row("wt_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.row("wt_hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                                glintdiff.theme.sf_icon(mut v, "wt_ic", "arrow.triangle.branch", 17.0, p.accent)
+                                v.text("wt_t", "Git Worktrees", title_st)
+                            }
+                            tag_badge(mut v, "wt_cnt", "${s.worktrees.len()} linked", p.text_secondary, p.glass_pill)
+                        }
+
+                        v.scroll("wt_list", ui.Box { w: .Fill, h: .Fixed { pt: 320.0 }, gap: 6.0 }) { mut v =>
+                            if s.worktrees.len() == 0u64 {
+                                v.col("wt_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                                    glintdiff.theme.sf_icon(mut v, "wte_ic", "arrow.triangle.branch", 22.0, p.muted)
+                                    v.text("wte_t", "No worktrees detected for this repository.", sub_st)
+                                }
+                            } else {
+                                for i in 0u64..s.worktrees.len() {
+                                    let wt = s.worktrees[i].clone()
+                                    let is_sel = i == s.worktree_cursor || wt.is_current
+                                    let r_st = modal_row_style(mut v, p, is_sel)
+                                    let wt_name = if wt.id != "" { wt.id.clone() } else { path_basename(wt.path) }
+                                    let branch_lbl = if wt.branch != "" { wt.branch.clone() } else { "HEAD ${short_oid(wt.head_oid)}" }
+                                    let cmp_ref = if wt.branch != "" { wt.branch.clone() } else { wt.head_oid.clone() }
+                                    let cmp_name = "Worktree: ${wt_name}"
+                                    let sw_path = wt.path.clone()
+                                    let marker_st = v.style(ui.Style {
+                                        font: glintdiff.theme.font_bold(13.0)
+                                        color: .Some(if wt.is_current { p.accent } else { p.muted })
+                                    })
+                                    let name_st = v.style(ui.Style {
+                                        font: glintdiff.theme.font_semibold(13.0)
+                                        color: .Some(p.text)
+                                    })
+
+                                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0, style: r_st }) { mut v =>
+                                        v.col("wt_info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                            v.row("wt_top", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                                v.text("wt_dot", if wt.is_current { "●" } else { "○" }, marker_st)
+                                                v.text("wt_nm", wt_name, name_st)
+                                                tag_badge(mut v, "wt_br", branch_lbl, p.info, p.info_bg)
+                                                if wt.is_main {
+                                                    tag_badge(mut v, "wt_main", "main", p.accent, p.accent_soft)
+                                                }
+                                                if wt.is_locked {
+                                                    tag_badge(mut v, "wt_lock", "locked", p.warn, p.warn_bg)
+                                                }
+                                                if wt.is_prunable {
+                                                    tag_badge(mut v, "wt_prun", "prunable", p.danger, p.danger_bg)
+                                                }
+                                            }
+                                            v.row("wt_bot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                                v.text_box("wt_p", truncate_safe(wt.path, 50u64), .Fill, .Hug, mono_muted_st)
+                                                v.text("wt_gl", "${wt.glance.reviewed_files} reviewed · ${wt.glance.open_comments} notes", sub_st)
+                                            }
+                                        }
+
+                                        v.row("wt_acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                            if wt.is_current {
+                                                tag_badge(mut v, "wt_cur", "Current", p.add_fg, p.add_bg)
+                                            } else {
+                                                pill_button(mut v, p, "wt_sw", "Switch", "arrow.triangle.swap", true, .SwitchWorktree { path: move sw_path })
+                                                if cmp_ref != "" {
+                                                    pill_button(mut v, p, "wt_cmp", "Compare", "arrow.left.arrow.right", false, .CompareWorktree { branch: move cmp_ref, name: move cmp_name })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        separator_line(mut v, p, "wt_sep")
+                        v.row("wt_ftr", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                            pill_button(mut v, p, "wt_close", "Close", "", false, .CloseModal)
+                        }
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // 7. Export Review (720×500)
+                // -------------------------------------------------------------
+                .ExportReview => {
+                    let preview_lines = split_lines_capped(s.export_preview, 180u64)
+                    let preview_box_st = v.style(ui.Style {
+                        bg: .Some(p.input_bg)
+                        border_w: 1.0
+                        border: .Some(p.border)
+                        radius: 12.0
+                        corners: .Squircle
+                        pad: ui.Insets.all(12.0)
+                    })
+
+                    v.col("mod_export", ui.Box { w: .Fixed { pt: 720.0 }, h: .Fixed { pt: 500.0 }, gap: 12.0, style: card_st }) { mut v =>
+                        v.describe_dialog()
+                        v.row("ex_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0 }) { mut v =>
+                            v.row("ex_hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                                glintdiff.theme.sf_icon(mut v, "ex_ic", "square.and.arrow.up", 17.0, p.accent)
+                                v.text("ex_t", "Export Review", title_st)
+                            }
+                            v.row("ex_seg", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center, style: tray_st }) { mut v =>
+                                segment_item(mut v, p, "ex_ai", "AI Prompt", s.export_format is .AiPrompt, .SetExportFormat { format: .AiPrompt })
+                                segment_item(mut v, p, "ex_md", "Markdown", s.export_format is .Markdown, .SetExportFormat { format: .Markdown })
+                                segment_item(mut v, p, "ex_js", "JSON", s.export_format is .Json, .SetExportFormat { format: .Json })
+                            }
+                        }
+
+                        v.row("ex_opts", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            pill_button(
+                                mut v,
+                                p,
+                                "ex_res",
+                                "Include resolved",
+                                if s.export_include_resolved { "checkmark.circle.fill" } else { "circle" },
+                                s.export_include_resolved,
+                                .ToggleExportResolved,
+                            )
+                            v.text("ex_sz", "${preview_lines.len()} lines · ${s.export_preview.len()} bytes", sub_st)
+                        }
+
+                        v.scroll("ex_prev", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: preview_box_st }) { mut v =>
+                            if preview_lines.len() == 0u64 {
+                                v.text("ex_empty", "Nothing to export yet — mark files or add review comments.", sub_st)
+                            } else {
+                                for i in 0u64..preview_lines.len() {
+                                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                        v.text_box("el", truncate_safe(preview_lines[i], 108u64), .Fill, .Hug, mono_st)
+                                    }
+                                }
+                            }
+                        }
+
+                        separator_line(mut v, p, "ex_sep")
+                        v.row("ex_ftr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            pill_button(mut v, p, "ex_copy", "Copy to Clipboard", "doc.on.doc", false, .CopyExport)
+                            v.row("ex_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                pill_button(mut v, p, "ex_close", "Close", "", false, .CloseModal)
+                                accent_action_btn(mut v, p, "ex_save", "Save to File…", "square.and.arrow.down", .SaveExportDialog)
+                            }
+                        }
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // 8. Full 2-Pane Settings (880×600, 7 sections + CRUD editors)
+                // -------------------------------------------------------------
+                .Settings => {
+                    let def = glintdiff.model.AppSettings {}
+                    let nav_box_st = v.style(ui.Style {
+                        bg: .Some(p.tray_bg)
+                        border_w: 1.0
+                        border: .Some(p.border_subtle)
+                        radius: 13.0
+                        corners: .Squircle
+                        pad: ui.Insets.all(9.0)
+                    })
+                    let info_box_st = v.style(ui.Style {
+                        bg: .Some(p.glass_surface)
+                        border_w: 1.0
+                        border: .Some(p.border_subtle)
+                        radius: 12.0
+                        corners: .Squircle
+                        pad: ui.Insets.all(13.0)
+                    })
+                    let sub_card_st = v.style(ui.Style {
+                        bg: .Some(p.tray_bg)
+                        border_w: 1.0
+                        border: .Some(p.border_subtle)
+                        radius: 10.0
+                        corners: .Squircle
+                        pad: ui.Insets.xy(11.0, 9.0)
+                    })
+
+                    v.col("mod_settings", ui.Box { w: .Fixed { pt: 880.0 }, h: .Fixed { pt: 600.0 }, gap: 12.0, style: card_st }) { mut v =>
+                        v.describe_dialog()
+                        v.row("set_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.row("set_hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                                glintdiff.theme.sf_icon(mut v, "set_ic", "gearshape.fill", 17.5, p.accent)
+                                v.text("set_t", "Settings", title_st)
+                            }
+                            tag_badge(mut v, "set_ver", "Schema v${glintdiff.model.SCHEMA_VERSION}", p.text_secondary, p.glass_pill)
+                        }
+
+                        v.row("set_body", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                            // Left sidebar (220pt): Search + Modified only + 7 sections
+                            v.col("set_nav", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, gap: 6.0, style: nav_box_st }) { mut v =>
+                                v.field(
+                                    "set_search",
+                                    "Filter settings…",
+                                    s.settings_search,
+                                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: compact_field_st },
+                                    { move query => .SetSettingsSearch { query: move query } },
+                                )
+                                pill_button(
+                                    mut v,
+                                    p,
+                                    "set_mod_only",
+                                    "Modified only",
+                                    if s.settings_modified_only { "line.3.horizontal.decrease.circle.fill" } else { "line.3.horizontal.decrease.circle" },
+                                    s.settings_modified_only,
+                                    .ToggleSettingsModifiedOnly,
+                                )
+                                separator_line(mut v, p, "sn_sep")
+                                settings_nav_item(mut v, p, "sn_gen", "General", "slider.horizontal.3", .General, s.settings_section is .General)
+                                settings_nav_item(mut v, p, "sn_app", "Appearance", "paintbrush.fill", .Appearance, s.settings_section is .Appearance)
+                                settings_nav_item(mut v, p, "sn_dif", "Diff & Nav", "doc.text.magnifyingglass", .DiffNav, s.settings_section is .DiffNav)
+                                settings_nav_item(mut v, p, "sn_com", "Comment Labels", "text.bubble.fill", .Comments, s.settings_section is .Comments)
+                                settings_nav_item(mut v, p, "sn_rq", "Review Queue", "tray.full.fill", .ReviewQueue, s.settings_section is .ReviewQueue)
+                                settings_nav_item(mut v, p, "sn_ed", "Editor", "terminal.fill", .Editor, s.settings_section is .Editor)
+                                settings_nav_item(mut v, p, "sn_upd", "Updates", "arrow.down.circle.fill", .Updates, s.settings_section is .Updates)
+                            }
+
+                            // Right scrollable detail pane
+                            v.scroll("set_detail", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                                match s.settings_section {
+                                    .General => {
+                                        v.text("sg_h", "General Preferences", sec_st)
+                                        if settings_item_visible(s, "remember recent repositories mru start page", s.settings.remember_recent != def.remember_recent) {
+                                            settings_toggle_row(
+                                                mut v,
+                                                p,
+                                                "sg_rec",
+                                                "Remember recent repositories",
+                                                "Keep a local MRU list on the Start Page with live review progress counts.",
+                                                s.settings.remember_recent,
+                                                .ToggleSettingRememberRecent,
+                                            )
+                                        }
+                                        if settings_item_visible(s, "open side panel default comments symbols file info", s.settings.open_side_panel_default != def.open_side_panel_default) {
+                                            settings_toggle_row(
+                                                mut v,
+                                                p,
+                                                "sg_side",
+                                                "Open side panel by default",
+                                                "Show Comments, AST Symbols, and File Info when opening a repository.",
+                                                s.settings.open_side_panel_default,
+                                                .ToggleSettingSideDefault,
+                                            )
+                                        }
+                                        if settings_item_visible(s, "local review store sqlite database", false) {
+                                            v.col("sg_db", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: info_box_st }) { mut v =>
+                                                v.text("sg_db_t", "Local Review Store", sec_st)
+                                                let db_loc = if s.git_common_dir != "" {
+                                                    glintdiff.store.db_path_for(s.git_common_dir)
+                                                } else {
+                                                    "<git-common-dir>/glintdiff.db (created when a repository is opened)"
+                                                }
+                                                v.text_box("sg_db_p", db_loc, .Fill, .Hug, mono_muted_st)
+                                            }
+                                        }
+                                        if settings_item_visible(s, "reset defaults restore settings", false) {
+                                            v.row("sg_rst_box", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0, style: info_box_st }) { mut v =>
+                                                v.col("sg_rst_l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                                    v.text("sg_rst_t", "Reset all settings to defaults", sec_st)
+                                                    v.text("sg_rst_d", "Restores theme preferences, animations, diff options, custom labels, and queue config.", sub_st)
+                                                }
+                                                pill_button(mut v, p, "sg_rst_btn", "Reset to Defaults", "arrow.counterclockwise", false, .ResetSettingsDefaults)
+                                            }
+                                        }
+                                    }
+
+                                    .Appearance => {
+                                        v.text("sa_h", "Surface Theme, Accent & Motion", sec_st)
+                                        if settings_item_visible(s, "theme mode glass matte dark light studio", !(s.theme_mode is .Dark)) {
+                                            v.col("sa_tm", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: info_box_st }) { mut v =>
+                                                v.row("sa_tm_top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                                                    v.row("sa_tm_cur", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                                        v.text("sa_tm_l", "Theme Mode", sec_st)
+                                                        tag_badge(mut v, "sa_tm_b", s.theme_mode.label(), p.accent, p.accent_soft)
+                                                        tag_badge(
+                                                            mut v,
+                                                            "sa_tm_k",
+                                                            if s.theme_mode.is_glass() { "Glass" } else { "Matte" },
+                                                            p.text_secondary,
+                                                            p.glass_pill,
+                                                        )
+                                                    }
+                                                    v.row("sa_tm_acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                                        pill_button(mut v, p, "sa_cyc_tm", "Cycle Theme", "arrow.triangle.2.circlepath", false, .CycleThemeMode)
+                                                        accent_action_btn(mut v, p, "sa_open_st", "Open Theme Studio…", "sparkles", .OpenThemeStudio)
+                                                    }
+                                                }
+                                                v.row("sa_tm_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                                    pill_button(mut v, p, "st_dk", "Dark Glass", "", s.theme_mode is .Dark, .SetThemeMode { mode: .Dark })
+                                                    pill_button(mut v, p, "st_lt", "Light Glass", "", s.theme_mode is .Light, .SetThemeMode { mode: .Light })
+                                                    pill_button(mut v, p, "st_gd", "Glint Dark", "", s.theme_mode is .GlintDark, .SetThemeMode { mode: .GlintDark })
+                                                    pill_button(mut v, p, "st_gl", "Glint Light", "", s.theme_mode is .GlintLight, .SetThemeMode { mode: .GlintLight })
+                                                }
+                                            }
+                                        }
+
+                                        if settings_item_visible(s, "accent color indigo blue emerald crimson amber cyan rose violet", !(s.accent is .Indigo)) {
+                                            v.col("sa_ac", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: info_box_st }) { mut v =>
+                                                v.text("sa_ac_l", "Accent Color", sec_st)
+                                                v.row("sa_ac_r1", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                                                    draw_accent_chip(mut v, p, "sa_ind", .Indigo, s.accent is .Indigo)
+                                                    draw_accent_chip(mut v, p, "sa_blu", .Blue, s.accent is .Blue)
+                                                    draw_accent_chip(mut v, p, "sa_eme", .Emerald, s.accent is .Emerald)
+                                                    draw_accent_chip(mut v, p, "sa_cri", .Crimson, s.accent is .Crimson)
+                                                }
+                                                v.row("sa_ac_r2", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                                                    draw_accent_chip(mut v, p, "sa_amb", .Amber, s.accent is .Amber)
+                                                    draw_accent_chip(mut v, p, "sa_cya", .Cyan, s.accent is .Cyan)
+                                                    draw_accent_chip(mut v, p, "sa_ros", .Rose, s.accent is .Rose)
+                                                    draw_accent_chip(mut v, p, "sa_vio", .Violet, s.accent is .Violet)
+                                                }
+                                            }
+                                        }
+
+                                        if settings_item_visible(s, "code font size monospace diff", s.settings.code_font_size != def.code_font_size) {
+                                            settings_stepper_row(
+                                                mut v,
+                                                p,
+                                                StepperText {
+                                                    key: "sa_font"
+                                                    title: "Code font size"
+                                                    desc: "Monospace size used across diff hunks, source view, and snippets (10–20pt)."
+                                                    value_label: "${s.settings.code_font_size} pt"
+                                                },
+                                                .NudgeCodeFontSize { delta: -0.5f32 },
+                                                .NudgeCodeFontSize { delta: 0.5f32 },
+                                            )
+                                        }
+
+                                        // Animations & Motion section
+                                        let anim = s.settings.animations
+                                        let anim_mod = !(anim.mode is .Auto)
+                                            || anim.speed_scale != 1.0f32
+                                            || !anim.panel_transitions
+                                            || !anim.modal_transitions
+                                            || !anim.smooth_scroll
+                                            || !anim.landing_highlight
+                                        if settings_item_visible(s, "animations motion reduced speed scale panel modal smooth scroll landing highlight", anim_mod) {
+                                            v.col("sa_anim", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: info_box_st }) { mut v =>
+                                                v.text("sa_an_h", "Animations & Motion", sec_st)
+                                                v.row("sa_an_mode", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                                                    v.text("sa_am_l", "Master animation mode", sub_st)
+                                                    v.row("sa_am_p", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                                        pill_button(mut v, p, "am_auto", "Auto (System)", "", anim.mode is .Auto, .SetAnimationMode { mode: .Auto })
+                                                        pill_button(mut v, p, "am_on", "Always On", "", anim.mode is .On, .SetAnimationMode { mode: .On })
+                                                        pill_button(mut v, p, "am_off", "Off (Reduced)", "", anim.mode is .Off, .SetAnimationMode { mode: .Off })
+                                                    }
+                                                }
+                                                v.row("sa_an_spd", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                                                    v.text("sa_as_l", "Transition speed scale", sub_st)
+                                                    v.row("sa_as_p", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                                                        pill_button(mut v, p, "as_0", "Instant 0x", "", anim.speed_scale < 0.25f32, .SetAnimationSpeed { scale: 0.0f32 })
+                                                        pill_button(mut v, p, "as_05", "Fast 0.5x", "", anim.speed_scale >= 0.25f32 && anim.speed_scale < 0.75f32, .SetAnimationSpeed { scale: 0.5f32 })
+                                                        pill_button(mut v, p, "as_10", "Normal 1.0x", "", anim.speed_scale >= 0.75f32 && anim.speed_scale < 1.25f32, .SetAnimationSpeed { scale: 1.0f32 })
+                                                        pill_button(mut v, p, "as_15", "Relaxed 1.5x", "", anim.speed_scale >= 1.25f32 && anim.speed_scale < 1.75f32, .SetAnimationSpeed { scale: 1.5f32 })
+                                                        pill_button(mut v, p, "as_20", "Slow 2.0x", "", anim.speed_scale >= 1.75f32, .SetAnimationSpeed { scale: 2.0f32 })
+                                                    }
+                                                }
+                                                settings_toggle_row(
+                                                    mut v,
+                                                    p,
+                                                    "sa_an_pan",
+                                                    "Side panel transitions",
+                                                    "Animate opening, closing, and switching the navigator and right side panels.",
+                                                    anim.panel_transitions,
+                                                    .ToggleAnimPanels,
+                                                )
+                                                settings_toggle_row(
+                                                    mut v,
+                                                    p,
+                                                    "sa_an_mod",
+                                                    "Modal & popover transitions",
+                                                    "Fade and scale modal dialogs and popovers on open and dismiss.",
+                                                    anim.modal_transitions,
+                                                    .ToggleAnimModals,
+                                                )
+                                                settings_toggle_row(
+                                                    mut v,
+                                                    p,
+                                                    "sa_an_scr",
+                                                    "Smooth scroll",
+                                                    "Glide smoothly when jumping between hunks, comments, and search results.",
+                                                    anim.smooth_scroll,
+                                                    .ToggleAnimSmoothScroll,
+                                                )
+                                                settings_toggle_row(
+                                                    mut v,
+                                                    p,
+                                                    "sa_an_lnd",
+                                                    "Landing line highlight",
+                                                    "Pulse the target line after jumping from symbols, comments, or search matches.",
+                                                    anim.landing_highlight,
+                                                    .ToggleAnimLandingHighlight,
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    .DiffNav => {
+                                        v.text("sd_h", "Diff & Navigation", sec_st)
+                                        if settings_item_visible(s, "overview rail minimap hunk comment search", s.settings.overview_rail != def.overview_rail) {
+                                            settings_toggle_row(
+                                                mut v,
+                                                p,
+                                                "sd_rail",
+                                                "Overview rail",
+                                                "Display the clickable hunk, comment, and search-match minimap rail.",
+                                                s.settings.overview_rail,
+                                                .ToggleSettingOverviewRail,
+                                            )
+                                        }
+                                        if settings_item_visible(s, "context lines diff hunk unchanged", s.settings.context_lines != def.context_lines) {
+                                            settings_stepper_row(
+                                                mut v,
+                                                p,
+                                                StepperText {
+                                                    key: "sd_ctx"
+                                                    title: "Context lines"
+                                                    desc: "Unchanged lines shown above and below each diff hunk (0–20)."
+                                                    value_label: "${s.settings.context_lines} lines"
+                                                },
+                                                .NudgeContextLines { delta: -1i64 },
+                                                .NudgeContextLines { delta: 1i64 },
+                                            )
+                                        }
+                                        if settings_item_visible(s, "default split unified diff layout side by side", !(s.diff_layout is .Split)) {
+                                            settings_toggle_row(
+                                                mut v,
+                                                p,
+                                                "sd_lay",
+                                                "Split diff layout (Side-by-Side)",
+                                                if s.diff_layout is .Split { "Currently using side-by-side Split layout. Toggle for Unified." } else { "Currently using Unified layout. Toggle for Split." },
+                                                s.diff_layout is .Split,
+                                                .ToggleDiffLayout,
+                                            )
+                                        }
+                                        if settings_item_visible(s, "ignore whitespace -w indentation", s.diff_opts.ignore_whitespace != def.ignore_whitespace) {
+                                            settings_toggle_row(
+                                                mut v,
+                                                p,
+                                                "sd_ws",
+                                                "Ignore whitespace (-w)",
+                                                "Hide indentation and trailing-whitespace-only changes when computing diffs.",
+                                                s.diff_opts.ignore_whitespace,
+                                                .ToggleIgnoreWhitespace,
+                                            )
+                                        }
+                                    }
+
+                                    .Comments => {
+                                        let all_lbls = glintdiff.store.all_labels(s.settings.custom_labels.view_of())
+                                        let is_editing_lbl = s.label_editing_name != ""
+                                        v.row("sc_top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                                            v.text("sc_h", "Comment Labels (${all_lbls.len()})", sec_st)
+                                            v.row("sc_top_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                                if !s.label_form_open {
+                                                    accent_action_btn(mut v, p, "sc_add", "+ Add Label", "plus.circle", .StartAddCustomLabel)
+                                                }
+                                                pill_button(mut v, p, "sc_rst", "Reset Custom Labels", "arrow.counterclockwise", false, .ResetCustomLabels)
+                                            }
+                                        }
+                                        v.text("sc_sub", "Prefix any comment with `<label>:` to auto-assign its label and default blocking status.", sub_st)
+
+                                        // Existing labels list (5 built-in + custom)
+                                        for i in 0u64..all_lbls.len() {
+                                            let ld = all_lbls[i].clone()
+                                            let lc = glintdiff.theme.label_color(p, ld.name, ld.blocks_default)
+                                            let edit_name = ld.name.clone()
+                                            let del_name = ld.name.clone()
+                                            let row_editing = s.label_form_open && is_editing_lbl && s.label_editing_name == ld.name
+                                            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0, style: sub_card_st }) { mut v =>
+                                                v.row("sc_l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                    glintdiff.theme.sf_icon(mut v, "sc_ic", ld.icon.symbol(), 14.0, lc)
+                                                    tag_badge(mut v, "sc_dn", ld.display, lc, lc.with_alpha(0.16))
+                                                    v.text("sc_pf", "${ld.name}:", mono_muted_st)
+                                                    if ld.blocks_default {
+                                                        tag_badge(mut v, "sc_blk", "Blocking", p.danger, p.danger_bg)
+                                                    } else {
+                                                        tag_badge(mut v, "sc_nb", "Non-blocking", p.muted, p.glass_pill)
+                                                    }
+                                                }
+                                                v.row("sc_r", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                                                    tag_badge(
+                                                        mut v,
+                                                        "sc_sys",
+                                                        if ld.is_system { "built-in" } else { "custom" },
+                                                        p.text_secondary,
+                                                        p.glass_pill,
+                                                    )
+                                                    pill_button(mut v, p, "sc_ed", "Edit", "", row_editing, .EditCustomLabel { name: move edit_name })
+                                                    if !ld.is_system {
+                                                        pill_button(mut v, p, "sc_del", "Delete", "", false, .DeleteCustomLabel { name: move del_name })
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Add / Edit Comment Label Form (shown only while adding or editing)
+                                        if s.label_form_open {
+                                            let sw_col = label_color_swatch(p, s.label_draft_color)
+                                            let sw_dot_st = v.style(ui.Style { bg: .Some(sw_col), corners: .Circle })
+                                            v.col("sc_form", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: info_box_st }) { mut v =>
+                                                v.text(
+                                                    "scf_h",
+                                                    if is_editing_lbl { "Edit Label: ${s.label_editing_name}" } else { "Add Comment Label" },
+                                                    sec_st,
+                                                )
+                                                v.row("scf_r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                    v.field(
+                                                        "lbl_name",
+                                                        "e.g. security, perf",
+                                                        s.label_draft_name,
+                                                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st },
+                                                        { move text => .LabelDraftNameChanged { text: move text } },
+                                                    )
+                                                    pill_button(
+                                                        mut v,
+                                                        p,
+                                                        "lbl_blk_tog",
+                                                        if s.label_draft_blocking { "Blocking: On" } else { "Blocking: Off" },
+                                                        if s.label_draft_blocking { "octagon.fill" } else { "circle" },
+                                                        s.label_draft_blocking,
+                                                        .LabelDraftToggleBlocking,
+                                                    )
+                                                    v.row("lbl_col_btn", ui.Box {
+                                                        w: .Hug
+                                                        h: .Hug
+                                                        gap: 6.0
+                                                        align: .Center
+                                                        style: glintdiff.theme.glass_pill_style(mut v, p.glass_pill, p.border, if p.is_glass { 0.14 } else { 0.0 }, p.is_glass)
+                                                    }) { mut v =>
+                                                        v.on_click(.LabelDraftCycleColor)
+                                                        v.rect("lc_dot", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: sw_dot_st })
+                                                        v.text("lc_tx", "Color: ${s.label_draft_color}", v.style(ui.Style {
+                                                            font: glintdiff.theme.font_medium(12.0)
+                                                            color: .Some(p.text)
+                                                        }))
+                                                    }
+                                                }
+                                                if s.label_draft_error != "" {
+                                                    v.text_box("scf_err", s.label_draft_error, .Fill, .Hug, danger_st)
+                                                }
+                                                v.row("scf_acts", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 7.0, align: .Center }) { mut v =>
+                                                    pill_button(mut v, p, "scf_can", "Cancel", "", false, .CancelLabelEdit)
+                                                    accent_action_btn(
+                                                        mut v,
+                                                        p,
+                                                        "scf_sub",
+                                                        if is_editing_lbl { "Update Label" } else { "Save Label" },
+                                                        "checkmark",
+                                                        .SubmitCustomLabel,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    .ReviewQueue => {
+                                        let q_views = glintdiff.review_queue.usable_views(s.settings.review_queue)
+                                        let using_builtin = s.settings.review_queue.views.len() == 0u64
+                                        let is_editing_vw = s.view_editing_idx >= 0i64
+
+                                        v.text("srq_h", "Review Queue", sec_st)
+                                        if settings_item_visible(s, "enable review queue pull requests", s.settings.review_queue.enabled != def.review_queue.enabled) {
+                                            settings_toggle_row(
+                                                mut v,
+                                                p,
+                                                "srq_en",
+                                                "Enable Review Queue",
+                                                "Track pull requests awaiting your review across repositories with saved views and snoozing.",
+                                                s.settings.review_queue.enabled,
+                                                if s.settings.review_queue.enabled { .DisableReviewQueue } else { .EnableReviewQueue },
+                                            )
+                                        }
+                                        if settings_item_visible(s, "refresh after minutes interval background", s.settings.review_queue.refresh_after_minutes != def.review_queue.refresh_after_minutes) {
+                                            settings_stepper_row(
+                                                mut v,
+                                                p,
+                                                StepperText {
+                                                    key: "srq_ref"
+                                                    title: "Refresh after"
+                                                    desc: "Minutes before Review Queue refreshes pull request metadata automatically."
+                                                    value_label: "${s.settings.review_queue.refresh_after_minutes} min"
+                                                },
+                                                .NudgeQueueRefreshMinutes { delta: -1i64 },
+                                                .NudgeQueueRefreshMinutes { delta: 1i64 },
+                                            )
+                                        }
+                                        if settings_item_visible(s, "show suggested reviews on home start page", s.settings.review_queue.home_suggestions != def.review_queue.home_suggestions) {
+                                            settings_toggle_row(
+                                                mut v,
+                                                p,
+                                                "srq_hs",
+                                                "Show Suggested Reviews on Home",
+                                                "Display top pull requests from your home view on the GlintDiff Start Page.",
+                                                s.settings.review_queue.home_suggestions,
+                                                .ToggleQueueHomeSuggestions,
+                                            )
+                                        }
+                                        if settings_item_visible(s, "home view suggested reviews start page", s.settings.review_queue.home_view != def.review_queue.home_view) {
+                                            let hv_lbl = if s.settings.review_queue.home_view.trim() != "" {
+                                                s.settings.review_queue.home_view.clone()
+                                            } else if q_views.len() > 0u64 {
+                                                "First view (${q_views[0u64].name})"
+                                            } else {
+                                                "First view"
+                                            }
+                                            v.row("srq_hv", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 12.0, style: info_box_st }) { mut v =>
+                                                v.col("srq_hv_l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                                    v.text("srq_hv_t", "From the view", sec_st)
+                                                    v.text("srq_hv_d", "Which view feeds Suggested Reviews on Home.", sub_st)
+                                                }
+                                                v.row("srq_hv_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                                    pill_button(mut v, p, "hv_prev", "‹", "", false, .StepQueueHomeView { forward: false })
+                                                    tag_badge(mut v, "hv_lbl", hv_lbl, p.accent, p.accent_soft)
+                                                    pill_button(mut v, p, "hv_next", "›", "", false, .StepQueueHomeView { forward: true })
+                                                }
+                                            }
+                                        }
+                                        if settings_item_visible(s, "home filter query suggested reviews", s.settings.review_queue.home_filter != def.review_queue.home_filter) {
+                                            let hf_trim = s.settings.review_queue.home_filter.trim()
+                                            let hf_parsed = if hf_trim == "" {
+                                                glintdiff.review_queue.ParsedQuery { ok: true }
+                                            } else {
+                                                glintdiff.review_queue.parse_query(hf_trim)
+                                            }
+                                            v.col("srq_hf", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: info_box_st }) { mut v =>
+                                                v.text("srq_hfl", "Home filter", sec_st)
+                                                v.field(
+                                                    "rq_home_flt",
+                                                    "Optional filter for Start Page suggestions (e.g. -is:draft)",
+                                                    s.settings.review_queue.home_filter,
+                                                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st },
+                                                    { move text => .SetQueueHomeFilter { text: move text } },
+                                                )
+                                                if hf_trim == "" {
+                                                    v.text("srq_hf_st", "No filter: Suggested reviews show the view's first rows.", sub_st)
+                                                } else if hf_parsed.ok {
+                                                    v.text("srq_hf_st", "Applied to the view's rows in memory: asks the host nothing of its own.", sub_st)
+                                                } else {
+                                                    v.text_box("srq_hf_er", "Left out, it cannot be read: ${hf_parsed.error}", .Fill, .Hug, danger_st)
+                                                }
+                                            }
+                                        }
+
+                                        // Views List (View Editor CRUD)
+                                        v.col("srq_views", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: info_box_st }) { mut v =>
+                                            v.row("srq_vh", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                                                v.row("srq_vhl", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                                    v.text("srq_vt", "Views (${q_views.len()})", sec_st)
+                                                    tag_badge(
+                                                        mut v,
+                                                        "srq_vsrc",
+                                                        if using_builtin { "Built-in defaults" } else { "Custom views" },
+                                                        if using_builtin { p.text_secondary } else { p.accent },
+                                                        if using_builtin { p.glass_pill } else { p.accent_soft },
+                                                    )
+                                                }
+                                                v.row("srq_vhr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                                    if !s.view_form_open {
+                                                        accent_action_btn(mut v, p, "srq_add_v", "+ Add View", "plus.circle", .StartAddQueueView)
+                                                    }
+                                                    if !using_builtin {
+                                                        pill_button(mut v, p, "srq_rst", "Restore Built-In Views", "arrow.counterclockwise", false, .RestoreBuiltinQueueViews)
+                                                    }
+                                                }
+                                            }
+                                            v.text_box(
+                                                "srq_about",
+                                                "A view is a name and a query, such as review-requested:@me threads:unresolved; the Review Queue shows a tab for each view, in this order.",
+                                                .Fill,
+                                                .Hug,
+                                                sub_st,
+                                            )
+                                            if using_builtin {
+                                                v.text_box(
+                                                    "srq_bi_note",
+                                                    "These are the built-in views. The first change keeps them as your own, so none of them disappears.",
+                                                    .Fill,
+                                                    .Hug,
+                                                    sub_st,
+                                                )
+                                            }
+                                            if s.view_editor_notice != "" {
+                                                tag_badge(mut v, "srq_not", s.view_editor_notice, p.info, p.info_bg)
+                                            }
+                                            for vi in 0u64..q_views.len() {
+                                                let qv = q_views[vi].clone()
+                                                let (qkind, qfg, qbg) = queue_query_badge(p, qv.query)
+                                                let is_row_ed = s.view_form_open && s.view_editing_idx == vi.to_i64()
+                                                v.col("qv_row_$vi", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: sub_card_st }) { mut v =>
+                                                    v.row("qv_top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                                                        v.row("qv_tl", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                                            v.text("qvn", qv.name, sec_st)
+                                                            tag_badge(mut v, "qvk", qkind, qfg, qbg)
+                                                        }
+                                                        v.row("qv_acts", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                                            pill_button(mut v, p, "qv_up", "↑", "", false, .MoveQueueView { idx: vi, delta: -1i64 })
+                                                            pill_button(mut v, p, "qv_dn", "↓", "", false, .MoveQueueView { idx: vi, delta: 1i64 })
+                                                            pill_button(mut v, p, "qv_ed", "Edit", "", is_row_ed, .EditQueueView { idx: vi })
+                                                            pill_button(mut v, p, "qv_rm", "Remove", "", false, .DeleteQueueView { idx: vi })
+                                                        }
+                                                    }
+                                                    v.text_box("qvq", qv.query, .Fill, .Hug, mono_muted_st)
+                                                }
+                                            }
+                                        }
+
+                                        // Add / Edit View Form (collapsible + interactive qualifier builder chips)
+                                        if s.view_form_open {
+                                            let draft_q = s.view_draft_query.trim()
+                                            let (dq_lbl, dq_fg, dq_bg) = if draft_q == "" {
+                                                ("Enter a Review Queue query", p.muted, p.glass_pill)
+                                            } else {
+                                                queue_query_badge(p, draft_q)
+                                            }
+                                            let dq_sentence = if draft_q == "" {
+                                                "e.g. review-requested:@me repo:acme/app label:bug threads:unresolved sort:updated"
+                                            } else if dq_lbl == "custom search" {
+                                                "This view asks the host its own question: it is fetched when you first select it."
+                                            } else if dq_lbl == "snoozed" {
+                                                "Lists the snoozed pull requests the other views hold: it asks the host nothing."
+                                            } else if dq_lbl == "invalid" {
+                                                "Query cannot be parsed — check qualifier names and quotes."
+                                            } else {
+                                                "Served from the pull requests that involve you: it asks the host nothing of its own."
+                                            }
+                                            v.col("srq_form", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: info_box_st }) { mut v =>
+                                                v.row("vwf_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                                    v.text("vwf_t", if is_editing_vw { "Edit View" } else { "Add a View" }, sec_st)
+                                                    tag_badge(mut v, "vwf_val", dq_lbl, dq_fg, dq_bg)
+                                                }
+                                                v.field(
+                                                    "vw_name",
+                                                    "e.g. Security",
+                                                    s.view_draft_name,
+                                                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st },
+                                                    { move text => .ViewDraftNameChanged { text: move text } },
+                                                )
+                                                v.field(
+                                                    "vw_query",
+                                                    "review-requested:@me ci:passing",
+                                                    s.view_draft_query,
+                                                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st },
+                                                    { move text => .ViewDraftQueryChanged { text: move text } },
+                                                )
+                                                v.row("vwf_ch1", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                                                    pill_button(mut v, p, "vc_rr", "review-requested:@me", "", draft_q.contains("review-requested:@me"), .ToggleViewDraftChip { term: "review-requested:@me" })
+                                                    pill_button(mut v, p, "vc_au", "author:@me", "", draft_q.contains("author:@me"), .ToggleViewDraftChip { term: "author:@me" })
+                                                    pill_button(mut v, p, "vc_cp", "ci:passing", "", draft_q.contains("ci:passing"), .ToggleViewDraftChip { term: "ci:passing" })
+                                                    pill_button(mut v, p, "vc_cf", "ci:failing", "", draft_q.contains("ci:failing"), .ToggleViewDraftChip { term: "ci:failing" })
+                                                    pill_button(mut v, p, "vc_tu", "threads:unresolved", "", draft_q.contains("threads:unresolved"), .ToggleViewDraftChip { term: "threads:unresolved" })
+                                                }
+                                                v.row("vwf_ch2", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                                                    pill_button(mut v, p, "vc_nd", "-is:draft", "", draft_q.contains("-is:draft"), .ToggleViewDraftChip { term: "-is:draft" })
+                                                    pill_button(mut v, p, "vc_lc", "local:changed", "", draft_q.contains("local:changed"), .ToggleViewDraftChip { term: "local:changed" })
+                                                    pill_button(mut v, p, "vc_ld", "local:drafts", "", draft_q.contains("local:drafts"), .ToggleViewDraftChip { term: "local:drafts" })
+                                                    pill_button(mut v, p, "vc_sn", "is:snoozed", "", draft_q.contains("is:snoozed"), .ToggleViewDraftChip { term: "is:snoozed" })
+                                                    pill_button(mut v, p, "vc_sz", "sort:size", "", draft_q.contains("sort:size"), .ToggleViewDraftChip { term: "sort:size" })
+                                                }
+                                                v.text_box("vwf_sen", dq_sentence, .Fill, .Hug, if dq_lbl == "invalid" { danger_st } else { sub_st })
+                                                if s.view_draft_error != "" {
+                                                    v.text_box("vwf_err", s.view_draft_error, .Fill, .Hug, danger_st)
+                                                }
+                                                v.row("vwf_acts", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 7.0, align: .Center }) { mut v =>
+                                                    pill_button(mut v, p, "vwf_can", "Cancel", "", false, .CancelQueueViewEdit)
+                                                    accent_action_btn(
+                                                        mut v,
+                                                        p,
+                                                        "vwf_sub",
+                                                        if is_editing_vw { "Update View" } else { "Add View" },
+                                                        "checkmark",
+                                                        .SubmitQueueView,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    .Editor => {
+                                        v.text("se_h", "External Editor", sec_st)
+                                        if settings_item_visible(s, "external editor command template path line code", s.settings.editor_command != def.editor_command) {
+                                            v.col("se_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: info_box_st }) { mut v =>
+                                                v.text("se_lbl", "External Editor Command", sec_st)
+                                                v.field(
+                                                    "ed_cmd",
+                                                    "code --goto {path}:{line}",
+                                                    s.settings.editor_command,
+                                                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st },
+                                                    { move cmd => .SetEditorCommand { cmd: move cmd } },
+                                                )
+                                                v.text_box(
+                                                    "se_note",
+                                                    "Placeholders: {path} expands to the absolute file path, {line} expands to the active cursor line.",
+                                                    .Fill,
+                                                    .Hug,
+                                                    sub_st,
+                                                )
+                                                if s.repo_open && s.selected_file_path != "" {
+                                                    v.row("se_act", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                                                        pill_button(mut v, p, "se_open", "Open ${path_basename(s.selected_file_path)}:${s.cursor_line}", "arrow.up.forward.app", false, .OpenInEditor)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    .Updates => {
+                                        v.text("su_h", "Software Updates", sec_st)
+                                        let upd_mod = !(s.settings.updates.check is .Manual) || !(s.settings.updates.channel is .Stable)
+                                        if settings_item_visible(s, "updates check mode manual automatic channel stable prerelease", upd_mod) {
+                                            v.col("su_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: info_box_st }) { mut v =>
+                                                v.row("su_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                                    v.text("su_t", "GlintDiff ${s.updates.current_version}", sec_st)
+                                                    tag_badge(mut v, "su_cap", s.updates.capability.label(), p.text_secondary, p.glass_pill)
+                                                }
+                                                v.row("su_mode", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                                                    v.text("su_ml", "Check mode", sub_st)
+                                                    v.row("su_mp", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                                        pill_button(mut v, p, "um_man", "Manual", "", s.settings.updates.check is .Manual, .SetUpdateCheckMode { mode: .Manual })
+                                                        pill_button(mut v, p, "um_aut", "Automatic", "", s.settings.updates.check is .Auto, .SetUpdateCheckMode { mode: .Auto })
+                                                    }
+                                                }
+                                                v.row("su_chan", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                                                    v.text("su_cl", "Release channel", sub_st)
+                                                    v.row("su_cp", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                                        pill_button(mut v, p, "uc_stb", "Stable", "", s.settings.updates.channel is .Stable, .SetUpdateChannel { channel: .Stable })
+                                                        pill_button(mut v, p, "uc_pre", "Prerelease", "", s.settings.updates.channel is .Prerelease, .SetUpdateChannel { channel: .Prerelease })
+                                                    }
+                                                }
+                                                v.text_box(
+                                                    "su_priv",
+                                                    glintdiff.updates.privacy_note(s.settings.updates.check),
+                                                    .Fill,
+                                                    .Hug,
+                                                    sub_st,
+                                                )
+                                                separator_line(mut v, p, "su_sep")
+                                                v.row("su_st_row", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0 }) { mut v =>
+                                                    v.col("su_st_txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                                        v.text_box(
+                                                            "su_st",
+                                                            glintdiff.updates.status_line(s.updates.status, s.updates.current_version),
+                                                            .Fill,
+                                                            .Hug,
+                                                            mono_st,
+                                                        )
+                                                        v.text_box(
+                                                            "su_det",
+                                                            glintdiff.updates.detail_line(s.updates.status),
+                                                            .Fill,
+                                                            .Hug,
+                                                            sub_st,
+                                                        )
+                                                    }
+                                                    draw_update_action_btn(mut v, p, "su_act", s.updates.status)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        separator_line(mut v, p, "set_sep")
+                        v.row("set_ftr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            pill_button(mut v, p, "set_reset", "Reset Defaults", "arrow.counterclockwise", false, .ResetSettingsDefaults)
+                            accent_action_btn(mut v, p, "set_done", "Done", "checkmark", .CloseModal)
+                        }
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // 9. About GlintDiff (480pt)
+                // -------------------------------------------------------------
+                .About => {
+                    let ab_box_st = v.style(ui.Style {
+                        bg: .Some(p.glass_surface)
+                        border_w: 1.0
+                        border: .Some(p.border_subtle)
+                        radius: 12.0
+                        corners: .Squircle
+                        pad: ui.Insets.all(14.0)
+                    })
+
+                    let plat_lbl = match std.os.target() {
+                        .MacOs => "macOS · Metal GPU"
+                        .Linux => "Linux · Vulkan GPU"
+                        .Windows => "Windows · Direct3D 12 GPU"
+                        .Wasm => "WebAssembly"
+                    }
+                    v.col("mod_about", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 14.0, align: .Center, style: card_st }) { mut v =>
+                        v.describe_dialog()
+                        glintdiff.theme.draw_glintdiff_icon(mut v, "about_logo", 42.0, p.is_light)
+                        v.col("ab_titles", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                            v.text("ab_t", "GlintDiff", title_st)
+                            tag_badge(mut v, "ab_ver", "GlintDiff 0.1.0 · $plat_lbl", p.accent, p.accent_soft)
+                        }
+
+                        v.row("ab_seg", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center, style: tray_st }) { mut v =>
+                            segment_item(mut v, p, "ab_t1", "About", s.about_tab is .About, .SetAboutTab { tab: .About })
+                            segment_item(mut v, p, "ab_t2", "Credits", s.about_tab is .Credits, .SetAboutTab { tab: .Credits })
+                            segment_item(mut v, p, "ab_t3", "Diagnostics", s.about_tab is .Diagnostics, .SetAboutTab { tab: .Diagnostics })
+                        }
+
+                        v.col("ab_body", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: ab_box_st }) { mut v =>
+                            match s.about_tab {
+                                .About => {
+                                    v.text_box(
+                                        "ab_p1",
+                                        "GlintDiff is a local-first Git branch review workbench built in Blood with a native cross-platform Liquid-Glass GPU GUI (macOS, Linux, Windows).",
+                                        .Fill,
+                                        .Hug,
+                                        sub_st,
+                                    )
+                                    v.text_box(
+                                        "ab_p2",
+                                        "Features content-hashed stale-hunk tracking, SQLite v6 persistence, AST symbol navigation, multi-format review export, and 21×8 live theming.",
+                                        .Fill,
+                                        .Hug,
+                                        sub_st,
+                                    )
+                                    separator_line(mut v, p, "ab_upd_sep")
+                                    v.col("ab_upd_card", ui.Box {
+                                        w: .Fill
+                                        h: .Hug
+                                        gap: 6.0
+                                        style: v.style(ui.Style {
+                                            bg: .Some(p.tray_bg)
+                                            border_w: 1.0
+                                            border: .Some(p.border_subtle)
+                                            radius: 10.0
+                                            corners: .Squircle
+                                            pad: ui.Insets.all(10.0)
+                                        })
+                                    }) { mut v =>
+                                        v.row("ab_uh", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                                            v.text("ab_ut", "Updates", sec_st)
+                                            draw_update_action_btn(mut v, p, "ab_upd", s.updates.status)
+                                        }
+                                        v.text_box(
+                                            "ab_us",
+                                            glintdiff.updates.status_line(s.updates.status, s.updates.current_version),
+                                            .Fill,
+                                            .Hug,
+                                            mono_st,
+                                        )
+                                        v.text_box(
+                                            "ab_ud",
+                                            glintdiff.updates.detail_line(s.updates.status),
+                                            .Fill,
+                                            .Hug,
+                                            sub_st,
+                                        )
+                                    }
+                                }
+                                .Credits => {
+                                    v.text("ab_c1", "Built with the Blood Programming Language", sec_st)
+                                    v.text("ab_c2", "• pkg/ui — Native GPU & Liquid-Glass renderer (macOS / Linux / Windows)", sub_st)
+                                    v.text("ab_c3", "• pkg/bsqlite — Embedded SQLite 3 review store", sub_st)
+                                    v.text("ab_c4", "• pkg/syntax & pkg/fuzzy — Highlighting & command palette", sub_st)
+                                    v.text("ab_c5", "• Inspired by GlintDiff local branch review workflows", sub_st)
+                                }
+                                .Diagnostics => {
+                                    let repo_disp = if s.repo_open { "${s.repo_name} (${s.branch_name})" } else { "None open" }
+                                    let db_disp = if s.git_common_dir != "" {
+                                        glintdiff.store.db_path_for(s.git_common_dir)
+                                    } else {
+                                        "—"
+                                    }
+                                    v.text("ab_d0", "Platform: ${plat_lbl}", mono_muted_st)
+                                    v.text("ab_d1", "Repository: ${repo_disp}", mono_muted_st)
+                                    v.text("ab_d2", "Theme: ${s.theme_mode.label()} · Accent: ${s.accent.label()}", mono_muted_st)
+                                    v.text("ab_d3", "Changed files: ${s.changed_files.len()} · Comments: ${s.comments.len()}", mono_muted_st)
+                                    v.text("ab_d4", "Store DB (v${glintdiff.model.SCHEMA_VERSION}): ${truncate_safe(db_disp, 42u64)}", mono_muted_st)
+                                    v.text("ab_d5", "Jump stack: ${s.jump_back.len()} back / ${s.jump_forward.len()} forward", mono_muted_st)
+                                    v.text("ab_d6", "Updates: ${glintdiff.updates.diagnostics_value(s.settings.updates, s.updates.capability)}", mono_muted_st)
+                                }
+                            }
+                        }
+
+                        v.row("ab_ftr", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                            accent_action_btn(mut v, p, "ab_close", "Close", "checkmark", .CloseModal)
+                        }
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // 10. Unsaved Comment Drafts Confirmation (500pt)
+                // -------------------------------------------------------------
+                .UnsavedConfirm => {
+                    let action_desc = if s.pending_repo_switch == "__quit__" {
+                        "Quitting GlintDiff will discard your unsaved comment draft."
+                    } else if s.pending_repo_switch == "__close__" {
+                        "Closing this repository will discard your unsaved comment draft."
+                    } else if s.pending_repo_switch != "" {
+                        "Switching repositories will discard your unsaved comment draft."
+                    } else {
+                        "Continuing will discard your unsaved comment draft."
+                    }
+                    let draft_box_st = v.style(ui.Style {
+                        bg: .Some(p.warn_bg)
+                        border_w: 1.0
+                        border: .Some(p.warn.with_alpha(0.45))
+                        radius: 10.0
+                        corners: .Squircle
+                        pad: ui.Insets.xy(12.0, 9.0)
+                    })
+
+                    v.col("mod_unsaved", ui.Box { w: .Fixed { pt: 500.0 }, h: .Hug, gap: 14.0, style: card_st }) { mut v =>
+                        v.describe_dialog()
+                        v.row("un_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            glintdiff.theme.sf_icon(mut v, "un_ic", "exclamationmark.triangle.fill", 20.0, p.warn)
+                            v.text("un_t", "You have unsaved comment drafts", title_st)
+                        }
+
+                        v.text_box("un_desc", action_desc, .Fill, .Hug, sub_st)
+
+                        if s.comment_draft.body.trim() != "" {
+                            v.row("un_prev", ui.Box { w: .Fill, h: .Hug, style: draft_box_st }) { mut v =>
+                                v.text_box("un_ptx", single_line_trim(s.comment_draft.body, 74u64), .Fill, .Hug, mono_st)
+                            }
+                        }
+
+                        separator_line(mut v, p, "un_sep")
+                        v.row("un_ftr", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0, align: .Center }) { mut v =>
+                            pill_button(mut v, p, "un_keep", "Keep Editing", "pencil", false, .CloseModal)
+                            danger_action_btn(mut v, p, "un_disc", "Discard & Continue", "trash.fill", .ConfirmDiscardAndProceed)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

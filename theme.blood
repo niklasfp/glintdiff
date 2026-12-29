@@ -1,0 +1,1945 @@
+namespace glintdiff.theme
+
+/// GPU texture handle for an embedded image inside a rendered Markdown preview.
+@derive(Eq)
+pub struct GpuMdImage {
+    pub src: str = ""
+    pub id: ui.ImageId = ui.ImageId.none()
+    pub w: u64 = 0
+    pub h: u64 = 0
+}
+
+/// GPU texture handle cache for decoded full-resolution image previews and Markdown images.
+@derive(Eq)
+pub struct GpuImageCache {
+    pub old_id: ui.ImageId = ui.ImageId.none()
+    pub new_id: ui.ImageId = ui.ImageId.none()
+    pub diff_id: ui.ImageId = ui.ImageId.none()
+    pub old_w: u64 = 0
+    pub old_h: u64 = 0
+    pub new_w: u64 = 0
+    pub new_h: u64 = 0
+    pub diff_w: u64 = 0
+    pub diff_h: u64 = 0
+    pub md_imgs: Vec<GpuMdImage> = []
+}
+
+/// Resolved native Metal GPU palette driven by `(ThemeMode, AccentPreset)` across
+/// 4 Liquid-Glass themes (`is_glass: true`) and 15 solid Matte themes (`is_glass: false`).
+pub struct GuiPalette {
+    pub kit_theme: ui.tokens.Theme
+    pub is_light: bool
+    pub is_glass: bool = true
+    pub is_crystal: bool = false
+    pub bg_top: ui.Color
+    pub bg_bot: ui.Color
+    pub glass_surface: ui.Color
+    pub glass_active: ui.Color
+    pub glass_bar: ui.Color
+    pub glass_pill: ui.Color
+    pub glass_modal: ui.Color
+    pub card_header_bg: ui.Color
+    pub hover: ui.Color
+    pub tray_bg: ui.Color
+    pub input_bg: ui.Color
+    pub selected_from: ui.Color
+    pub selected_to: ui.Color
+    pub cursor_bg: ui.Color
+    pub cursor_bg_unfocused: ui.Color
+    pub landing_bg: ui.Color
+    pub border: ui.Color
+    pub border_subtle: ui.Color
+    pub border_glow: ui.Color
+    pub accent: ui.Color
+    pub accent_alt: ui.Color
+    pub accent_soft: ui.Color
+    pub on_accent: ui.Color
+    // Semantic review & diff colors (stay unmistakable under any accent)
+    pub add_fg: ui.Color
+    pub add_bg: ui.Color
+    pub add_word_bg: ui.Color
+    pub del_fg: ui.Color
+    pub del_bg: ui.Color
+    pub del_word_bg: ui.Color
+    pub warn: ui.Color
+    pub warn_bg: ui.Color
+    pub danger: ui.Color
+    pub danger_bg: ui.Color
+    pub info: ui.Color
+    pub info_bg: ui.Color
+    // Syntax palette
+    pub syn_keyword: ui.Color
+    pub syn_string: ui.Color
+    pub syn_comment: ui.Color
+    pub syn_number: ui.Color
+    pub syn_type: ui.Color
+    pub syn_func: ui.Color
+    pub syn_prop: ui.Color
+    pub syn_op: ui.Color
+    // Text & chrome
+    pub text: ui.Color
+    pub text_secondary: ui.Color
+    pub muted: ui.Color
+    pub gutter_fg: ui.Color
+    pub hunk_bg: ui.Color
+    pub hunk_border: ui.Color
+    pub gap_bg: ui.Color
+    pub comment_bg: ui.Color
+    pub comment_border: ui.Color
+    pub backdrop: ui.Color
+    pub find_bg: ui.Color
+    pub find_active_bg: ui.Color
+}
+
+/// Primary + companion gradient pair for each of the 8 accent presets.
+pub fn accent_pair(a: glintdiff.model.AccentPreset) -> (ui.Color, ui.Color) {
+    match a {
+        .Indigo => (ui.Color.srgb(112, 148, 255, 1.0), ui.Color.srgb(168, 128, 255, 1.0))
+        .Blue => (ui.Color.srgb(59, 130, 246, 1.0), ui.Color.srgb(56, 189, 248, 1.0))
+        .Emerald => (ui.Color.srgb(16, 185, 129, 1.0), ui.Color.srgb(45, 212, 191, 1.0))
+        .Crimson => (ui.Color.srgb(239, 68, 68, 1.0), ui.Color.srgb(249, 115, 22, 1.0))
+        .Amber => (ui.Color.srgb(245, 158, 11, 1.0), ui.Color.srgb(251, 146, 60, 1.0))
+        .Cyan => (ui.Color.srgb(6, 182, 212, 1.0), ui.Color.srgb(99, 102, 241, 1.0))
+        .Rose => (ui.Color.srgb(244, 63, 94, 1.0), ui.Color.srgb(217, 70, 239, 1.0))
+        .Violet => (ui.Color.srgb(139, 92, 246, 1.0), ui.Color.srgb(236, 72, 153, 1.0))
+    }
+}
+
+/// Resolves the complete GPU palette for `(mode, accent)` across all 19 themes.
+pub fn resolve_palette(mode: glintdiff.model.ThemeMode, accent: glintdiff.model.AccentPreset) -> GuiPalette {
+    let (acc_raw, acc_alt_raw) = accent_pair(accent)
+    let is_light = mode.is_light()
+    // Slightly deeper accent in light themes for WCAG contrast on light surfaces.
+    let acc = if is_light {
+        acc_raw.mix_srgb(ui.Color.srgb(18, 22, 36, 1.0), 0.16)
+    } else {
+        acc_raw
+    }
+    let acc_alt = if is_light {
+        acc_alt_raw.mix_srgb(ui.Color.srgb(18, 22, 36, 1.0), 0.16)
+    } else {
+        acc_alt_raw
+    }
+
+    match mode {
+        // =====================================================================
+        // 4 Liquid-Glass Themes (is_glass: true)
+        // =====================================================================
+        .Dark => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: true
+            bg_top: ui.Color.srgb(11, 13, 22, 1.0)
+            bg_bot: ui.Color.srgb(17, 21, 35, 1.0)
+            glass_surface: ui.Color.srgb(22, 27, 42, 0.80)
+            glass_active: ui.Color.srgb(26, 32, 50, 0.88)
+            glass_bar: ui.Color.srgb(22, 27, 44, 0.86)
+            glass_pill: ui.Color.srgb(36, 44, 68, 0.72)
+            glass_modal: ui.Color.srgb(22, 27, 44, 0.92)
+            card_header_bg: ui.Color.srgb(28, 34, 54, 0.82)
+            hover: ui.Color.srgb(44, 54, 84, 0.56)
+            tray_bg: ui.Color.srgb(14, 18, 30, 0.76)
+            input_bg: ui.Color.srgb(13, 16, 28, 0.92)
+            selected_from: acc.with_alpha(0.30)
+            selected_to: acc_alt.with_alpha(0.22)
+            cursor_bg: acc.with_alpha(0.16)
+            cursor_bg_unfocused: acc.with_alpha(0.08)
+            landing_bg: acc.with_alpha(0.26)
+            border: ui.Color.srgb(118, 138, 192, 0.22)
+            border_subtle: ui.Color.srgb(110, 128, 176, 0.12)
+            border_glow: acc.with_alpha(0.72)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.18)
+            on_accent: ui.Color.srgb(250, 252, 255, 1.0)
+            add_fg: ui.Color.srgb(116, 224, 152, 1.0)
+            add_bg: ui.Color.srgb(20, 66, 44, 0.42)
+            add_word_bg: ui.Color.srgb(38, 132, 78, 0.56)
+            del_fg: ui.Color.srgb(255, 126, 146, 1.0)
+            del_bg: ui.Color.srgb(96, 26, 40, 0.42)
+            del_word_bg: ui.Color.srgb(168, 46, 68, 0.56)
+            warn: ui.Color.srgb(252, 196, 86, 1.0)
+            warn_bg: ui.Color.srgb(96, 68, 18, 0.42)
+            danger: ui.Color.srgb(255, 108, 128, 1.0)
+            danger_bg: ui.Color.srgb(108, 24, 38, 0.48)
+            info: ui.Color.srgb(104, 196, 255, 1.0)
+            info_bg: ui.Color.srgb(24, 58, 96, 0.44)
+            syn_keyword: ui.Color.srgb(199, 146, 234, 1.0)
+            syn_string: ui.Color.srgb(166, 227, 138, 1.0)
+            syn_comment: ui.Color.srgb(118, 132, 168, 1.0)
+            syn_number: ui.Color.srgb(247, 140, 108, 1.0)
+            syn_type: ui.Color.srgb(255, 203, 107, 1.0)
+            syn_func: ui.Color.srgb(130, 178, 255, 1.0)
+            syn_prop: ui.Color.srgb(137, 221, 255, 1.0)
+            syn_op: ui.Color.srgb(148, 214, 242, 1.0)
+            text: ui.Color.srgb(234, 240, 252, 1.0)
+            text_secondary: ui.Color.srgb(184, 196, 224, 1.0)
+            muted: ui.Color.srgb(126, 140, 174, 1.0)
+            gutter_fg: ui.Color.srgb(102, 116, 148, 1.0)
+            hunk_bg: ui.Color.srgb(30, 40, 68, 0.66)
+            hunk_border: ui.Color.srgb(112, 134, 188, 0.24)
+            gap_bg: ui.Color.srgb(22, 28, 46, 0.56)
+            comment_bg: ui.Color.srgb(26, 33, 54, 0.90)
+            comment_border: acc.with_alpha(0.45)
+            backdrop: ui.Color.srgb(5, 7, 14, 0.64)
+            find_bg: ui.Color.srgb(245, 180, 48, 0.24)
+            find_active_bg: acc.with_alpha(0.50)
+        }
+        .Midnight => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: true
+            bg_top: ui.Color.srgb(7, 8, 13, 1.0)
+            bg_bot: ui.Color.srgb(11, 13, 20, 1.0)
+            glass_surface: ui.Color.srgb(15, 17, 25, 0.88)
+            glass_active: ui.Color.srgb(18, 21, 31, 0.94)
+            glass_bar: ui.Color.srgb(14, 16, 24, 0.92)
+            glass_pill: ui.Color.srgb(26, 30, 44, 0.84)
+            glass_modal: ui.Color.srgb(16, 19, 28, 0.96)
+            card_header_bg: ui.Color.srgb(20, 23, 35, 0.90)
+            hover: ui.Color.srgb(34, 40, 58, 0.64)
+            tray_bg: ui.Color.srgb(10, 12, 18, 0.86)
+            input_bg: ui.Color.srgb(9, 10, 16, 0.96)
+            selected_from: acc.with_alpha(0.32)
+            selected_to: acc_alt.with_alpha(0.20)
+            cursor_bg: acc.with_alpha(0.18)
+            cursor_bg_unfocused: acc.with_alpha(0.08)
+            landing_bg: acc.with_alpha(0.28)
+            border: ui.Color.srgb(96, 110, 146, 0.24)
+            border_subtle: ui.Color.srgb(88, 100, 132, 0.14)
+            border_glow: acc.with_alpha(0.78)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.20)
+            on_accent: ui.Color.srgb(252, 253, 255, 1.0)
+            add_fg: ui.Color.srgb(110, 231, 164, 1.0)
+            add_bg: ui.Color.srgb(14, 54, 34, 0.46)
+            add_word_bg: ui.Color.srgb(30, 120, 68, 0.62)
+            del_fg: ui.Color.srgb(255, 118, 140, 1.0)
+            del_bg: ui.Color.srgb(82, 20, 32, 0.48)
+            del_word_bg: ui.Color.srgb(156, 38, 60, 0.62)
+            warn: ui.Color.srgb(255, 200, 82, 1.0)
+            warn_bg: ui.Color.srgb(82, 56, 14, 0.48)
+            danger: ui.Color.srgb(255, 98, 120, 1.0)
+            danger_bg: ui.Color.srgb(94, 20, 32, 0.52)
+            info: ui.Color.srgb(96, 190, 255, 1.0)
+            info_bg: ui.Color.srgb(18, 46, 78, 0.50)
+            syn_keyword: ui.Color.srgb(208, 152, 244, 1.0)
+            syn_string: ui.Color.srgb(156, 232, 142, 1.0)
+            syn_comment: ui.Color.srgb(106, 118, 148, 1.0)
+            syn_number: ui.Color.srgb(252, 148, 112, 1.0)
+            syn_type: ui.Color.srgb(255, 208, 112, 1.0)
+            syn_func: ui.Color.srgb(132, 182, 255, 1.0)
+            syn_prop: ui.Color.srgb(132, 224, 255, 1.0)
+            syn_op: ui.Color.srgb(144, 212, 240, 1.0)
+            text: ui.Color.srgb(240, 244, 254, 1.0)
+            text_secondary: ui.Color.srgb(186, 196, 220, 1.0)
+            muted: ui.Color.srgb(116, 128, 158, 1.0)
+            gutter_fg: ui.Color.srgb(92, 102, 130, 1.0)
+            hunk_bg: ui.Color.srgb(22, 28, 46, 0.78)
+            hunk_border: ui.Color.srgb(94, 110, 150, 0.24)
+            gap_bg: ui.Color.srgb(16, 20, 32, 0.66)
+            comment_bg: ui.Color.srgb(20, 24, 38, 0.94)
+            comment_border: acc.with_alpha(0.50)
+            backdrop: ui.Color.srgb(2, 4, 8, 0.72)
+            find_bg: ui.Color.srgb(245, 180, 48, 0.28)
+            find_active_bg: acc.with_alpha(0.54)
+        }
+        .Light => GuiPalette {
+            kit_theme: .Light
+            is_light: true
+            is_glass: true
+            bg_top: ui.Color.srgb(236, 241, 250, 1.0)
+            bg_bot: ui.Color.srgb(222, 230, 245, 1.0)
+            glass_surface: ui.Color.srgb(250, 252, 255, 0.86)
+            glass_active: ui.Color.srgb(255, 255, 255, 0.94)
+            glass_bar: ui.Color.srgb(248, 250, 255, 0.90)
+            glass_pill: ui.Color.srgb(232, 238, 250, 0.88)
+            glass_modal: ui.Color.srgb(252, 254, 255, 0.94)
+            card_header_bg: ui.Color.srgb(238, 243, 252, 0.92)
+            hover: ui.Color.srgb(220, 229, 246, 0.70)
+            tray_bg: ui.Color.srgb(224, 232, 246, 0.84)
+            input_bg: ui.Color.srgb(255, 255, 255, 0.98)
+            selected_from: acc.with_alpha(0.22)
+            selected_to: acc_alt.with_alpha(0.14)
+            cursor_bg: acc.with_alpha(0.12)
+            cursor_bg_unfocused: acc.with_alpha(0.06)
+            landing_bg: acc.with_alpha(0.22)
+            border: ui.Color.srgb(122, 140, 180, 0.30)
+            border_subtle: ui.Color.srgb(136, 152, 186, 0.18)
+            border_glow: acc.with_alpha(0.82)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.14)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(20, 128, 62, 1.0)
+            add_bg: ui.Color.srgb(212, 246, 224, 0.72)
+            add_word_bg: ui.Color.srgb(150, 232, 180, 0.84)
+            del_fg: ui.Color.srgb(192, 28, 64, 1.0)
+            del_bg: ui.Color.srgb(252, 218, 226, 0.72)
+            del_word_bg: ui.Color.srgb(246, 168, 184, 0.84)
+            warn: ui.Color.srgb(176, 86, 10, 1.0)
+            warn_bg: ui.Color.srgb(254, 236, 198, 0.84)
+            danger: ui.Color.srgb(198, 28, 56, 1.0)
+            danger_bg: ui.Color.srgb(254, 214, 222, 0.86)
+            info: ui.Color.srgb(14, 116, 192, 1.0)
+            info_bg: ui.Color.srgb(214, 236, 254, 0.86)
+            syn_keyword: ui.Color.srgb(124, 58, 237, 1.0)
+            syn_string: ui.Color.srgb(21, 128, 61, 1.0)
+            syn_comment: ui.Color.srgb(104, 116, 146, 1.0)
+            syn_number: ui.Color.srgb(194, 65, 12, 1.0)
+            syn_type: ui.Color.srgb(161, 98, 7, 1.0)
+            syn_func: ui.Color.srgb(29, 78, 216, 1.0)
+            syn_prop: ui.Color.srgb(2, 132, 199, 1.0)
+            syn_op: ui.Color.srgb(14, 116, 144, 1.0)
+            text: ui.Color.srgb(20, 26, 42, 1.0)
+            text_secondary: ui.Color.srgb(56, 68, 96, 1.0)
+            muted: ui.Color.srgb(94, 108, 138, 1.0)
+            gutter_fg: ui.Color.srgb(126, 138, 166, 1.0)
+            hunk_bg: ui.Color.srgb(228, 236, 252, 0.88)
+            hunk_border: ui.Color.srgb(150, 168, 206, 0.36)
+            gap_bg: ui.Color.srgb(236, 240, 248, 0.84)
+            comment_bg: ui.Color.srgb(248, 250, 255, 0.96)
+            comment_border: acc.with_alpha(0.45)
+            backdrop: ui.Color.srgb(18, 24, 42, 0.34)
+            find_bg: ui.Color.srgb(245, 180, 48, 0.36)
+            find_active_bg: acc.with_alpha(0.36)
+        }
+        .Paper => GuiPalette {
+            kit_theme: .Light
+            is_light: true
+            is_glass: true
+            bg_top: ui.Color.srgb(245, 241, 232, 1.0)
+            bg_bot: ui.Color.srgb(236, 230, 218, 1.0)
+            glass_surface: ui.Color.srgb(252, 249, 242, 0.90)
+            glass_active: ui.Color.srgb(255, 253, 248, 0.96)
+            glass_bar: ui.Color.srgb(250, 246, 238, 0.92)
+            glass_pill: ui.Color.srgb(238, 232, 220, 0.90)
+            glass_modal: ui.Color.srgb(254, 251, 244, 0.96)
+            card_header_bg: ui.Color.srgb(242, 236, 225, 0.94)
+            hover: ui.Color.srgb(232, 224, 210, 0.72)
+            tray_bg: ui.Color.srgb(234, 226, 212, 0.88)
+            input_bg: ui.Color.srgb(255, 254, 250, 0.98)
+            selected_from: acc.with_alpha(0.20)
+            selected_to: acc_alt.with_alpha(0.12)
+            cursor_bg: acc.with_alpha(0.12)
+            cursor_bg_unfocused: acc.with_alpha(0.06)
+            landing_bg: acc.with_alpha(0.20)
+            border: ui.Color.srgb(164, 150, 128, 0.34)
+            border_subtle: ui.Color.srgb(176, 162, 140, 0.22)
+            border_glow: acc.with_alpha(0.80)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.14)
+            on_accent: ui.Color.srgb(255, 254, 250, 1.0)
+            add_fg: ui.Color.srgb(24, 122, 60, 1.0)
+            add_bg: ui.Color.srgb(218, 242, 220, 0.76)
+            add_word_bg: ui.Color.srgb(160, 224, 174, 0.86)
+            del_fg: ui.Color.srgb(184, 34, 58, 1.0)
+            del_bg: ui.Color.srgb(248, 218, 220, 0.76)
+            del_word_bg: ui.Color.srgb(240, 168, 176, 0.86)
+            warn: ui.Color.srgb(168, 82, 12, 1.0)
+            warn_bg: ui.Color.srgb(250, 232, 192, 0.86)
+            danger: ui.Color.srgb(190, 32, 54, 1.0)
+            danger_bg: ui.Color.srgb(250, 212, 216, 0.86)
+            info: ui.Color.srgb(24, 108, 178, 1.0)
+            info_bg: ui.Color.srgb(218, 234, 248, 0.86)
+            syn_keyword: ui.Color.srgb(116, 52, 212, 1.0)
+            syn_string: ui.Color.srgb(26, 118, 56, 1.0)
+            syn_comment: ui.Color.srgb(132, 122, 106, 1.0)
+            syn_number: ui.Color.srgb(184, 62, 14, 1.0)
+            syn_type: ui.Color.srgb(154, 92, 10, 1.0)
+            syn_func: ui.Color.srgb(32, 76, 198, 1.0)
+            syn_prop: ui.Color.srgb(12, 118, 168, 1.0)
+            syn_op: ui.Color.srgb(20, 108, 134, 1.0)
+            text: ui.Color.srgb(34, 30, 26, 1.0)
+            text_secondary: ui.Color.srgb(76, 68, 58, 1.0)
+            muted: ui.Color.srgb(116, 106, 92, 1.0)
+            gutter_fg: ui.Color.srgb(144, 134, 118, 1.0)
+            hunk_bg: ui.Color.srgb(236, 228, 214, 0.90)
+            hunk_border: ui.Color.srgb(174, 160, 138, 0.40)
+            gap_bg: ui.Color.srgb(242, 236, 224, 0.86)
+            comment_bg: ui.Color.srgb(252, 248, 238, 0.96)
+            comment_border: acc.with_alpha(0.45)
+            backdrop: ui.Color.srgb(30, 24, 18, 0.34)
+            find_bg: ui.Color.srgb(240, 174, 44, 0.38)
+            find_active_bg: acc.with_alpha(0.36)
+        }
+
+        // =====================================================================
+        // 10 Original Non-Glass Dark (Matte) Themes (is_glass: false)
+        // =====================================================================
+        .GlintDark => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: false
+            bg_top: ui.Color.srgb(22, 22, 26, 1.0)
+            bg_bot: ui.Color.srgb(22, 22, 26, 1.0)
+            glass_surface: ui.Color.srgb(30, 30, 36, 1.0)
+            glass_active: ui.Color.srgb(33, 33, 40, 1.0)
+            glass_bar: ui.Color.srgb(26, 26, 31, 1.0)
+            glass_pill: ui.Color.srgb(42, 42, 50, 1.0)
+            glass_modal: ui.Color.srgb(30, 30, 36, 1.0)
+            card_header_bg: ui.Color.srgb(36, 36, 43, 1.0)
+            hover: ui.Color.srgb(48, 48, 58, 1.0)
+            tray_bg: ui.Color.srgb(24, 24, 29, 1.0)
+            input_bg: ui.Color.srgb(18, 18, 22, 1.0)
+            selected_from: acc.with_alpha(0.24)
+            selected_to: acc.with_alpha(0.18)
+            cursor_bg: acc.with_alpha(0.14)
+            cursor_bg_unfocused: acc.with_alpha(0.07)
+            landing_bg: acc.with_alpha(0.26)
+            border: ui.Color.srgb(58, 58, 68, 1.0)
+            border_subtle: ui.Color.srgb(44, 44, 52, 1.0)
+            border_glow: acc.with_alpha(0.82)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.18)
+            on_accent: ui.Color.srgb(250, 250, 252, 1.0)
+            add_fg: ui.Color.srgb(87, 171, 90, 1.0)
+            add_bg: ui.Color.srgb(24, 46, 31, 1.0)
+            add_word_bg: ui.Color.srgb(42, 92, 54, 1.0)
+            del_fg: ui.Color.srgb(229, 83, 75, 1.0)
+            del_bg: ui.Color.srgb(56, 27, 29, 1.0)
+            del_word_bg: ui.Color.srgb(112, 42, 44, 1.0)
+            warn: ui.Color.srgb(229, 176, 75, 1.0)
+            warn_bg: ui.Color.srgb(60, 48, 22, 1.0)
+            danger: ui.Color.srgb(229, 83, 75, 1.0)
+            danger_bg: ui.Color.srgb(64, 26, 28, 1.0)
+            info: ui.Color.srgb(104, 180, 244, 1.0)
+            info_bg: ui.Color.srgb(26, 44, 64, 1.0)
+            syn_keyword: ui.Color.srgb(198, 148, 232, 1.0)
+            syn_string: ui.Color.srgb(142, 208, 146, 1.0)
+            syn_comment: ui.Color.srgb(118, 118, 132, 1.0)
+            syn_number: ui.Color.srgb(236, 152, 108, 1.0)
+            syn_type: ui.Color.srgb(238, 198, 112, 1.0)
+            syn_func: ui.Color.srgb(122, 174, 246, 1.0)
+            syn_prop: ui.Color.srgb(138, 208, 236, 1.0)
+            syn_op: ui.Color.srgb(162, 194, 214, 1.0)
+            text: ui.Color.srgb(236, 236, 242, 1.0)
+            text_secondary: ui.Color.srgb(184, 184, 196, 1.0)
+            muted: ui.Color.srgb(132, 132, 148, 1.0)
+            gutter_fg: ui.Color.srgb(104, 104, 118, 1.0)
+            hunk_bg: ui.Color.srgb(36, 38, 48, 1.0)
+            hunk_border: ui.Color.srgb(58, 60, 74, 1.0)
+            gap_bg: ui.Color.srgb(26, 26, 32, 1.0)
+            comment_bg: ui.Color.srgb(34, 34, 42, 1.0)
+            comment_border: acc.with_alpha(0.50)
+            backdrop: ui.Color.srgb(8, 8, 10, 0.68)
+            find_bg: ui.Color.srgb(229, 176, 75, 0.28)
+            find_active_bg: acc.with_alpha(0.48)
+        }
+        .Black => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: false
+            bg_top: ui.Color.srgb(0, 0, 0, 1.0)
+            bg_bot: ui.Color.srgb(0, 0, 0, 1.0)
+            glass_surface: ui.Color.srgb(12, 12, 14, 1.0)
+            glass_active: ui.Color.srgb(16, 16, 20, 1.0)
+            glass_bar: ui.Color.srgb(8, 8, 10, 1.0)
+            glass_pill: ui.Color.srgb(24, 24, 28, 1.0)
+            glass_modal: ui.Color.srgb(14, 14, 17, 1.0)
+            card_header_bg: ui.Color.srgb(18, 18, 22, 1.0)
+            hover: ui.Color.srgb(30, 30, 36, 1.0)
+            tray_bg: ui.Color.srgb(8, 8, 10, 1.0)
+            input_bg: ui.Color.srgb(4, 4, 6, 1.0)
+            selected_from: acc.with_alpha(0.28)
+            selected_to: acc.with_alpha(0.20)
+            cursor_bg: acc.with_alpha(0.18)
+            cursor_bg_unfocused: acc.with_alpha(0.08)
+            landing_bg: acc.with_alpha(0.28)
+            border: ui.Color.srgb(42, 42, 48, 1.0)
+            border_subtle: ui.Color.srgb(28, 28, 34, 1.0)
+            border_glow: acc.with_alpha(0.88)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.20)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(86, 211, 100, 1.0)
+            add_bg: ui.Color.srgb(12, 36, 18, 1.0)
+            add_word_bg: ui.Color.srgb(24, 78, 36, 1.0)
+            del_fg: ui.Color.srgb(255, 107, 107, 1.0)
+            del_bg: ui.Color.srgb(46, 14, 18, 1.0)
+            del_word_bg: ui.Color.srgb(98, 24, 32, 1.0)
+            warn: ui.Color.srgb(245, 190, 66, 1.0)
+            warn_bg: ui.Color.srgb(46, 36, 10, 1.0)
+            danger: ui.Color.srgb(255, 92, 104, 1.0)
+            danger_bg: ui.Color.srgb(52, 14, 18, 1.0)
+            info: ui.Color.srgb(96, 186, 255, 1.0)
+            info_bg: ui.Color.srgb(14, 34, 54, 1.0)
+            syn_keyword: ui.Color.srgb(210, 146, 255, 1.0)
+            syn_string: ui.Color.srgb(132, 224, 138, 1.0)
+            syn_comment: ui.Color.srgb(112, 112, 124, 1.0)
+            syn_number: ui.Color.srgb(255, 152, 108, 1.0)
+            syn_type: ui.Color.srgb(255, 208, 102, 1.0)
+            syn_func: ui.Color.srgb(122, 180, 255, 1.0)
+            syn_prop: ui.Color.srgb(124, 224, 255, 1.0)
+            syn_op: ui.Color.srgb(154, 204, 232, 1.0)
+            text: ui.Color.srgb(244, 244, 248, 1.0)
+            text_secondary: ui.Color.srgb(186, 186, 198, 1.0)
+            muted: ui.Color.srgb(126, 126, 140, 1.0)
+            gutter_fg: ui.Color.srgb(96, 96, 110, 1.0)
+            hunk_bg: ui.Color.srgb(20, 20, 26, 1.0)
+            hunk_border: ui.Color.srgb(44, 44, 54, 1.0)
+            gap_bg: ui.Color.srgb(14, 14, 18, 1.0)
+            comment_bg: ui.Color.srgb(18, 18, 22, 1.0)
+            comment_border: acc.with_alpha(0.55)
+            backdrop: ui.Color.srgb(0, 0, 0, 0.78)
+            find_bg: ui.Color.srgb(245, 190, 66, 0.30)
+            find_active_bg: acc.with_alpha(0.54)
+        }
+        .HighContrastDark => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: false
+            bg_top: ui.Color.srgb(10, 10, 13, 1.0)
+            bg_bot: ui.Color.srgb(10, 10, 13, 1.0)
+            glass_surface: ui.Color.srgb(16, 16, 22, 1.0)
+            glass_active: ui.Color.srgb(20, 20, 28, 1.0)
+            glass_bar: ui.Color.srgb(14, 14, 19, 1.0)
+            glass_pill: ui.Color.srgb(28, 28, 38, 1.0)
+            glass_modal: ui.Color.srgb(16, 16, 22, 1.0)
+            card_header_bg: ui.Color.srgb(24, 24, 34, 1.0)
+            hover: ui.Color.srgb(40, 40, 56, 1.0)
+            tray_bg: ui.Color.srgb(12, 12, 16, 1.0)
+            input_bg: ui.Color.srgb(8, 8, 12, 1.0)
+            selected_from: acc.with_alpha(0.36)
+            selected_to: acc.with_alpha(0.28)
+            cursor_bg: acc.with_alpha(0.24)
+            cursor_bg_unfocused: acc.with_alpha(0.12)
+            landing_bg: acc.with_alpha(0.34)
+            border: ui.Color.srgb(180, 190, 212, 0.72)
+            border_subtle: ui.Color.srgb(126, 134, 156, 0.56)
+            border_glow: ui.Color.srgb(255, 255, 255, 0.96)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.26)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(94, 242, 126, 1.0)
+            add_bg: ui.Color.srgb(14, 62, 28, 1.0)
+            add_word_bg: ui.Color.srgb(26, 118, 52, 1.0)
+            del_fg: ui.Color.srgb(255, 118, 126, 1.0)
+            del_bg: ui.Color.srgb(74, 16, 24, 1.0)
+            del_word_bg: ui.Color.srgb(140, 28, 42, 1.0)
+            warn: ui.Color.srgb(255, 216, 76, 1.0)
+            warn_bg: ui.Color.srgb(76, 56, 8, 1.0)
+            danger: ui.Color.srgb(255, 102, 114, 1.0)
+            danger_bg: ui.Color.srgb(84, 16, 24, 1.0)
+            info: ui.Color.srgb(108, 206, 255, 1.0)
+            info_bg: ui.Color.srgb(16, 50, 84, 1.0)
+            syn_keyword: ui.Color.srgb(226, 166, 255, 1.0)
+            syn_string: ui.Color.srgb(138, 244, 152, 1.0)
+            syn_comment: ui.Color.srgb(164, 174, 196, 1.0)
+            syn_number: ui.Color.srgb(255, 174, 114, 1.0)
+            syn_type: ui.Color.srgb(255, 224, 114, 1.0)
+            syn_func: ui.Color.srgb(136, 198, 255, 1.0)
+            syn_prop: ui.Color.srgb(136, 238, 255, 1.0)
+            syn_op: ui.Color.srgb(212, 230, 255, 1.0)
+            text: ui.Color.srgb(255, 255, 255, 1.0)
+            text_secondary: ui.Color.srgb(224, 230, 242, 1.0)
+            muted: ui.Color.srgb(176, 184, 204, 1.0)
+            gutter_fg: ui.Color.srgb(164, 172, 194, 1.0)
+            hunk_bg: ui.Color.srgb(26, 30, 44, 1.0)
+            hunk_border: ui.Color.srgb(186, 196, 218, 0.78)
+            gap_bg: ui.Color.srgb(20, 22, 32, 1.0)
+            comment_bg: ui.Color.srgb(22, 24, 34, 1.0)
+            comment_border: ui.Color.srgb(220, 228, 244, 0.80)
+            backdrop: ui.Color.srgb(0, 0, 0, 0.80)
+            find_bg: ui.Color.srgb(255, 216, 76, 0.36)
+            find_active_bg: acc.with_alpha(0.62)
+        }
+        .ColorblindDark => GuiPalette {
+            // Okabe-Ito colorblind-safe palette: blue (#56b4e9) additions, orange (#e69f00) deletions
+            kit_theme: .Dark
+            is_light: false
+            is_glass: false
+            bg_top: ui.Color.srgb(20, 23, 30, 1.0)
+            bg_bot: ui.Color.srgb(20, 23, 30, 1.0)
+            glass_surface: ui.Color.srgb(27, 31, 40, 1.0)
+            glass_active: ui.Color.srgb(31, 36, 46, 1.0)
+            glass_bar: ui.Color.srgb(24, 27, 36, 1.0)
+            glass_pill: ui.Color.srgb(38, 44, 58, 1.0)
+            glass_modal: ui.Color.srgb(27, 31, 40, 1.0)
+            card_header_bg: ui.Color.srgb(33, 38, 50, 1.0)
+            hover: ui.Color.srgb(44, 52, 68, 1.0)
+            tray_bg: ui.Color.srgb(22, 25, 34, 1.0)
+            input_bg: ui.Color.srgb(16, 19, 26, 1.0)
+            selected_from: acc.with_alpha(0.26)
+            selected_to: acc.with_alpha(0.18)
+            cursor_bg: acc.with_alpha(0.16)
+            cursor_bg_unfocused: acc.with_alpha(0.08)
+            landing_bg: acc.with_alpha(0.28)
+            border: ui.Color.srgb(58, 66, 84, 1.0)
+            border_subtle: ui.Color.srgb(44, 50, 64, 1.0)
+            border_glow: ui.Color.srgb(86, 180, 233, 0.90)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.20)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(86, 180, 233, 1.0)
+            add_bg: ui.Color.srgb(19, 44, 62, 1.0)
+            add_word_bg: ui.Color.srgb(32, 86, 122, 1.0)
+            del_fg: ui.Color.srgb(230, 159, 0, 1.0)
+            del_bg: ui.Color.srgb(58, 42, 16, 1.0)
+            del_word_bg: ui.Color.srgb(116, 80, 18, 1.0)
+            warn: ui.Color.srgb(240, 228, 66, 1.0)
+            warn_bg: ui.Color.srgb(58, 54, 18, 1.0)
+            danger: ui.Color.srgb(213, 94, 0, 1.0)
+            danger_bg: ui.Color.srgb(66, 30, 14, 1.0)
+            info: ui.Color.srgb(86, 180, 233, 1.0)
+            info_bg: ui.Color.srgb(20, 48, 68, 1.0)
+            syn_keyword: ui.Color.srgb(204, 121, 167, 1.0)
+            syn_string: ui.Color.srgb(86, 180, 233, 1.0)
+            syn_comment: ui.Color.srgb(122, 134, 154, 1.0)
+            syn_number: ui.Color.srgb(230, 159, 0, 1.0)
+            syn_type: ui.Color.srgb(240, 228, 66, 1.0)
+            syn_func: ui.Color.srgb(120, 198, 242, 1.0)
+            syn_prop: ui.Color.srgb(164, 214, 244, 1.0)
+            syn_op: ui.Color.srgb(184, 200, 222, 1.0)
+            text: ui.Color.srgb(236, 240, 246, 1.0)
+            text_secondary: ui.Color.srgb(184, 194, 210, 1.0)
+            muted: ui.Color.srgb(130, 142, 162, 1.0)
+            gutter_fg: ui.Color.srgb(104, 114, 134, 1.0)
+            hunk_bg: ui.Color.srgb(32, 38, 52, 1.0)
+            hunk_border: ui.Color.srgb(60, 70, 92, 1.0)
+            gap_bg: ui.Color.srgb(24, 28, 38, 1.0)
+            comment_bg: ui.Color.srgb(30, 35, 46, 1.0)
+            comment_border: ui.Color.srgb(86, 180, 233, 0.55)
+            backdrop: ui.Color.srgb(8, 10, 14, 0.72)
+            find_bg: ui.Color.srgb(240, 228, 66, 0.28)
+            find_active_bg: ui.Color.srgb(86, 180, 233, 0.48)
+        }
+        .CatppuccinMocha => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: false
+            bg_top: ui.Color.srgb(24, 24, 37, 1.0)
+            bg_bot: ui.Color.srgb(24, 24, 37, 1.0)
+            glass_surface: ui.Color.srgb(30, 30, 46, 1.0)
+            glass_active: ui.Color.srgb(34, 34, 52, 1.0)
+            glass_bar: ui.Color.srgb(24, 24, 37, 1.0)
+            glass_pill: ui.Color.srgb(49, 50, 68, 1.0)
+            glass_modal: ui.Color.srgb(30, 30, 46, 1.0)
+            card_header_bg: ui.Color.srgb(38, 39, 58, 1.0)
+            hover: ui.Color.srgb(56, 58, 78, 1.0)
+            tray_bg: ui.Color.srgb(24, 24, 37, 1.0)
+            input_bg: ui.Color.srgb(17, 17, 27, 1.0)
+            selected_from: acc.with_alpha(0.26)
+            selected_to: acc.with_alpha(0.18)
+            cursor_bg: acc.with_alpha(0.16)
+            cursor_bg_unfocused: acc.with_alpha(0.08)
+            landing_bg: acc.with_alpha(0.28)
+            border: ui.Color.srgb(69, 71, 90, 1.0)
+            border_subtle: ui.Color.srgb(49, 50, 68, 1.0)
+            border_glow: acc.with_alpha(0.84)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.18)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(166, 227, 161, 1.0)
+            add_bg: ui.Color.srgb(32, 52, 42, 1.0)
+            add_word_bg: ui.Color.srgb(52, 94, 68, 1.0)
+            del_fg: ui.Color.srgb(243, 139, 168, 1.0)
+            del_bg: ui.Color.srgb(58, 32, 46, 1.0)
+            del_word_bg: ui.Color.srgb(108, 48, 72, 1.0)
+            warn: ui.Color.srgb(249, 226, 175, 1.0)
+            warn_bg: ui.Color.srgb(60, 52, 36, 1.0)
+            danger: ui.Color.srgb(243, 139, 168, 1.0)
+            danger_bg: ui.Color.srgb(66, 32, 48, 1.0)
+            info: ui.Color.srgb(137, 220, 235, 1.0)
+            info_bg: ui.Color.srgb(30, 50, 64, 1.0)
+            syn_keyword: ui.Color.srgb(203, 166, 247, 1.0)
+            syn_string: ui.Color.srgb(166, 227, 161, 1.0)
+            syn_comment: ui.Color.srgb(108, 112, 134, 1.0)
+            syn_number: ui.Color.srgb(250, 179, 135, 1.0)
+            syn_type: ui.Color.srgb(249, 226, 175, 1.0)
+            syn_func: ui.Color.srgb(137, 180, 250, 1.0)
+            syn_prop: ui.Color.srgb(137, 220, 235, 1.0)
+            syn_op: ui.Color.srgb(148, 226, 213, 1.0)
+            text: ui.Color.srgb(205, 214, 244, 1.0)
+            text_secondary: ui.Color.srgb(166, 173, 200, 1.0)
+            muted: ui.Color.srgb(127, 132, 156, 1.0)
+            gutter_fg: ui.Color.srgb(108, 112, 134, 1.0)
+            hunk_bg: ui.Color.srgb(42, 44, 64, 1.0)
+            hunk_border: ui.Color.srgb(69, 71, 90, 1.0)
+            gap_bg: ui.Color.srgb(27, 27, 42, 1.0)
+            comment_bg: ui.Color.srgb(36, 37, 56, 1.0)
+            comment_border: acc.with_alpha(0.50)
+            backdrop: ui.Color.srgb(12, 12, 20, 0.72)
+            find_bg: ui.Color.srgb(249, 226, 175, 0.24)
+            find_active_bg: acc.with_alpha(0.48)
+        }
+        .TokyoNight => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: false
+            bg_top: ui.Color.srgb(22, 22, 30, 1.0)
+            bg_bot: ui.Color.srgb(22, 22, 30, 1.0)
+            glass_surface: ui.Color.srgb(26, 27, 38, 1.0)
+            glass_active: ui.Color.srgb(30, 32, 46, 1.0)
+            glass_bar: ui.Color.srgb(22, 22, 30, 1.0)
+            glass_pill: ui.Color.srgb(36, 40, 59, 1.0)
+            glass_modal: ui.Color.srgb(26, 27, 38, 1.0)
+            card_header_bg: ui.Color.srgb(32, 35, 52, 1.0)
+            hover: ui.Color.srgb(44, 50, 74, 1.0)
+            tray_bg: ui.Color.srgb(20, 21, 30, 1.0)
+            input_bg: ui.Color.srgb(17, 18, 26, 1.0)
+            selected_from: acc.with_alpha(0.28)
+            selected_to: acc.with_alpha(0.18)
+            cursor_bg: acc.with_alpha(0.16)
+            cursor_bg_unfocused: acc.with_alpha(0.08)
+            landing_bg: acc.with_alpha(0.28)
+            border: ui.Color.srgb(59, 66, 97, 1.0)
+            border_subtle: ui.Color.srgb(41, 46, 66, 1.0)
+            border_glow: acc.with_alpha(0.84)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.18)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(158, 206, 106, 1.0)
+            add_bg: ui.Color.srgb(28, 46, 36, 1.0)
+            add_word_bg: ui.Color.srgb(52, 86, 56, 1.0)
+            del_fg: ui.Color.srgb(247, 118, 142, 1.0)
+            del_bg: ui.Color.srgb(56, 28, 38, 1.0)
+            del_word_bg: ui.Color.srgb(108, 44, 62, 1.0)
+            warn: ui.Color.srgb(224, 175, 104, 1.0)
+            warn_bg: ui.Color.srgb(54, 44, 28, 1.0)
+            danger: ui.Color.srgb(247, 118, 142, 1.0)
+            danger_bg: ui.Color.srgb(64, 28, 40, 1.0)
+            info: ui.Color.srgb(125, 207, 255, 1.0)
+            info_bg: ui.Color.srgb(26, 44, 66, 1.0)
+            syn_keyword: ui.Color.srgb(187, 154, 247, 1.0)
+            syn_string: ui.Color.srgb(158, 206, 106, 1.0)
+            syn_comment: ui.Color.srgb(86, 95, 137, 1.0)
+            syn_number: ui.Color.srgb(255, 158, 100, 1.0)
+            syn_type: ui.Color.srgb(42, 195, 222, 1.0)
+            syn_func: ui.Color.srgb(122, 162, 247, 1.0)
+            syn_prop: ui.Color.srgb(115, 218, 202, 1.0)
+            syn_op: ui.Color.srgb(137, 221, 255, 1.0)
+            text: ui.Color.srgb(192, 202, 245, 1.0)
+            text_secondary: ui.Color.srgb(169, 177, 214, 1.0)
+            muted: ui.Color.srgb(114, 122, 158, 1.0)
+            gutter_fg: ui.Color.srgb(86, 95, 137, 1.0)
+            hunk_bg: ui.Color.srgb(36, 40, 59, 1.0)
+            hunk_border: ui.Color.srgb(59, 66, 97, 1.0)
+            gap_bg: ui.Color.srgb(24, 26, 38, 1.0)
+            comment_bg: ui.Color.srgb(31, 35, 53, 1.0)
+            comment_border: acc.with_alpha(0.50)
+            backdrop: ui.Color.srgb(10, 11, 16, 0.72)
+            find_bg: ui.Color.srgb(224, 175, 104, 0.26)
+            find_active_bg: acc.with_alpha(0.48)
+        }
+        .Nord => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: false
+            bg_top: ui.Color.srgb(46, 52, 64, 1.0)
+            bg_bot: ui.Color.srgb(46, 52, 64, 1.0)
+            glass_surface: ui.Color.srgb(59, 66, 82, 1.0)
+            glass_active: ui.Color.srgb(64, 72, 90, 1.0)
+            glass_bar: ui.Color.srgb(51, 58, 72, 1.0)
+            glass_pill: ui.Color.srgb(67, 76, 94, 1.0)
+            glass_modal: ui.Color.srgb(59, 66, 82, 1.0)
+            card_header_bg: ui.Color.srgb(67, 76, 94, 1.0)
+            hover: ui.Color.srgb(76, 86, 106, 1.0)
+            tray_bg: ui.Color.srgb(46, 52, 64, 1.0)
+            input_bg: ui.Color.srgb(40, 45, 56, 1.0)
+            selected_from: ui.Color.srgb(136, 192, 208, 0.26)
+            selected_to: ui.Color.srgb(129, 161, 193, 0.18)
+            cursor_bg: ui.Color.srgb(136, 192, 208, 0.16)
+            cursor_bg_unfocused: ui.Color.srgb(136, 192, 208, 0.08)
+            landing_bg: ui.Color.srgb(136, 192, 208, 0.28)
+            border: ui.Color.srgb(76, 86, 106, 1.0)
+            border_subtle: ui.Color.srgb(67, 76, 94, 1.0)
+            border_glow: ui.Color.srgb(136, 192, 208, 0.90)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.18)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(163, 190, 140, 1.0)
+            add_bg: ui.Color.srgb(54, 68, 64, 1.0)
+            add_word_bg: ui.Color.srgb(74, 102, 84, 1.0)
+            del_fg: ui.Color.srgb(191, 97, 106, 1.0)
+            del_bg: ui.Color.srgb(76, 54, 62, 1.0)
+            del_word_bg: ui.Color.srgb(116, 64, 74, 1.0)
+            warn: ui.Color.srgb(235, 203, 139, 1.0)
+            warn_bg: ui.Color.srgb(76, 72, 62, 1.0)
+            danger: ui.Color.srgb(191, 97, 106, 1.0)
+            danger_bg: ui.Color.srgb(82, 54, 64, 1.0)
+            info: ui.Color.srgb(136, 192, 208, 1.0)
+            info_bg: ui.Color.srgb(54, 72, 86, 1.0)
+            syn_keyword: ui.Color.srgb(129, 161, 193, 1.0)
+            syn_string: ui.Color.srgb(163, 190, 140, 1.0)
+            syn_comment: ui.Color.srgb(124, 138, 164, 1.0)
+            syn_number: ui.Color.srgb(180, 142, 173, 1.0)
+            syn_type: ui.Color.srgb(143, 188, 187, 1.0)
+            syn_func: ui.Color.srgb(136, 192, 208, 1.0)
+            syn_prop: ui.Color.srgb(216, 222, 233, 1.0)
+            syn_op: ui.Color.srgb(129, 161, 193, 1.0)
+            text: ui.Color.srgb(236, 239, 244, 1.0)
+            text_secondary: ui.Color.srgb(216, 222, 233, 1.0)
+            muted: ui.Color.srgb(154, 166, 188, 1.0)
+            gutter_fg: ui.Color.srgb(124, 136, 158, 1.0)
+            hunk_bg: ui.Color.srgb(67, 76, 94, 1.0)
+            hunk_border: ui.Color.srgb(88, 98, 120, 1.0)
+            gap_bg: ui.Color.srgb(52, 58, 72, 1.0)
+            comment_bg: ui.Color.srgb(64, 72, 88, 1.0)
+            comment_border: ui.Color.srgb(136, 192, 208, 0.55)
+            backdrop: ui.Color.srgb(24, 28, 36, 0.68)
+            find_bg: ui.Color.srgb(235, 203, 139, 0.28)
+            find_active_bg: ui.Color.srgb(136, 192, 208, 0.44)
+        }
+        .GruvboxDark => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: false
+            bg_top: ui.Color.srgb(29, 32, 33, 1.0)
+            bg_bot: ui.Color.srgb(29, 32, 33, 1.0)
+            glass_surface: ui.Color.srgb(40, 40, 40, 1.0)
+            glass_active: ui.Color.srgb(46, 44, 42, 1.0)
+            glass_bar: ui.Color.srgb(34, 34, 34, 1.0)
+            glass_pill: ui.Color.srgb(60, 56, 54, 1.0)
+            glass_modal: ui.Color.srgb(40, 40, 40, 1.0)
+            card_header_bg: ui.Color.srgb(50, 48, 47, 1.0)
+            hover: ui.Color.srgb(68, 62, 58, 1.0)
+            tray_bg: ui.Color.srgb(32, 32, 32, 1.0)
+            input_bg: ui.Color.srgb(25, 27, 28, 1.0)
+            selected_from: acc.with_alpha(0.26)
+            selected_to: acc.with_alpha(0.18)
+            cursor_bg: acc.with_alpha(0.16)
+            cursor_bg_unfocused: acc.with_alpha(0.08)
+            landing_bg: acc.with_alpha(0.26)
+            border: ui.Color.srgb(80, 73, 69, 1.0)
+            border_subtle: ui.Color.srgb(60, 56, 54, 1.0)
+            border_glow: acc.with_alpha(0.84)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.18)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(184, 187, 38, 1.0)
+            add_bg: ui.Color.srgb(48, 52, 32, 1.0)
+            add_word_bg: ui.Color.srgb(86, 92, 38, 1.0)
+            del_fg: ui.Color.srgb(251, 73, 52, 1.0)
+            del_bg: ui.Color.srgb(64, 34, 32, 1.0)
+            del_word_bg: ui.Color.srgb(122, 46, 38, 1.0)
+            warn: ui.Color.srgb(250, 189, 47, 1.0)
+            warn_bg: ui.Color.srgb(68, 54, 24, 1.0)
+            danger: ui.Color.srgb(251, 73, 52, 1.0)
+            danger_bg: ui.Color.srgb(72, 34, 30, 1.0)
+            info: ui.Color.srgb(131, 165, 152, 1.0)
+            info_bg: ui.Color.srgb(42, 54, 52, 1.0)
+            syn_keyword: ui.Color.srgb(251, 73, 52, 1.0)
+            syn_string: ui.Color.srgb(184, 187, 38, 1.0)
+            syn_comment: ui.Color.srgb(146, 131, 116, 1.0)
+            syn_number: ui.Color.srgb(211, 134, 155, 1.0)
+            syn_type: ui.Color.srgb(250, 189, 47, 1.0)
+            syn_func: ui.Color.srgb(142, 192, 124, 1.0)
+            syn_prop: ui.Color.srgb(131, 165, 152, 1.0)
+            syn_op: ui.Color.srgb(254, 128, 25, 1.0)
+            text: ui.Color.srgb(235, 219, 178, 1.0)
+            text_secondary: ui.Color.srgb(213, 196, 161, 1.0)
+            muted: ui.Color.srgb(168, 153, 132, 1.0)
+            gutter_fg: ui.Color.srgb(146, 131, 116, 1.0)
+            hunk_bg: ui.Color.srgb(56, 52, 50, 1.0)
+            hunk_border: ui.Color.srgb(80, 73, 69, 1.0)
+            gap_bg: ui.Color.srgb(44, 42, 40, 1.0)
+            comment_bg: ui.Color.srgb(50, 48, 47, 1.0)
+            comment_border: acc.with_alpha(0.50)
+            backdrop: ui.Color.srgb(16, 16, 16, 0.72)
+            find_bg: ui.Color.srgb(250, 189, 47, 0.28)
+            find_active_bg: acc.with_alpha(0.48)
+        }
+        .Dracula => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: false
+            bg_top: ui.Color.srgb(33, 34, 44, 1.0)
+            bg_bot: ui.Color.srgb(33, 34, 44, 1.0)
+            glass_surface: ui.Color.srgb(40, 42, 54, 1.0)
+            glass_active: ui.Color.srgb(45, 48, 62, 1.0)
+            glass_bar: ui.Color.srgb(33, 34, 44, 1.0)
+            glass_pill: ui.Color.srgb(68, 71, 90, 1.0)
+            glass_modal: ui.Color.srgb(40, 42, 54, 1.0)
+            card_header_bg: ui.Color.srgb(52, 55, 70, 1.0)
+            hover: ui.Color.srgb(68, 71, 90, 1.0)
+            tray_bg: ui.Color.srgb(33, 34, 44, 1.0)
+            input_bg: ui.Color.srgb(25, 26, 34, 1.0)
+            selected_from: acc.with_alpha(0.28)
+            selected_to: acc.with_alpha(0.20)
+            cursor_bg: acc.with_alpha(0.18)
+            cursor_bg_unfocused: acc.with_alpha(0.08)
+            landing_bg: acc.with_alpha(0.28)
+            border: ui.Color.srgb(68, 71, 90, 1.0)
+            border_subtle: ui.Color.srgb(52, 55, 72, 1.0)
+            border_glow: ui.Color.srgb(189, 147, 249, 0.88)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.20)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(80, 250, 123, 1.0)
+            add_bg: ui.Color.srgb(32, 62, 48, 1.0)
+            add_word_bg: ui.Color.srgb(48, 114, 74, 1.0)
+            del_fg: ui.Color.srgb(255, 85, 85, 1.0)
+            del_bg: ui.Color.srgb(68, 34, 44, 1.0)
+            del_word_bg: ui.Color.srgb(128, 48, 60, 1.0)
+            warn: ui.Color.srgb(241, 250, 140, 1.0)
+            warn_bg: ui.Color.srgb(68, 68, 44, 1.0)
+            danger: ui.Color.srgb(255, 85, 85, 1.0)
+            danger_bg: ui.Color.srgb(74, 34, 44, 1.0)
+            info: ui.Color.srgb(139, 233, 253, 1.0)
+            info_bg: ui.Color.srgb(38, 62, 76, 1.0)
+            syn_keyword: ui.Color.srgb(255, 121, 198, 1.0)
+            syn_string: ui.Color.srgb(241, 250, 140, 1.0)
+            syn_comment: ui.Color.srgb(98, 114, 164, 1.0)
+            syn_number: ui.Color.srgb(189, 147, 249, 1.0)
+            syn_type: ui.Color.srgb(139, 233, 253, 1.0)
+            syn_func: ui.Color.srgb(80, 250, 123, 1.0)
+            syn_prop: ui.Color.srgb(255, 184, 108, 1.0)
+            syn_op: ui.Color.srgb(255, 121, 198, 1.0)
+            text: ui.Color.srgb(248, 248, 242, 1.0)
+            text_secondary: ui.Color.srgb(206, 210, 226, 1.0)
+            muted: ui.Color.srgb(136, 146, 184, 1.0)
+            gutter_fg: ui.Color.srgb(98, 114, 164, 1.0)
+            hunk_bg: ui.Color.srgb(52, 55, 74, 1.0)
+            hunk_border: ui.Color.srgb(76, 80, 104, 1.0)
+            gap_bg: ui.Color.srgb(36, 38, 50, 1.0)
+            comment_bg: ui.Color.srgb(48, 50, 66, 1.0)
+            comment_border: ui.Color.srgb(189, 147, 249, 0.55)
+            backdrop: ui.Color.srgb(16, 17, 24, 0.72)
+            find_bg: ui.Color.srgb(241, 250, 140, 0.26)
+            find_active_bg: acc.with_alpha(0.50)
+        }
+        .SolarizedDark => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: false
+            bg_top: ui.Color.srgb(0, 43, 54, 1.0)
+            bg_bot: ui.Color.srgb(0, 43, 54, 1.0)
+            glass_surface: ui.Color.srgb(7, 54, 66, 1.0)
+            glass_active: ui.Color.srgb(10, 62, 76, 1.0)
+            glass_bar: ui.Color.srgb(4, 48, 60, 1.0)
+            glass_pill: ui.Color.srgb(14, 70, 84, 1.0)
+            glass_modal: ui.Color.srgb(7, 54, 66, 1.0)
+            card_header_bg: ui.Color.srgb(12, 64, 78, 1.0)
+            hover: ui.Color.srgb(18, 76, 92, 1.0)
+            tray_bg: ui.Color.srgb(0, 43, 54, 1.0)
+            input_bg: ui.Color.srgb(0, 35, 44, 1.0)
+            selected_from: ui.Color.srgb(42, 161, 152, 0.28)
+            selected_to: ui.Color.srgb(38, 139, 210, 0.18)
+            cursor_bg: ui.Color.srgb(42, 161, 152, 0.18)
+            cursor_bg_unfocused: ui.Color.srgb(42, 161, 152, 0.08)
+            landing_bg: ui.Color.srgb(42, 161, 152, 0.30)
+            border: ui.Color.srgb(24, 86, 102, 1.0)
+            border_subtle: ui.Color.srgb(14, 68, 82, 1.0)
+            border_glow: ui.Color.srgb(42, 161, 152, 0.90)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.20)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(133, 153, 0, 1.0)
+            add_bg: ui.Color.srgb(18, 66, 56, 1.0)
+            add_word_bg: ui.Color.srgb(48, 102, 42, 1.0)
+            del_fg: ui.Color.srgb(220, 50, 47, 1.0)
+            del_bg: ui.Color.srgb(58, 38, 48, 1.0)
+            del_word_bg: ui.Color.srgb(118, 44, 46, 1.0)
+            warn: ui.Color.srgb(181, 137, 0, 1.0)
+            warn_bg: ui.Color.srgb(52, 62, 42, 1.0)
+            danger: ui.Color.srgb(220, 50, 47, 1.0)
+            danger_bg: ui.Color.srgb(64, 38, 48, 1.0)
+            info: ui.Color.srgb(42, 161, 152, 1.0)
+            info_bg: ui.Color.srgb(10, 74, 84, 1.0)
+            syn_keyword: ui.Color.srgb(133, 153, 0, 1.0)
+            syn_string: ui.Color.srgb(42, 161, 152, 1.0)
+            syn_comment: ui.Color.srgb(88, 110, 117, 1.0)
+            syn_number: ui.Color.srgb(211, 54, 130, 1.0)
+            syn_type: ui.Color.srgb(181, 137, 0, 1.0)
+            syn_func: ui.Color.srgb(38, 139, 210, 1.0)
+            syn_prop: ui.Color.srgb(108, 113, 196, 1.0)
+            syn_op: ui.Color.srgb(203, 75, 22, 1.0)
+            text: ui.Color.srgb(238, 232, 213, 1.0)
+            text_secondary: ui.Color.srgb(147, 161, 161, 1.0)
+            muted: ui.Color.srgb(101, 123, 131, 1.0)
+            gutter_fg: ui.Color.srgb(88, 110, 117, 1.0)
+            hunk_bg: ui.Color.srgb(12, 68, 82, 1.0)
+            hunk_border: ui.Color.srgb(28, 92, 108, 1.0)
+            gap_bg: ui.Color.srgb(4, 48, 60, 1.0)
+            comment_bg: ui.Color.srgb(10, 62, 76, 1.0)
+            comment_border: ui.Color.srgb(42, 161, 152, 0.60)
+            backdrop: ui.Color.srgb(0, 20, 26, 0.74)
+            find_bg: ui.Color.srgb(181, 137, 0, 0.30)
+            find_active_bg: ui.Color.srgb(42, 161, 152, 0.48)
+        }
+
+        // =====================================================================
+        // 5 Original Non-Glass Light (Matte) Themes (is_glass: false)
+        // =====================================================================
+        .GlintLight => GuiPalette {
+            kit_theme: .Light
+            is_light: true
+            is_glass: false
+            bg_top: ui.Color.srgb(241, 241, 238, 1.0)
+            bg_bot: ui.Color.srgb(241, 241, 238, 1.0)
+            glass_surface: ui.Color.srgb(250, 250, 248, 1.0)
+            glass_active: ui.Color.srgb(255, 255, 253, 1.0)
+            glass_bar: ui.Color.srgb(246, 246, 243, 1.0)
+            glass_pill: ui.Color.srgb(236, 236, 231, 1.0)
+            glass_modal: ui.Color.srgb(252, 252, 250, 1.0)
+            card_header_bg: ui.Color.srgb(242, 242, 238, 1.0)
+            hover: ui.Color.srgb(232, 232, 226, 1.0)
+            tray_bg: ui.Color.srgb(236, 236, 232, 1.0)
+            input_bg: ui.Color.srgb(255, 255, 255, 1.0)
+            selected_from: acc.with_alpha(0.18)
+            selected_to: acc.with_alpha(0.12)
+            cursor_bg: acc.with_alpha(0.10)
+            cursor_bg_unfocused: acc.with_alpha(0.05)
+            landing_bg: acc.with_alpha(0.20)
+            border: ui.Color.srgb(206, 206, 200, 1.0)
+            border_subtle: ui.Color.srgb(224, 224, 218, 1.0)
+            border_glow: acc.with_alpha(0.84)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.13)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(46, 122, 88, 1.0)
+            add_bg: ui.Color.srgb(226, 244, 234, 1.0)
+            add_word_bg: ui.Color.srgb(174, 224, 196, 1.0)
+            del_fg: ui.Color.srgb(196, 71, 47, 1.0)
+            del_bg: ui.Color.srgb(250, 228, 224, 1.0)
+            del_word_bg: ui.Color.srgb(242, 184, 174, 1.0)
+            warn: ui.Color.srgb(168, 92, 14, 1.0)
+            warn_bg: ui.Color.srgb(250, 236, 204, 1.0)
+            danger: ui.Color.srgb(196, 52, 47, 1.0)
+            danger_bg: ui.Color.srgb(252, 222, 220, 1.0)
+            info: ui.Color.srgb(24, 114, 184, 1.0)
+            info_bg: ui.Color.srgb(220, 236, 250, 1.0)
+            syn_keyword: ui.Color.srgb(116, 58, 210, 1.0)
+            syn_string: ui.Color.srgb(42, 118, 78, 1.0)
+            syn_comment: ui.Color.srgb(122, 122, 130, 1.0)
+            syn_number: ui.Color.srgb(186, 68, 22, 1.0)
+            syn_type: ui.Color.srgb(150, 94, 14, 1.0)
+            syn_func: ui.Color.srgb(32, 82, 198, 1.0)
+            syn_prop: ui.Color.srgb(16, 116, 168, 1.0)
+            syn_op: ui.Color.srgb(30, 108, 132, 1.0)
+            text: ui.Color.srgb(28, 28, 32, 1.0)
+            text_secondary: ui.Color.srgb(74, 74, 82, 1.0)
+            muted: ui.Color.srgb(114, 114, 124, 1.0)
+            gutter_fg: ui.Color.srgb(138, 138, 148, 1.0)
+            hunk_bg: ui.Color.srgb(236, 238, 242, 1.0)
+            hunk_border: ui.Color.srgb(206, 208, 214, 1.0)
+            gap_bg: ui.Color.srgb(244, 244, 240, 1.0)
+            comment_bg: ui.Color.srgb(255, 255, 253, 1.0)
+            comment_border: acc.with_alpha(0.45)
+            backdrop: ui.Color.srgb(20, 20, 24, 0.34)
+            find_bg: ui.Color.srgb(242, 184, 54, 0.36)
+            find_active_bg: acc.with_alpha(0.32)
+        }
+        .HighContrastLight => GuiPalette {
+            kit_theme: .Light
+            is_light: true
+            is_glass: false
+            bg_top: ui.Color.srgb(244, 244, 246, 1.0)
+            bg_bot: ui.Color.srgb(244, 244, 246, 1.0)
+            glass_surface: ui.Color.srgb(255, 255, 255, 1.0)
+            glass_active: ui.Color.srgb(255, 255, 255, 1.0)
+            glass_bar: ui.Color.srgb(255, 255, 255, 1.0)
+            glass_pill: ui.Color.srgb(238, 238, 242, 1.0)
+            glass_modal: ui.Color.srgb(255, 255, 255, 1.0)
+            card_header_bg: ui.Color.srgb(244, 244, 248, 1.0)
+            hover: ui.Color.srgb(226, 228, 236, 1.0)
+            tray_bg: ui.Color.srgb(240, 240, 244, 1.0)
+            input_bg: ui.Color.srgb(255, 255, 255, 1.0)
+            selected_from: acc.with_alpha(0.26)
+            selected_to: acc.with_alpha(0.18)
+            cursor_bg: acc.with_alpha(0.16)
+            cursor_bg_unfocused: acc.with_alpha(0.08)
+            landing_bg: acc.with_alpha(0.28)
+            border: ui.Color.srgb(17, 17, 17, 0.58)
+            border_subtle: ui.Color.srgb(17, 17, 17, 0.32)
+            border_glow: ui.Color.srgb(17, 17, 17, 0.96)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.18)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(0, 108, 42, 1.0)
+            add_bg: ui.Color.srgb(210, 248, 222, 1.0)
+            add_word_bg: ui.Color.srgb(136, 228, 168, 1.0)
+            del_fg: ui.Color.srgb(176, 12, 32, 1.0)
+            del_bg: ui.Color.srgb(255, 214, 220, 1.0)
+            del_word_bg: ui.Color.srgb(252, 152, 166, 1.0)
+            warn: ui.Color.srgb(148, 72, 0, 1.0)
+            warn_bg: ui.Color.srgb(255, 232, 176, 1.0)
+            danger: ui.Color.srgb(176, 12, 32, 1.0)
+            danger_bg: ui.Color.srgb(255, 208, 214, 1.0)
+            info: ui.Color.srgb(0, 88, 172, 1.0)
+            info_bg: ui.Color.srgb(206, 232, 255, 1.0)
+            syn_keyword: ui.Color.srgb(102, 24, 198, 1.0)
+            syn_string: ui.Color.srgb(0, 104, 40, 1.0)
+            syn_comment: ui.Color.srgb(76, 82, 96, 1.0)
+            syn_number: ui.Color.srgb(166, 46, 0, 1.0)
+            syn_type: ui.Color.srgb(130, 68, 0, 1.0)
+            syn_func: ui.Color.srgb(10, 62, 190, 1.0)
+            syn_prop: ui.Color.srgb(0, 96, 156, 1.0)
+            syn_op: ui.Color.srgb(17, 17, 17, 1.0)
+            text: ui.Color.srgb(17, 17, 17, 1.0)
+            text_secondary: ui.Color.srgb(38, 38, 44, 1.0)
+            muted: ui.Color.srgb(72, 72, 82, 1.0)
+            gutter_fg: ui.Color.srgb(76, 76, 86, 1.0)
+            hunk_bg: ui.Color.srgb(234, 238, 248, 1.0)
+            hunk_border: ui.Color.srgb(17, 17, 17, 0.52)
+            gap_bg: ui.Color.srgb(242, 242, 246, 1.0)
+            comment_bg: ui.Color.srgb(255, 255, 255, 1.0)
+            comment_border: ui.Color.srgb(17, 17, 17, 0.65)
+            backdrop: ui.Color.srgb(0, 0, 0, 0.44)
+            find_bg: ui.Color.srgb(255, 206, 48, 0.48)
+            find_active_bg: acc.with_alpha(0.42)
+        }
+        .ColorblindLight => GuiPalette {
+            // Okabe-Ito colorblind-safe light palette: #0072b2 additions, #d55e00 deletions
+            kit_theme: .Light
+            is_light: true
+            is_glass: false
+            bg_top: ui.Color.srgb(238, 242, 247, 1.0)
+            bg_bot: ui.Color.srgb(238, 242, 247, 1.0)
+            glass_surface: ui.Color.srgb(250, 251, 253, 1.0)
+            glass_active: ui.Color.srgb(255, 255, 255, 1.0)
+            glass_bar: ui.Color.srgb(245, 248, 252, 1.0)
+            glass_pill: ui.Color.srgb(230, 236, 244, 1.0)
+            glass_modal: ui.Color.srgb(252, 253, 255, 1.0)
+            card_header_bg: ui.Color.srgb(238, 243, 250, 1.0)
+            hover: ui.Color.srgb(224, 232, 244, 1.0)
+            tray_bg: ui.Color.srgb(232, 238, 246, 1.0)
+            input_bg: ui.Color.srgb(255, 255, 255, 1.0)
+            selected_from: ui.Color.srgb(0, 114, 178, 0.18)
+            selected_to: ui.Color.srgb(86, 180, 233, 0.14)
+            cursor_bg: ui.Color.srgb(0, 114, 178, 0.11)
+            cursor_bg_unfocused: ui.Color.srgb(0, 114, 178, 0.05)
+            landing_bg: ui.Color.srgb(0, 114, 178, 0.22)
+            border: ui.Color.srgb(190, 200, 216, 1.0)
+            border_subtle: ui.Color.srgb(214, 222, 234, 1.0)
+            border_glow: ui.Color.srgb(0, 114, 178, 0.88)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.14)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(0, 114, 178, 1.0)
+            add_bg: ui.Color.srgb(216, 238, 252, 1.0)
+            add_word_bg: ui.Color.srgb(156, 212, 244, 1.0)
+            del_fg: ui.Color.srgb(213, 94, 0, 1.0)
+            del_bg: ui.Color.srgb(254, 232, 212, 1.0)
+            del_word_bg: ui.Color.srgb(248, 190, 142, 1.0)
+            warn: ui.Color.srgb(176, 122, 0, 1.0)
+            warn_bg: ui.Color.srgb(254, 242, 202, 1.0)
+            danger: ui.Color.srgb(213, 94, 0, 1.0)
+            danger_bg: ui.Color.srgb(254, 224, 204, 1.0)
+            info: ui.Color.srgb(0, 114, 178, 1.0)
+            info_bg: ui.Color.srgb(214, 236, 252, 1.0)
+            syn_keyword: ui.Color.srgb(164, 72, 126, 1.0)
+            syn_string: ui.Color.srgb(0, 114, 178, 1.0)
+            syn_comment: ui.Color.srgb(104, 116, 134, 1.0)
+            syn_number: ui.Color.srgb(213, 94, 0, 1.0)
+            syn_type: ui.Color.srgb(152, 102, 0, 1.0)
+            syn_func: ui.Color.srgb(0, 92, 148, 1.0)
+            syn_prop: ui.Color.srgb(24, 124, 178, 1.0)
+            syn_op: ui.Color.srgb(52, 74, 102, 1.0)
+            text: ui.Color.srgb(22, 28, 38, 1.0)
+            text_secondary: ui.Color.srgb(64, 76, 94, 1.0)
+            muted: ui.Color.srgb(104, 116, 136, 1.0)
+            gutter_fg: ui.Color.srgb(126, 138, 158, 1.0)
+            hunk_bg: ui.Color.srgb(230, 238, 248, 1.0)
+            hunk_border: ui.Color.srgb(188, 202, 222, 1.0)
+            gap_bg: ui.Color.srgb(238, 242, 248, 1.0)
+            comment_bg: ui.Color.srgb(255, 255, 255, 1.0)
+            comment_border: ui.Color.srgb(0, 114, 178, 0.50)
+            backdrop: ui.Color.srgb(16, 24, 38, 0.36)
+            find_bg: ui.Color.srgb(230, 159, 0, 0.34)
+            find_active_bg: ui.Color.srgb(0, 114, 178, 0.34)
+        }
+        .CatppuccinLatte => GuiPalette {
+            kit_theme: .Light
+            is_light: true
+            is_glass: false
+            bg_top: ui.Color.srgb(230, 233, 239, 1.0)
+            bg_bot: ui.Color.srgb(230, 233, 239, 1.0)
+            glass_surface: ui.Color.srgb(239, 241, 245, 1.0)
+            glass_active: ui.Color.srgb(245, 247, 250, 1.0)
+            glass_bar: ui.Color.srgb(230, 233, 239, 1.0)
+            glass_pill: ui.Color.srgb(204, 208, 218, 1.0)
+            glass_modal: ui.Color.srgb(239, 241, 245, 1.0)
+            card_header_bg: ui.Color.srgb(220, 224, 232, 1.0)
+            hover: ui.Color.srgb(204, 208, 218, 1.0)
+            tray_bg: ui.Color.srgb(220, 224, 232, 1.0)
+            input_bg: ui.Color.srgb(248, 249, 252, 1.0)
+            selected_from: acc.with_alpha(0.20)
+            selected_to: acc.with_alpha(0.12)
+            cursor_bg: acc.with_alpha(0.11)
+            cursor_bg_unfocused: acc.with_alpha(0.05)
+            landing_bg: acc.with_alpha(0.20)
+            border: ui.Color.srgb(188, 192, 204, 1.0)
+            border_subtle: ui.Color.srgb(204, 208, 218, 1.0)
+            border_glow: acc.with_alpha(0.84)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.14)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(64, 160, 43, 1.0)
+            add_bg: ui.Color.srgb(214, 238, 214, 1.0)
+            add_word_bg: ui.Color.srgb(166, 220, 164, 1.0)
+            del_fg: ui.Color.srgb(210, 15, 57, 1.0)
+            del_bg: ui.Color.srgb(246, 216, 224, 1.0)
+            del_word_bg: ui.Color.srgb(238, 168, 186, 1.0)
+            warn: ui.Color.srgb(223, 142, 29, 1.0)
+            warn_bg: ui.Color.srgb(248, 232, 204, 1.0)
+            danger: ui.Color.srgb(210, 15, 57, 1.0)
+            danger_bg: ui.Color.srgb(248, 212, 222, 1.0)
+            info: ui.Color.srgb(4, 165, 229, 1.0)
+            info_bg: ui.Color.srgb(210, 236, 248, 1.0)
+            syn_keyword: ui.Color.srgb(136, 57, 239, 1.0)
+            syn_string: ui.Color.srgb(64, 160, 43, 1.0)
+            syn_comment: ui.Color.srgb(140, 143, 161, 1.0)
+            syn_number: ui.Color.srgb(254, 100, 11, 1.0)
+            syn_type: ui.Color.srgb(223, 142, 29, 1.0)
+            syn_func: ui.Color.srgb(30, 102, 245, 1.0)
+            syn_prop: ui.Color.srgb(23, 146, 153, 1.0)
+            syn_op: ui.Color.srgb(4, 165, 229, 1.0)
+            text: ui.Color.srgb(76, 79, 105, 1.0)
+            text_secondary: ui.Color.srgb(92, 95, 119, 1.0)
+            muted: ui.Color.srgb(124, 127, 147, 1.0)
+            gutter_fg: ui.Color.srgb(140, 143, 161, 1.0)
+            hunk_bg: ui.Color.srgb(220, 224, 232, 1.0)
+            hunk_border: ui.Color.srgb(188, 192, 204, 1.0)
+            gap_bg: ui.Color.srgb(228, 231, 238, 1.0)
+            comment_bg: ui.Color.srgb(246, 247, 250, 1.0)
+            comment_border: acc.with_alpha(0.45)
+            backdrop: ui.Color.srgb(28, 30, 44, 0.34)
+            find_bg: ui.Color.srgb(223, 142, 29, 0.32)
+            find_active_bg: acc.with_alpha(0.32)
+        }
+        .CrystalDark => GuiPalette {
+            kit_theme: .Dark
+            is_light: false
+            is_glass: true
+            is_crystal: true
+            bg_top: ui.Color.srgb(12, 16, 28, 0.72)
+            bg_bot: ui.Color.srgb(8, 12, 22, 0.80)
+            glass_surface: ui.Color.srgb(24, 32, 52, 0.56)
+            glass_active: ui.Color.srgb(30, 40, 66, 0.66)
+            glass_bar: ui.Color.srgb(20, 26, 44, 0.64)
+            glass_pill: ui.Color.srgb(38, 48, 76, 0.60)
+            glass_modal: ui.Color.srgb(20, 26, 44, 0.94)
+            card_header_bg: ui.Color.srgb(34, 44, 70, 0.54)
+            hover: ui.Color.srgb(255, 255, 255, 0.10)
+            tray_bg: ui.Color.srgb(16, 22, 38, 0.58)
+            input_bg: ui.Color.srgb(12, 16, 28, 0.74)
+            selected_from: acc.with_alpha(0.32)
+            selected_to: acc_alt.with_alpha(0.18)
+            cursor_bg: acc.with_alpha(0.18)
+            cursor_bg_unfocused: acc.with_alpha(0.08)
+            landing_bg: acc.with_alpha(0.30)
+            border: ui.Color.srgb(218, 232, 255, 0.24)
+            border_subtle: ui.Color.srgb(218, 232, 255, 0.12)
+            border_glow: acc.mix_srgb(ui.Color.srgb(255, 255, 255, 1.0), 0.34).with_alpha(0.84)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.22)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(96, 232, 152, 1.0)
+            add_bg: ui.Color.srgb(22, 68, 46, 0.42)
+            add_word_bg: ui.Color.srgb(42, 138, 86, 0.56)
+            del_fg: ui.Color.srgb(255, 118, 128, 1.0)
+            del_bg: ui.Color.srgb(84, 24, 34, 0.44)
+            del_word_bg: ui.Color.srgb(168, 44, 60, 0.58)
+            warn: ui.Color.srgb(252, 200, 74, 1.0)
+            warn_bg: ui.Color.srgb(82, 58, 18, 0.48)
+            danger: ui.Color.srgb(255, 102, 118, 1.0)
+            danger_bg: ui.Color.srgb(94, 24, 36, 0.52)
+            info: ui.Color.srgb(112, 198, 255, 1.0)
+            info_bg: ui.Color.srgb(26, 62, 102, 0.48)
+            syn_keyword: ui.Color.srgb(208, 166, 255, 1.0)
+            syn_string: ui.Color.srgb(138, 232, 164, 1.0)
+            syn_comment: ui.Color.srgb(138, 154, 184, 1.0)
+            syn_number: ui.Color.srgb(255, 180, 122, 1.0)
+            syn_type: ui.Color.srgb(255, 218, 130, 1.0)
+            syn_func: ui.Color.srgb(132, 196, 255, 1.0)
+            syn_prop: ui.Color.srgb(122, 224, 246, 1.0)
+            syn_op: ui.Color.srgb(196, 214, 242, 1.0)
+            text: ui.Color.srgb(246, 250, 255, 1.0)
+            text_secondary: ui.Color.srgb(204, 214, 234, 1.0)
+            muted: ui.Color.srgb(144, 158, 186, 1.0)
+            gutter_fg: ui.Color.srgb(126, 140, 168, 1.0)
+            hunk_bg: ui.Color.srgb(32, 42, 68, 0.56)
+            hunk_border: ui.Color.srgb(218, 232, 255, 0.22)
+            gap_bg: ui.Color.srgb(24, 32, 54, 0.46)
+            comment_bg: ui.Color.srgb(24, 32, 54, 0.78)
+            comment_border: acc.mix_srgb(ui.Color.srgb(255, 255, 255, 1.0), 0.25).with_alpha(0.54)
+            backdrop: ui.Color.srgb(6, 10, 20, 0.68)
+            find_bg: ui.Color.srgb(250, 198, 62, 0.34)
+            find_active_bg: acc.with_alpha(0.50)
+        }
+        .CrystalLight => GuiPalette {
+            kit_theme: .Light
+            is_light: true
+            is_glass: true
+            is_crystal: true
+            bg_top: ui.Color.srgb(234, 242, 254, 0.78)
+            bg_bot: ui.Color.srgb(226, 236, 252, 0.84)
+            glass_surface: ui.Color.srgb(255, 255, 255, 0.62)
+            glass_active: ui.Color.srgb(255, 255, 255, 0.78)
+            glass_bar: ui.Color.srgb(250, 252, 255, 0.70)
+            glass_pill: ui.Color.srgb(255, 255, 255, 0.68)
+            glass_modal: ui.Color.srgb(252, 254, 255, 0.96)
+            card_header_bg: ui.Color.srgb(244, 248, 255, 0.66)
+            hover: ui.Color.srgb(28, 42, 74, 0.07)
+            tray_bg: ui.Color.srgb(232, 240, 252, 0.66)
+            input_bg: ui.Color.srgb(255, 255, 255, 0.86)
+            selected_from: acc.with_alpha(0.20)
+            selected_to: acc_alt.with_alpha(0.11)
+            cursor_bg: acc.with_alpha(0.14)
+            cursor_bg_unfocused: acc.with_alpha(0.06)
+            landing_bg: acc.with_alpha(0.22)
+            border: ui.Color.srgb(255, 255, 255, 0.84)
+            border_subtle: ui.Color.srgb(120, 142, 184, 0.24)
+            border_glow: acc.with_alpha(0.76)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.16)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(14, 128, 66, 1.0)
+            add_bg: ui.Color.srgb(208, 246, 222, 0.66)
+            add_word_bg: ui.Color.srgb(154, 232, 184, 0.80)
+            del_fg: ui.Color.srgb(198, 36, 56, 1.0)
+            del_bg: ui.Color.srgb(254, 218, 224, 0.68)
+            del_word_bg: ui.Color.srgb(250, 174, 186, 0.82)
+            warn: ui.Color.srgb(184, 108, 8, 1.0)
+            warn_bg: ui.Color.srgb(254, 238, 198, 0.78)
+            danger: ui.Color.srgb(206, 36, 56, 1.0)
+            danger_bg: ui.Color.srgb(254, 218, 224, 0.80)
+            info: ui.Color.srgb(22, 108, 210, 1.0)
+            info_bg: ui.Color.srgb(216, 234, 254, 0.80)
+            syn_keyword: ui.Color.srgb(120, 48, 216, 1.0)
+            syn_string: ui.Color.srgb(18, 120, 62, 1.0)
+            syn_comment: ui.Color.srgb(112, 126, 152, 1.0)
+            syn_number: ui.Color.srgb(196, 68, 16, 1.0)
+            syn_type: ui.Color.srgb(160, 96, 10, 1.0)
+            syn_func: ui.Color.srgb(28, 78, 212, 1.0)
+            syn_prop: ui.Color.srgb(12, 120, 174, 1.0)
+            syn_op: ui.Color.srgb(20, 108, 142, 1.0)
+            text: ui.Color.srgb(20, 28, 44, 1.0)
+            text_secondary: ui.Color.srgb(60, 72, 98, 1.0)
+            muted: ui.Color.srgb(104, 118, 146, 1.0)
+            gutter_fg: ui.Color.srgb(132, 144, 168, 1.0)
+            hunk_bg: ui.Color.srgb(236, 244, 254, 0.74)
+            hunk_border: ui.Color.srgb(142, 162, 202, 0.42)
+            gap_bg: ui.Color.srgb(242, 248, 255, 0.72)
+            comment_bg: ui.Color.srgb(255, 255, 255, 0.88)
+            comment_border: acc.with_alpha(0.48)
+            backdrop: ui.Color.srgb(18, 26, 44, 0.30)
+            find_bg: ui.Color.srgb(246, 184, 38, 0.38)
+            find_active_bg: acc.with_alpha(0.38)
+        }
+        .SolarizedLight => GuiPalette {
+            kit_theme: .Light
+            is_light: true
+            is_glass: false
+            bg_top: ui.Color.srgb(238, 232, 213, 1.0)
+            bg_bot: ui.Color.srgb(238, 232, 213, 1.0)
+            glass_surface: ui.Color.srgb(253, 246, 227, 1.0)
+            glass_active: ui.Color.srgb(255, 250, 236, 1.0)
+            glass_bar: ui.Color.srgb(246, 239, 220, 1.0)
+            glass_pill: ui.Color.srgb(232, 225, 204, 1.0)
+            glass_modal: ui.Color.srgb(253, 246, 227, 1.0)
+            card_header_bg: ui.Color.srgb(238, 232, 213, 1.0)
+            hover: ui.Color.srgb(228, 220, 198, 1.0)
+            tray_bg: ui.Color.srgb(238, 232, 213, 1.0)
+            input_bg: ui.Color.srgb(255, 251, 240, 1.0)
+            selected_from: ui.Color.srgb(42, 161, 152, 0.22)
+            selected_to: ui.Color.srgb(38, 139, 210, 0.14)
+            cursor_bg: ui.Color.srgb(42, 161, 152, 0.12)
+            cursor_bg_unfocused: ui.Color.srgb(42, 161, 152, 0.06)
+            landing_bg: ui.Color.srgb(42, 161, 152, 0.22)
+            border: ui.Color.srgb(208, 200, 178, 1.0)
+            border_subtle: ui.Color.srgb(224, 216, 196, 1.0)
+            border_glow: ui.Color.srgb(42, 161, 152, 0.88)
+            accent: acc
+            accent_alt: acc_alt
+            accent_soft: acc.with_alpha(0.14)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            add_fg: ui.Color.srgb(106, 128, 0, 1.0)
+            add_bg: ui.Color.srgb(234, 242, 206, 1.0)
+            add_word_bg: ui.Color.srgb(202, 222, 148, 1.0)
+            del_fg: ui.Color.srgb(220, 50, 47, 1.0)
+            del_bg: ui.Color.srgb(250, 224, 216, 1.0)
+            del_word_bg: ui.Color.srgb(244, 180, 168, 1.0)
+            warn: ui.Color.srgb(181, 137, 0, 1.0)
+            warn_bg: ui.Color.srgb(248, 234, 192, 1.0)
+            danger: ui.Color.srgb(220, 50, 47, 1.0)
+            danger_bg: ui.Color.srgb(250, 218, 212, 1.0)
+            info: ui.Color.srgb(38, 139, 210, 1.0)
+            info_bg: ui.Color.srgb(220, 236, 244, 1.0)
+            syn_keyword: ui.Color.srgb(133, 153, 0, 1.0)
+            syn_string: ui.Color.srgb(42, 161, 152, 1.0)
+            syn_comment: ui.Color.srgb(147, 161, 161, 1.0)
+            syn_number: ui.Color.srgb(211, 54, 130, 1.0)
+            syn_type: ui.Color.srgb(181, 137, 0, 1.0)
+            syn_func: ui.Color.srgb(38, 139, 210, 1.0)
+            syn_prop: ui.Color.srgb(108, 113, 196, 1.0)
+            syn_op: ui.Color.srgb(203, 75, 22, 1.0)
+            text: ui.Color.srgb(88, 110, 117, 1.0)
+            text_secondary: ui.Color.srgb(101, 123, 131, 1.0)
+            muted: ui.Color.srgb(131, 148, 150, 1.0)
+            gutter_fg: ui.Color.srgb(147, 161, 161, 1.0)
+            hunk_bg: ui.Color.srgb(238, 232, 213, 1.0)
+            hunk_border: ui.Color.srgb(206, 198, 176, 1.0)
+            gap_bg: ui.Color.srgb(244, 238, 220, 1.0)
+            comment_bg: ui.Color.srgb(255, 250, 236, 1.0)
+            comment_border: ui.Color.srgb(42, 161, 152, 0.50)
+            backdrop: ui.Color.srgb(28, 34, 36, 0.34)
+            find_bg: ui.Color.srgb(181, 137, 0, 0.32)
+            find_active_bg: ui.Color.srgb(42, 161, 152, 0.34)
+        }
+    }
+}
+
+/// Returns `(bg, panel, add_fg, del_fg)` preview swatches for the Theme Picker.
+pub fn theme_swatch_colors(mode: glintdiff.model.ThemeMode) -> (ui.Color, ui.Color, ui.Color, ui.Color) {
+    let p = resolve_palette(mode, .Indigo)
+    (p.bg_top, p.glass_surface, p.add_fg, p.del_fg)
+}
+
+pub fn tone_color(p: GuiPalette, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Keyword => p.syn_keyword
+        .StringLit => p.syn_string
+        .Comment => p.syn_comment
+        .Number | .Constant => p.syn_number
+        .Type => p.syn_type
+        .Function => p.syn_func
+        .Property | .Parameter => p.syn_prop
+        .Operator | .Punctuation => p.syn_op
+        .Addition => p.add_fg
+        .Deletion => p.del_fg
+        .Info => p.info
+        .Plain | .Space | .Variable => p.text
+    }
+}
+
+pub fn derived_status_color(p: GuiPalette, st: glintdiff.model.DerivedStatus) -> ui.Color {
+    match st {
+        .Reviewed => p.add_fg
+        .Stale => p.warn
+        .Flagged => p.danger
+        .Question => p.info
+        .Unreviewed => p.muted
+    }
+}
+
+pub fn change_kind_color(p: GuiPalette, k: glintdiff.model.FileChangeKind) -> ui.Color {
+    match k {
+        .Added | .Untracked => p.add_fg
+        .Deleted => p.del_fg
+        .Modified | .Renamed | .TypeChanged => p.warn
+        .Submodule => p.info
+    }
+}
+
+pub fn label_color(p: GuiPalette, label: str, blocking: bool) -> ui.Color {
+    if blocking || label == "blocker" { return p.danger }
+    if label == "change" { return p.warn }
+    if label == "question" { return p.info }
+    if label == "nit" { return p.muted }
+    p.accent
+}
+
+pub fn blame_age_color(p: GuiPalette, age: glintdiff.model.BlameAge, uncommitted: bool) -> ui.Color {
+    if uncommitted { return p.accent }
+    match age {
+        .Fresh => p.accent
+        .Recent => p.info
+        .Month => p.add_fg
+        .Year => p.warn.with_alpha(0.75)
+        .Older => p.muted.with_alpha(0.55)
+    }
+}
+
+pub fn alert_color(p: GuiPalette, k: glintdiff.model.AlertKind) -> ui.Color {
+    match k {
+        .Note => p.info
+        .Tip => p.add_fg
+        .Important => if p.is_light { ui.Color.srgb(130, 80, 223, 1.0) } else { ui.Color.srgb(163, 113, 247, 1.0) }
+        .Warning => p.warn
+        .Caution => p.danger
+    }
+}
+
+pub fn font_mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+
+/// Tight, crisp monospace code font with trimmed line-height (`1.38x`) for dense diff views.
+pub fn font_code(pt: f32) -> ui.Font {
+    let f = ui.Font.sized(pt, ui.FACE_MONO)
+    ui.Font {
+        scale: f.scale
+        face: f.face
+        size_pt: f.size_pt
+        align: f.align
+        explicit_face: f.explicit_face
+        line_height: pt * 1.38
+        trim_line_height: true
+    }
+}
+
+pub fn font_sans(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+pub fn font_medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+pub fn font_semibold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
+pub fn font_bold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_BOLD) }
+
+priv fn unicode_icon_fallback(symbol: str) -> str {
+    if symbol == "sidebar.left" { return "◧" }
+    if symbol == "sidebar.right" { return "◨" }
+    if symbol == "house.fill" { return "⌂" }
+    if symbol == "tray.full.fill" { return "☰" }
+    if symbol == "sparkles" { return "✦" }
+    if symbol == "arrow.triangle.branch" { return "⎇" }
+    if symbol == "arrow.triangle.pull" { return "⇄" }
+    if symbol == "gearshape.fill" { return "⚙" }
+    if symbol == "folder.badge.plus" { return "⊞" }
+    if symbol == "folder.fill" { return "▣" }
+    if symbol == "clock.arrow.circlepath" { return "↺" }
+    if symbol == "bookmark" { return "⚑" }
+    if symbol == "arrow.right.circle.fill" { return "→" }
+    if symbol == "arrow.up.right.square" { return "↗" }
+    if symbol == "moon.zzz" { return "☾" }
+    if symbol == "paintbrush.fill" { return "◐" }
+    if symbol == "info.circle" { return "ⓘ" }
+    if symbol == "paperplane.fill" { return "➤" }
+    if symbol == "arrow.clockwise" { return "↻" }
+    if symbol == "xmark" { return "×" }
+    if symbol == "plus.circle" { return "+" }
+    if symbol == "slider.horizontal.3" { return "≡" }
+    if symbol == "person.circle" { return "@" }
+    if symbol == "doc.text" { return "▤" }
+    if symbol == "checkmark.circle.fill" { return "✓" }
+    if symbol == "exclamationmark.triangle.fill" { return "!" }
+    if symbol == "magnifyingglass" { return "⌕" }
+    if symbol == "list.bullet" { return "≡" }
+    "◆"
+}
+
+pub fn sf_icon(mut v: ui.View<glintdiff.model.Msg>, key: str, symbol: str, size: f32, color: ui.Color) {
+    if std.os.macos() {
+        v.icon(
+            key,
+            symbol,
+            ui.Size { w: size, h: size },
+            ui.IconSpec {
+                kind: .Symbol
+                weight: 1u8
+                pt_size: size
+                tint: .Color { color }
+            },
+        )
+    } else {
+        let glyph = unicode_icon_fallback(symbol)
+        let st = v.style(ui.Style { font: font_semibold(size), color: .Some(color) })
+        v.text(key, glyph, st)
+    }
+}
+
+priv fn draw_glint_star(mut c: ui.canvas.Ctx, cx: f32, cy: f32, arm: f32, col: ui.Color) {
+    let w = arm * 0.22
+    let ctr = ui.canvas.Pt.new(cx, cy)
+    let top = ui.canvas.Pt.new(cx, cy - arm)
+    let bot = ui.canvas.Pt.new(cx, cy + arm)
+    let lft = ui.canvas.Pt.new(cx - arm, cy)
+    let rgt = ui.canvas.Pt.new(cx + arm, cy)
+    let nw = ui.canvas.Pt.new(cx - w, cy - w)
+    let ne = ui.canvas.Pt.new(cx + w, cy - w)
+    let se = ui.canvas.Pt.new(cx + w, cy + w)
+    let sw = ui.canvas.Pt.new(cx - w, cy + w)
+    // 8 triangles forming a crisp 4-pointed concave diamond star
+    c.tri_solid(ctr, top, ne, col, 0u32)
+    c.tri_solid(ctr, ne, rgt, col, 0u32)
+    c.tri_solid(ctr, rgt, se, col, 0u32)
+    c.tri_solid(ctr, se, bot, col, 0u32)
+    c.tri_solid(ctr, bot, sw, col, 0u32)
+    c.tri_solid(ctr, sw, lft, col, 0u32)
+    c.tri_solid(ctr, lft, nw, col, 0u32)
+    c.tri_solid(ctr, nw, top, col, 0u32)
+}
+
+/// Renders the authentic original GlintDiff app icon (`assets/glintdiff-icon.svg` for dark,
+/// `assets/glintdiff-icon-light.svg` for light) — never tinted by the user accent preset.
+pub fn draw_glintdiff_icon(mut v: ui.View<glintdiff.model.Msg>, key: str, size_pt: f32, is_light: bool) {
+    let bg_from = if is_light { ui.Color.srgb(244, 239, 229, 1.0) } else { ui.Color.srgb(31, 31, 34, 1.0) }
+    let bg_to = if is_light { ui.Color.srgb(233, 226, 212, 1.0) } else { ui.Color.srgb(21, 21, 23, 1.0) }
+    let rim_col = if is_light { ui.Color.srgb(0, 0, 0, 0.10) } else { ui.Color.srgb(255, 255, 255, 0.12) }
+
+    let card_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: bg_from
+            to: bg_to
+            vertical: true
+            rim_alpha: 0.16
+        })
+        border_w: 1.0
+        border: .Some(rim_col)
+        radius: size_pt * 0.22
+        corners: .Squircle
+        clip_children: true
+    })
+
+    // Map inner 824x824 icon grid (SVG coords 100..924) cleanly onto 0..size_pt.
+    let sc = size_pt / 824.0
+    let div_col = if is_light { ui.Color.srgb(0, 0, 0, 0.09) } else { ui.Color.srgb(255, 255, 255, 0.10) }
+    let muted_bar = if is_light { ui.Color.srgb(207, 198, 182, 1.0) } else { ui.Color.srgb(58, 58, 64, 1.0) }
+    let del_bar = if is_light { ui.Color.srgb(196, 71, 47, 1.0) } else { ui.Color.srgb(229, 83, 75, 1.0) }
+    let add_bar = if is_light { ui.Color.srgb(46, 122, 88, 1.0) } else { ui.Color.srgb(87, 171, 90, 1.0) }
+    let halo_col = if is_light { ui.Color.srgb(233, 226, 212, 1.0) } else { ui.Color.srgb(21, 21, 23, 1.0) }
+    let star1_col = if is_light { ui.Color.srgb(26, 25, 23, 1.0) } else { ui.Color.srgb(250, 250, 250, 1.0) }
+    let star2_col = if is_light { ui.Color.srgb(196, 71, 47, 1.0) } else { ui.Color.srgb(212, 212, 216, 1.0) }
+    let star3_col = if is_light { ui.Color.srgb(26, 25, 23, 1.0) } else { ui.Color.srgb(161, 161, 170, 1.0) }
+
+    v.row(key, ui.Box { w: .Fixed { pt: size_pt }, h: .Fixed { pt: size_pt }, align: .Center, justify: .Center, style: card_st }) { mut v =>
+        v.canvas_static("cvs", ui.Size { w: size_pt, h: size_pt }) { mut c =>
+            // Center split divider (SVG x=512, y=380..794)
+            let div_x = (512.0 - 100.0) * sc
+            c.line(
+                ui.canvas.Pt.new(div_x, (385.0 - 100.0) * sc),
+                ui.canvas.Pt.new(div_x, (789.0 - 100.0) * sc),
+                ui.canvas.StrokeStyle { width: (10.0 * sc).max(0.8), ink: div_col },
+            )
+
+            // 4 left diff bars + 3 right diff bars (7 strokes total)
+            let bar_h = (64.0 * sc).max(1.6)
+            let cap_r = 32.0
+            let st_muted = ui.canvas.StrokeStyle { width: bar_h, ink: muted_bar }
+            let st_del = ui.canvas.StrokeStyle { width: bar_h, ink: del_bar }
+            let st_add = ui.canvas.StrokeStyle { width: bar_h, ink: add_bar }
+
+            // Left: muted (190..440, y=428), red (190..494, y=534), red (190..400, y=640), muted (190..460, y=746)
+            c.line(ui.canvas.Pt.new((190.0 + cap_r - 100.0) * sc, (428.0 - 100.0) * sc), ui.canvas.Pt.new((440.0 - cap_r - 100.0) * sc, (428.0 - 100.0) * sc), st_muted)
+            c.line(ui.canvas.Pt.new((190.0 + cap_r - 100.0) * sc, (534.0 - 100.0) * sc), ui.canvas.Pt.new((494.0 - cap_r - 100.0) * sc, (534.0 - 100.0) * sc), st_del)
+            c.line(ui.canvas.Pt.new((190.0 + cap_r - 100.0) * sc, (640.0 - 100.0) * sc), ui.canvas.Pt.new((400.0 - cap_r - 100.0) * sc, (640.0 - 100.0) * sc), st_del)
+            c.line(ui.canvas.Pt.new((190.0 + cap_r - 100.0) * sc, (746.0 - 100.0) * sc), ui.canvas.Pt.new((460.0 - cap_r - 100.0) * sc, (746.0 - 100.0) * sc), st_muted)
+
+            // Right: green (542..834, y=534), green (542..772, y=640), muted (542..722, y=746)
+            c.line(ui.canvas.Pt.new((542.0 + cap_r - 100.0) * sc, (534.0 - 100.0) * sc), ui.canvas.Pt.new((834.0 - cap_r - 100.0) * sc, (534.0 - 100.0) * sc), st_add)
+            c.line(ui.canvas.Pt.new((542.0 + cap_r - 100.0) * sc, (640.0 - 100.0) * sc), ui.canvas.Pt.new((772.0 - cap_r - 100.0) * sc, (640.0 - 100.0) * sc), st_add)
+            c.line(ui.canvas.Pt.new((542.0 + cap_r - 100.0) * sc, (746.0 - 100.0) * sc), ui.canvas.Pt.new((722.0 - cap_r - 100.0) * sc, (746.0 - 100.0) * sc), st_muted)
+
+            // 3 four-pointed concave diamond glint stars + cutout halo behind the primary star (32 tris total)
+            draw_glint_star(mut c, (690.0 - 100.0) * sc, (312.0 - 100.0) * sc, 192.0 * sc, halo_col)
+            draw_glint_star(mut c, (690.0 - 100.0) * sc, (312.0 - 100.0) * sc, 170.0 * sc, star1_col)
+            draw_glint_star(mut c, (532.0 - 100.0) * sc, (222.0 - 100.0) * sc, 54.0 * sc, star2_col)
+            draw_glint_star(mut c, (822.0 - 100.0) * sc, (200.0 - 100.0) * sc, 36.0 * sc, star3_col)
+        }
+    }
+}
+
+/// Reusable interactive vertical scrollbar widget driven by live `ScrollMetrics`.
+/// Always reserves its `10pt` hit slot so sibling scroll panes never shift width when overflow toggles.
+pub fn draw_vscrollbar(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: GuiPalette,
+    key: str,
+    pane: str,
+    m: glintdiff.model.ScrollMetrics,
+) {
+    if m.max_y <= 1.0 {
+        v.col(key, ui.Box { w: .Fixed { pt: 10.0 }, h: .Fill, gap: 0.0 }) { _ => {} }
+        return
+    }
+    let vp_h: f32 = if m.viewport_h > 20.0 { m.viewport_h } else { 40.0 }
+    let track_h: f32 = (vp_h - 6.0).max(32.0)
+    let thumb_h: f32 = ((track_h / (track_h + m.max_y)) * track_h).clamp(28.0, track_h)
+    let avail: f32 = (track_h - thumb_h).max(0.0)
+    let top_pad: f32 = (m.y / m.max_y).clamp(0.0, 1.0) * avail
+    let half_frac: f32 = (thumb_h * 0.5) / track_h
+    let span: f32 = (1.0 - 2.0 * half_frac).max(0.05)
+
+    let track_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.tray_bg.with_alpha(if p.is_glass { 0.45 } else { 0.65 }))
+        radius: 5.0
+        pad: ui.Insets.xy(2.0, 3.0)
+        clip_children: true
+    })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(if m.show_thumb { p.muted.with_alpha(0.46) } else { ui.Color.clear() })
+        hover_bg: .Some(p.accent.with_alpha(0.84))
+        corners: .Capsule
+        inherit_hover: true
+        animate: true
+    })
+
+    v.col(key, ui.Box { w: .Fixed { pt: 10.0 }, h: .Fill, gap: 0.0, style: track_st }) { mut v =>
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start | .Move => {
+                    let ratio = ((ui.DragEvent.ratio_y(ev) - half_frac) / span).clamp(0.0, 1.0)
+                    .Some(.ScrollPaneToRatio {
+                        pane: pane.clone(),
+                        ratio,
+                    })
+                }
+                _ => .None
+            }
+        }
+        v.rect("sp", ui.Box { w: .Fill, h: .Fixed { pt: top_pad }, style: clear_st })
+        v.rect("th", ui.Box { w: .Fill, h: .Fixed { pt: thumb_h }, style: thumb_st })
+    }
+}
+
+/// Interactive horizontal scrollbar for code views (Source, Split Diff, Unified Diff).
+/// Hidden completely when content fits within the viewport width.
+pub fn draw_hscrollbar(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: GuiPalette,
+    key: str,
+    m: glintdiff.model.ScrollMetrics,
+    bar_w_pt: f32,
+) {
+    if m.max_y <= 1.0 { return }
+    let track_w: f32 = (bar_w_pt - 6.0).max(48.0)
+    let vp_w: f32 = if m.viewport_h > 40.0 { m.viewport_h } else { track_w }
+    let thumb_w: f32 = ((vp_w / (vp_w + m.max_y)) * track_w).clamp(32.0, track_w)
+    let avail: f32 = (track_w - thumb_w).max(0.0)
+    let left_pad: f32 = (m.y / m.max_y).clamp(0.0, 1.0) * avail
+    let half_frac: f32 = (thumb_w * 0.5) / track_w
+    let span: f32 = (1.0 - 2.0 * half_frac).max(0.05)
+
+    let track_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.tray_bg.with_alpha(if p.is_glass { 0.45 } else { 0.65 }))
+        radius: 5.0
+        pad: ui.Insets.xy(3.0, 2.0)
+        clip_children: true
+    })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(if m.show_thumb { p.muted.with_alpha(0.46) } else { ui.Color.clear() })
+        hover_bg: .Some(p.accent.with_alpha(0.84))
+        corners: .Capsule
+        inherit_hover: true
+        animate: true
+    })
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 10.0 }, gap: 0.0, style: track_st }) { mut v =>
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start | .Move => {
+                    let ratio = ((ui.DragEvent.ratio_x(ev) - half_frac) / span).clamp(0.0, 1.0)
+                    .Some(.ScrollCodeHToRatio { ratio })
+                }
+                _ => .None
+            }
+        }
+        v.rect("sp", ui.Box { w: .Fixed { pt: left_pad }, h: .Fill, style: clear_st })
+        v.rect("th", ui.Box { w: .Fixed { pt: thumb_w }, h: .Fill, style: thumb_st })
+    }
+}
+
+/// Floating pane card style: Liquid Glass when `p.is_glass`, crisp solid Matte chrome otherwise.
+pub fn glass_card_style(mut v: ui.View<glintdiff.model.Msg>, p: GuiPalette, active: bool) -> ui.StyleId {
+    if !p.is_glass {
+        return v.style(ui.Style {
+            bg: .Some(if active { p.glass_active } else { p.glass_surface })
+            border_w: if active { 1.25 } else { 1.0 }
+            border: .Some(if active { p.border_glow } else { p.border })
+            radius: 10.0
+            corners: .Rounded
+            glass: .Flat
+            glass_rim: .None
+            pad: ui.Insets.all(0.0)
+            shadow_blur: if active { 10.0 } else { 5.0 }
+            shadow_dy: 2.0
+            shadow_alpha: if p.is_light { 0.06 } else if active { 0.22 } else { 0.14 }
+            clip_children: true
+            animate: true
+        })
+    }
+    let rim = if p.is_crystal {
+        if active {
+            ui.GlassRim {
+                width: 1.65
+                glow_spread: 26.0
+                glow: if p.is_light { 0.18 } else { 0.28 }
+                prism: 0.62
+                sheen: 0.90
+                corner: 0.76
+                wash: 0.09
+            }
+        } else {
+            ui.GlassRim {
+                width: 1.35
+                glow_spread: 18.0
+                glow: if p.is_light { 0.12 } else { 0.16 }
+                prism: 0.42
+                sheen: 0.76
+                corner: 0.62
+                wash: 0.06
+            }
+        }
+    } else if active {
+        ui.GlassRim {
+            width: 1.35
+            glow_spread: 18.0
+            glow: if p.is_light { 0.12 } else { 0.18 }
+            prism: 0.34
+            sheen: 0.62
+            corner: 0.52
+            wash: 0.04
+        }
+    } else {
+        ui.GlassRim {
+            width: 1.0
+            glow_spread: 10.0
+            glow: 0.05
+            prism: 0.10
+            sheen: 0.38
+            corner: 0.32
+            wash: 0.02
+        }
+    }
+    v.style(ui.Style {
+        bg: .Some(if active { p.glass_active } else { p.glass_surface })
+        border_w: if active { 1.4 } else { 1.0 }
+        border: .Some(if active { p.border_glow } else { p.border })
+        radius: 14.0
+        corners: .Squircle
+        glass: .Surface
+        glass_rim: .Some(rim)
+        pad: ui.Insets.all(0.0)
+        shadow_blur: if active { 22.0 } else { 14.0 }
+        shadow_dy: 6.0
+        shadow_alpha: if p.is_light { 0.10 } else if active { 0.36 } else { 0.22 }
+        clip_children: true
+        animate: true
+    })
+}
+
+/// Capsule pill button style: Liquid Glass when `is_glass` is true and `prism > 0`, solid Matte otherwise.
+pub fn glass_pill_style(
+    mut v: ui.View<glintdiff.model.Msg>,
+    tint: ui.Color,
+    border: ui.Color,
+    prism: f32,
+    is_glass: bool = true,
+) -> ui.StyleId {
+    if !is_glass || prism <= 0.0 {
+        return v.style(ui.Style {
+            bg: .Some(tint)
+            hover_bg: .Some(tint.mix_srgb(border, 0.22))
+            border_w: 1.0
+            border: .Some(border)
+            corners: .Capsule
+            glass: .Flat
+            glass_rim: .None
+            pad: ui.Insets.xy(10.0, 4.5)
+            animate: true
+        })
+    }
+    v.style(ui.Style {
+        bg: .Some(tint)
+        hover_bg: .Some(tint.mix_srgb(border, 0.22))
+        border_w: 1.0
+        border: .Some(border)
+        corners: .Capsule
+        glass: .Pill
+        glass_rim: .Some(ui.GlassRim {
+            width: 1.0
+            glow_spread: 10.0
+            glow: 0.08
+            prism: prism
+            sheen: 0.48
+            corner: 0.40
+            wash: 0.03
+        })
+        pad: ui.Insets.xy(10.0, 4.5)
+        animate: true
+    })
+}
+
+/// Accent primary action button style (e.g. Mark Reviewed, Save Comment).
+pub fn accent_button_style(mut v: ui.View<glintdiff.model.Msg>, p: GuiPalette) -> ui.StyleId {
+    if !p.is_glass {
+        return v.style(ui.Style {
+            bg: .Some(p.accent)
+            hover_bg: .Some(p.accent.mix_srgb(p.accent_alt, 0.25))
+            border_w: 1.0
+            border: .Some(p.accent.with_alpha(0.90))
+            corners: .Capsule
+            glass: .Flat
+            glass_rim: .None
+            pad: ui.Insets.xy(11.0, 5.0)
+            shadow_blur: 6.0
+            shadow_dy: 1.5
+            shadow_alpha: if p.is_light { 0.10 } else { 0.20 }
+            animate: true
+        })
+    }
+    v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: p.accent
+            to: p.accent_alt
+            vertical: false
+            rim_alpha: 0.34
+        })
+        border_w: 1.0
+        border: .Some(p.accent.with_alpha(0.85))
+        corners: .Capsule
+        pad: ui.Insets.xy(11.0, 5.0)
+        shadow_blur: 12.0
+        shadow_dy: 2.0
+        shadow_alpha: if p.is_light { 0.16 } else { 0.30 }
+        animate: true
+    })
+}
+
+/// Floating modal card style (`overlay: true, blocks_input: true` so clicks inside never leak to scrim).
+pub fn modal_card_style(mut v: ui.View<glintdiff.model.Msg>, p: GuiPalette) -> ui.StyleId {
+    if !p.is_glass {
+        return v.style(ui.Style {
+            bg: .Some(p.glass_modal)
+            border_w: 1.25
+            border: .Some(p.border_glow)
+            radius: 14.0
+            corners: .Rounded
+            glass: .Flat
+            glass_rim: .None
+            pad: ui.Insets.all(18.0)
+            shadow_blur: 20.0
+            shadow_dy: 8.0
+            shadow_alpha: if p.is_light { 0.16 } else { 0.36 }
+            clip_children: true
+            overlay: true
+            blocks_input: true
+            animate: true
+        })
+    }
+    v.style(ui.Style {
+        bg: .Some(p.glass_modal)
+        border_w: 1.25
+        border: .Some(p.border_glow)
+        radius: 18.0
+        corners: .Squircle
+        glass: .Surface
+        glass_rim: .Some(ui.GlassRim {
+            width: if p.is_crystal { 1.65 } else { 1.3 }
+            glow_spread: if p.is_crystal { 28.0 } else { 22.0 }
+            glow: if p.is_crystal { 0.26 } else if p.is_light { 0.10 } else { 0.20 }
+            prism: if p.is_crystal { 0.64 } else { 0.38 }
+            sheen: if p.is_crystal { 0.90 } else { 0.65 }
+            corner: if p.is_crystal { 0.76 } else { 0.55 }
+            wash: if p.is_crystal { 0.09 } else { 0.05 }
+        })
+        pad: ui.Insets.all(18.0)
+        shadow_blur: 36.0
+        shadow_dy: 14.0
+        shadow_alpha: if p.is_light { 0.20 } else { 0.52 }
+        clip_children: true
+        overlay: true
+        blocks_input: true
+        animate: true
+    })
+}

@@ -1,0 +1,1679 @@
+namespace glintdiff.store_export_tests
+
+// =============================================================================
+// Private Test Helpers
+// =============================================================================
+
+priv fn sample_custom_labels() -> Vec<glintdiff.model.CommentLabelDef> {
+    [
+        glintdiff.model.CommentLabelDef {
+            name: "perf",
+            display: "Perf",
+            blocks_default: false,
+            icon: .Lightbulb,
+            is_system: false,
+        },
+        glintdiff.model.CommentLabelDef {
+            name: "security",
+            display: "Security",
+            blocks_default: true,
+            icon: .Flag,
+            is_system: false,
+        },
+    ]
+}
+
+priv fn sample_export_ctx() -> glintdiff.export.ExportContext {
+    glintdiff.export.ExportContext {
+        branch_name: "feat/review-parity",
+        base_ref: "main",
+        head_oid: "abcdef1234567890abcdef1234567890abcdef12",
+        merge_base_oid: "1234567890abcdef1234567890abcdef12345678",
+    }
+}
+
+priv fn cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(v) => match v {
+            .Text(bytes) => std.text.from_utf8_lossy(bytes)
+            .Blob(bytes) => std.text.from_utf8_lossy(bytes)
+            .Int(n) => "$n"
+            .Real(f) => "$f"
+            .Null => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn cell_int(rs: bsqlite.RowSet, row: u64, col: u64, fallback: i64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(v) => match v {
+            .Int(n) => n
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn sql_text_param(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn make_reply(
+    id: i64,
+    comment_id: i64,
+    author_kind: glintdiff.model.AuthorKind,
+    author_name: str,
+    body: str,
+    created_at: str,
+) -> glintdiff.model.CommentReply {
+    glintdiff.model.CommentReply {
+        id,
+        comment_id,
+        author_kind,
+        author_name: author_name.clone(),
+        body: body.clone(),
+        created_at: created_at.clone(),
+    }
+}
+
+// =============================================================================
+// 1. System Labels & Canonical Order
+// =============================================================================
+
+test "system_labels defines all 5 built-in labels in canonical order with blocker-only default blocking" {
+    let labels = glintdiff.store.system_labels()
+    assert labels.len() == 5u64
+
+    assert labels[0u64].name == "blocker"
+    assert labels[0u64].display == "Blocker"
+    assert labels[0u64].blocks_default
+    assert labels[0u64].icon is .Stop
+    assert labels[0u64].is_system
+
+    assert labels[1u64].name == "change"
+    assert labels[1u64].display == "Change"
+    assert !labels[1u64].blocks_default
+    assert labels[1u64].icon is .Pencil
+    assert labels[1u64].is_system
+
+    assert labels[2u64].name == "question"
+    assert labels[2u64].display == "Question"
+    assert !labels[2u64].blocks_default
+    assert labels[2u64].icon is .Question
+    assert labels[2u64].is_system
+
+    assert labels[3u64].name == "nit"
+    assert labels[3u64].display == "Nit"
+    assert !labels[3u64].blocks_default
+    assert labels[3u64].icon is .Dot
+    assert labels[3u64].is_system
+
+    assert labels[4u64].name == "comment"
+    assert labels[4u64].display == "Comment"
+    assert !labels[4u64].blocks_default
+    assert labels[4u64].icon is .Comment
+    assert labels[4u64].is_system
+
+    // Canonical label ranks and default blocking lookup
+    assert glintdiff.store.label_rank("blocker") == 0u64
+    assert glintdiff.store.label_rank("change") == 1u64
+    assert glintdiff.store.label_rank("question") == 2u64
+    assert glintdiff.store.label_rank("nit") == 3u64
+    assert glintdiff.store.label_rank("comment") == 4u64
+    assert glintdiff.store.label_rank("perf") == 5u64
+
+    let empty_custom: Vec<glintdiff.model.CommentLabelDef> = []
+    assert glintdiff.store.default_blocking_for("blocker", empty_custom.view_of())
+    assert !glintdiff.store.default_blocking_for("change", empty_custom.view_of())
+    assert !glintdiff.store.default_blocking_for("question", empty_custom.view_of())
+    assert !glintdiff.store.default_blocking_for("nit", empty_custom.view_of())
+    assert !glintdiff.store.default_blocking_for("comment", empty_custom.view_of())
+
+    // all_labels appends valid non-colliding custom labels and ignores invalid/duplicate ones
+    let mixed_custom: Vec<glintdiff.model.CommentLabelDef> = [
+        glintdiff.model.CommentLabelDef { name: "blocker", display: "Dup", blocks_default: false, icon: .Star, is_system: false },
+        glintdiff.model.CommentLabelDef { name: "custom", display: "Reserved", blocks_default: false, icon: .Star, is_system: false },
+        glintdiff.model.CommentLabelDef { name: "BadCaps", display: "Bad", blocks_default: false, icon: .Star, is_system: false },
+        glintdiff.model.CommentLabelDef { name: "perf", display: "", blocks_default: false, icon: .Lightbulb, is_system: false },
+        glintdiff.model.CommentLabelDef { name: "perf", display: "DupPerf", blocks_default: true, icon: .Flag, is_system: false },
+    ]
+    let all = glintdiff.store.all_labels(mixed_custom.view_of())
+    assert all.len() == 6u64
+    assert all[5u64].name == "perf"
+    assert all[5u64].display == "perf"
+    assert !all[5u64].is_system
+}
+
+// =============================================================================
+// 2. Label Name Validation
+// =============================================================================
+
+test "is_valid_label_name accepts valid lowercase slugs and rejects uppercase, digits-first, >24 chars, underscore, custom" {
+    let exact_24 = "a23456789012345678901234"
+    let too_long_25 = "a234567890123456789012345"
+    assert exact_24.len() == 24u64
+    assert too_long_25.len() == 25u64
+
+    // Valid slugs
+    assert glintdiff.store.is_valid_label_name("a")
+    assert glintdiff.store.is_valid_label_name("nit")
+    assert glintdiff.store.is_valid_label_name("blocker")
+    assert glintdiff.store.is_valid_label_name("perf-budget")
+    assert glintdiff.store.is_valid_label_name("a1-b2-c3")
+    assert glintdiff.store.is_valid_label_name(exact_24)
+
+    // Rejected inputs
+    assert !glintdiff.store.is_valid_label_name("")
+    assert !glintdiff.store.is_valid_label_name("Blocker")
+    assert !glintdiff.store.is_valid_label_name("NIT")
+    assert !glintdiff.store.is_valid_label_name("fooBar")
+    assert !glintdiff.store.is_valid_label_name("0start")
+    assert !glintdiff.store.is_valid_label_name("123")
+    assert !glintdiff.store.is_valid_label_name("-leading-dash")
+    assert !glintdiff.store.is_valid_label_name(too_long_25)
+    assert !glintdiff.store.is_valid_label_name("bad_underscore")
+    assert !glintdiff.store.is_valid_label_name("has space")
+    assert !glintdiff.store.is_valid_label_name("dot.name")
+    assert !glintdiff.store.is_valid_label_name("custom")
+}
+
+// =============================================================================
+// 3. Label Prefix Parsing (System & Custom Labels + Trailing Whitespace)
+// =============================================================================
+
+test "parse_label_prefix parses all 5 system labels and custom labels with trailing whitespace" {
+    let custom = sample_custom_labels()
+
+    let p1 = glintdiff.store.parse_label_prefix("blocker: fix integer overflow", custom.view_of())
+    assert p1.matched
+    assert p1.label == "blocker"
+    assert p1.blocking
+    assert !p1.has_blocking_override
+    assert p1.rest == "fix integer overflow"
+
+    let p2 = glintdiff.store.parse_label_prefix("change: clamp discount at zero", custom.view_of())
+    assert p2.matched
+    assert p2.label == "change"
+    assert !p2.blocking
+    assert !p2.has_blocking_override
+    assert p2.rest == "clamp discount at zero"
+
+    let p3 = glintdiff.store.parse_label_prefix("question:   is 3000 bps guaranteed?", custom.view_of())
+    assert p3.matched
+    assert p3.label == "question"
+    assert !p3.blocking
+    assert !p3.has_blocking_override
+    assert p3.rest == "is 3000 bps guaranteed?"
+
+    let p4 = glintdiff.store.parse_label_prefix("nit:\t  rename helper", custom.view_of())
+    assert p4.matched
+    assert p4.label == "nit"
+    assert !p4.blocking
+    assert !p4.has_blocking_override
+    assert p4.rest == "rename helper"
+
+    let p5 = glintdiff.store.parse_label_prefix("comment:\n  looks clean overall", custom.view_of())
+    assert p5.matched
+    assert p5.label == "comment"
+    assert !p5.blocking
+    assert !p5.has_blocking_override
+    assert p5.rest == "looks clean overall"
+
+    let p_perf = glintdiff.store.parse_label_prefix("perf:   avoid allocating inside loop", custom.view_of())
+    assert p_perf.matched
+    assert p_perf.label == "perf"
+    assert !p_perf.blocking
+    assert !p_perf.has_blocking_override
+    assert p_perf.rest == "avoid allocating inside loop"
+
+    let p_sec = glintdiff.store.parse_label_prefix("security:\r\n  verify HMAC in constant time", custom.view_of())
+    assert p_sec.matched
+    assert p_sec.label == "security"
+    assert p_sec.blocking
+    assert !p_sec.has_blocking_override
+    assert p_sec.rest == "verify HMAC in constant time"
+
+    // Trailing whitespace only after colon still matches with empty rest
+    let p_empty_rest = glintdiff.store.parse_label_prefix("nit:   ", custom.view_of())
+    assert p_empty_rest.matched
+    assert p_empty_rest.label == "nit"
+    assert p_empty_rest.rest == ""
+}
+
+// =============================================================================
+// 4. Label Prefix Overrides & Malformed Rejections
+// =============================================================================
+
+test "parse_label_prefix parses (blocking) and (non-blocking) overrides and rejects malformed prefixes" {
+    let custom = sample_custom_labels()
+
+    let p_chg_blk = glintdiff.store.parse_label_prefix("change (blocking): handle empty slice", custom.view_of())
+    assert p_chg_blk.matched
+    assert p_chg_blk.label == "change"
+    assert p_chg_blk.has_blocking_override
+    assert p_chg_blk.blocking
+    assert p_chg_blk.rest == "handle empty slice"
+
+    let p_blk_non = glintdiff.store.parse_label_prefix("blocker (non-blocking): track in follow-up", custom.view_of())
+    assert p_blk_non.matched
+    assert p_blk_non.label == "blocker"
+    assert p_blk_non.has_blocking_override
+    assert !p_blk_non.blocking
+    assert p_blk_non.rest == "track in follow-up"
+
+    let p_nit_ws = glintdiff.store.parse_label_prefix("nit  \t(blocking):   enforce naming", custom.view_of())
+    assert p_nit_ws.matched
+    assert p_nit_ws.label == "nit"
+    assert p_nit_ws.has_blocking_override
+    assert p_nit_ws.blocking
+    assert p_nit_ws.rest == "enforce naming"
+
+    let p_sec_non = glintdiff.store.parse_label_prefix("security (non-blocking): defense in depth", custom.view_of())
+    assert p_sec_non.matched
+    assert p_sec_non.label == "security"
+    assert p_sec_non.has_blocking_override
+    assert !p_sec_non.blocking
+    assert p_sec_non.rest == "defense in depth"
+
+    // Malformed prefixes must all be rejected
+    assert !glintdiff.store.parse_label_prefix("", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("a:", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("Note: uppercase label", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("nit:missing-whitespace", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("change (blocking):missing-whitespace", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("change(blocking): missing space before paren", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("change (optional): unknown modifier", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("change (blocking) missing colon", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("https://glintdiff.dev/docs", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("unknown: not registered", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("custom: reserved slug", custom.view_of()).matched
+}
+
+// =============================================================================
+// 5. Canonical Written Comment Formatting
+// =============================================================================
+
+test "format_written_comment omits default non-blocking comment prefix and annotates blocking overrides" {
+    let custom = sample_custom_labels()
+
+    // Default non-blocking `comment` omits prefix completely
+    assert glintdiff.store.format_written_comment("comment", false, "Looks good to me.", custom.view_of()) == "Looks good to me."
+    // Overriding `comment` to blocking annotates override
+    assert glintdiff.store.format_written_comment("comment", true, "Hold merge until CI passes.", custom.view_of()) == "comment (blocking): Hold merge until CI passes."
+
+    // System labels matching default blocking omit override modifier
+    assert glintdiff.store.format_written_comment("blocker", true, "Fix null deref.", custom.view_of()) == "blocker: Fix null deref."
+    assert glintdiff.store.format_written_comment("change", false, "Extract helper.", custom.view_of()) == "change: Extract helper."
+    assert glintdiff.store.format_written_comment("question", false, "Why retry twice?", custom.view_of()) == "question: Why retry twice?"
+    assert glintdiff.store.format_written_comment("nit", false, "Drop trailing comma.", custom.view_of()) == "nit: Drop trailing comma."
+
+    // System labels overriding default blocking annotate `(blocking)` or `(non-blocking)`
+    assert glintdiff.store.format_written_comment("blocker", false, "Can follow up next PR.", custom.view_of()) == "blocker (non-blocking): Can follow up next PR."
+    assert glintdiff.store.format_written_comment("change", true, "Must clamp refunds.", custom.view_of()) == "change (blocking): Must clamp refunds."
+    assert glintdiff.store.format_written_comment("question", true, "Clarify data retention.", custom.view_of()) == "question (blocking): Clarify data retention."
+    assert glintdiff.store.format_written_comment("nit", true, "Style gate required.", custom.view_of()) == "nit (blocking): Style gate required."
+
+    // Custom labels respect their own `blocks_default`
+    assert glintdiff.store.format_written_comment("perf", false, "Reuse buffer.", custom.view_of()) == "perf: Reuse buffer."
+    assert glintdiff.store.format_written_comment("perf", true, "Fixes p99 regression.", custom.view_of()) == "perf (blocking): Fixes p99 regression."
+    assert glintdiff.store.format_written_comment("security", true, "Sanitize SQL input.", custom.view_of()) == "security: Sanitize SQL input."
+    assert glintdiff.store.format_written_comment("security", false, "Harden header later.", custom.view_of()) == "security (non-blocking): Harden header later."
+}
+
+// =============================================================================
+// 6. File Status Derivation
+// =============================================================================
+
+test "derive_file_status transitions Unreviewed, Reviewed, Stale on hash mismatch, Flagged, and Question" {
+    // No saved record always yields Unreviewed regardless of input status/hash
+    assert glintdiff.store.derive_file_status(false, .Reviewed, "abc", "abc") is .Unreviewed
+    assert glintdiff.store.derive_file_status(false, .Flagged, "abc", "xyz") is .Unreviewed
+    assert glintdiff.store.derive_file_status(false, .Question, "abc", "xyz") is .Unreviewed
+
+    // Saved Unreviewed stays Unreviewed
+    assert glintdiff.store.derive_file_status(true, .Unreviewed, "abc", "abc") is .Unreviewed
+    assert glintdiff.store.derive_file_status(true, .Unreviewed, "abc", "def") is .Unreviewed
+
+    // Saved Reviewed stays Reviewed on matching hash, flips to Stale on mismatch
+    assert glintdiff.store.derive_file_status(true, .Reviewed, "hash_v1", "hash_v1") is .Reviewed
+    assert glintdiff.store.derive_file_status(true, .Reviewed, "hash_v1", "hash_v2") is .Stale
+
+    // Flagged and Question do not become Stale even when hash changes
+    assert glintdiff.store.derive_file_status(true, .Flagged, "hash_v1", "hash_v1") is .Flagged
+    assert glintdiff.store.derive_file_status(true, .Flagged, "hash_v1", "hash_v2") is .Flagged
+    assert glintdiff.store.derive_file_status(true, .Question, "hash_v1", "hash_v1") is .Question
+    assert glintdiff.store.derive_file_status(true, .Question, "hash_v1", "hash_v2") is .Question
+}
+
+// =============================================================================
+// 7. Hunk Status Derivation & Aggregate Progress
+// =============================================================================
+
+test "derive_hunk_statuses tracks reviewed, stale, flagged, question, and unreviewed hunk counts" {
+    let saved: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    saved.insert("h_rev_1", .Reviewed)
+    saved.insert("h_rev_2", .Reviewed)
+    saved.insert("h_flag", .Flagged)
+    saved.insert("h_q", .Question)
+    saved.insert("h_unrev", .Unreviewed)
+
+    let current: Vec<str> = [
+        "h_rev_1",
+        "h_unknown_changed",
+        "h_flag",
+        "h_q",
+        "h_unrev",
+        "h_rev_2",
+    ]
+
+    // When file was previously reviewed, unknown hunks become Stale
+    let (st_rev, prog_rev) = glintdiff.store.derive_hunk_statuses(true, saved, current.view_of())
+    assert st_rev.len() == 6u64
+    assert st_rev[0u64] is .Reviewed
+    assert st_rev[1u64] is .Stale
+    assert st_rev[2u64] is .Flagged
+    assert st_rev[3u64] is .Question
+    assert st_rev[4u64] is .Unreviewed
+    assert st_rev[5u64] is .Reviewed
+
+    assert prog_rev.total_hunks == 6u64
+    assert prog_rev.reviewed_hunks == 2u64
+    assert prog_rev.stale_hunks == 1u64
+    assert prog_rev.flagged_hunks == 1u64
+    assert prog_rev.question_hunks == 1u64
+
+    // When file was NOT previously reviewed, unknown hunks stay Unreviewed (stale_hunks == 0)
+    let (st_new, prog_new) = glintdiff.store.derive_hunk_statuses(false, saved, current.view_of())
+    assert st_new[1u64] is .Unreviewed
+    assert prog_new.total_hunks == 6u64
+    assert prog_new.reviewed_hunks == 2u64
+    assert prog_new.stale_hunks == 0u64
+    assert prog_new.flagged_hunks == 1u64
+    assert prog_new.question_hunks == 1u64
+}
+
+// =============================================================================
+// 8. Comment Fold State & Manual Overrides
+// =============================================================================
+
+test "is_comment_folded defaults Open=unfolded, Addressed/Resolved=folded, and honors explicit overrides" {
+    // Default (`collapsed: -1`) follows comment lifecycle state
+    let open_default = glintdiff.model.ReviewComment { state: .Open, collapsed: -1i64 }
+    let addressed_default = glintdiff.model.ReviewComment { state: .Addressed, collapsed: -1i64 }
+    let resolved_default = glintdiff.model.ReviewComment { state: .Resolved, collapsed: -1i64 }
+    assert !glintdiff.store.is_comment_folded(open_default)
+    assert glintdiff.store.is_comment_folded(addressed_default)
+    assert glintdiff.store.is_comment_folded(resolved_default)
+
+    // Explicit `collapsed: 1` forces folded across all states
+    let open_folded = glintdiff.model.ReviewComment { state: .Open, collapsed: 1i64 }
+    let addressed_folded = glintdiff.model.ReviewComment { state: .Addressed, collapsed: 1i64 }
+    let resolved_folded = glintdiff.model.ReviewComment { state: .Resolved, collapsed: 1i64 }
+    assert glintdiff.store.is_comment_folded(open_folded)
+    assert glintdiff.store.is_comment_folded(addressed_folded)
+    assert glintdiff.store.is_comment_folded(resolved_folded)
+
+    // Explicit `collapsed: 0` forces unfolded across all states
+    let open_expanded = glintdiff.model.ReviewComment { state: .Open, collapsed: 0i64 }
+    let addressed_expanded = glintdiff.model.ReviewComment { state: .Addressed, collapsed: 0i64 }
+    let resolved_expanded = glintdiff.model.ReviewComment { state: .Resolved, collapsed: 0i64 }
+    assert !glintdiff.store.is_comment_folded(open_expanded)
+    assert !glintdiff.store.is_comment_folded(addressed_expanded)
+    assert !glintdiff.store.is_comment_folded(resolved_expanded)
+}
+
+// =============================================================================
+// 9. New Reply Detection Relative to state_changed_at
+// =============================================================================
+
+test "has_new_reply triggers only for non-human replies newer than state_changed_at" {
+    // No replies -> never triggers
+    let empty_c = glintdiff.model.ReviewComment {
+        created_at: "2026-06-01T10:00:00Z",
+        updated_at: "2026-06-01T10:00:00Z",
+        state_changed_at: "2026-06-01T10:05:00Z",
+        replies: [],
+    }
+    assert !glintdiff.store.has_new_reply(empty_c)
+
+    // Replies older than or equal to state_changed_at do NOT trigger
+    let older_and_equal = glintdiff.model.ReviewComment {
+        created_at: "2026-06-01T10:00:00Z",
+        updated_at: "2026-06-01T10:05:00Z",
+        state_changed_at: "2026-06-01T10:05:00Z",
+        replies: [
+            make_reply(1i64, 1i64, .Agent, "coding-agent", "Earlier reply", "2026-06-01T10:04:00Z"),
+            make_reply(2i64, 1i64, .Agent, "coding-agent", "Exact boundary reply", "2026-06-01T10:05:00Z"),
+        ],
+    }
+    assert !glintdiff.store.has_new_reply(older_and_equal)
+
+    // Newer Human reply alone does NOT trigger has_new_reply (Rust comment_fold parity)
+    let newer_human_only = glintdiff.model.ReviewComment {
+        created_at: "2026-06-01T10:00:00Z",
+        updated_at: "2026-06-01T10:05:00Z",
+        state_changed_at: "2026-06-01T10:05:00Z",
+        replies: [
+            make_reply(9i64, 1i64, .Human, "reviewer", "Self follow-up", "2026-06-01T10:09:00Z"),
+        ],
+    }
+    assert !glintdiff.store.has_new_reply(newer_human_only)
+
+    // Non-human (Agent) reply strictly newer than state_changed_at triggers
+    let newer_agent = glintdiff.model.ReviewComment {
+        created_at: "2026-06-01T10:00:00Z",
+        updated_at: "2026-06-01T10:05:00Z",
+        state_changed_at: "2026-06-01T10:05:00Z",
+        replies: [
+            make_reply(1i64, 1i64, .Human, "reviewer", "Prior note", "2026-06-01T10:03:00Z"),
+            make_reply(2i64, 1i64, .Agent, "coding-agent", "Patched edge case", "2026-06-01T10:06:00Z"),
+        ],
+    }
+    assert glintdiff.store.has_new_reply(newer_agent)
+
+    // When state_changed_at is empty, falls back to updated_at, then created_at
+    let fallback_updated_old = glintdiff.model.ReviewComment {
+        created_at: "2026-06-01T10:00:00Z",
+        updated_at: "2026-06-01T10:02:00Z",
+        state_changed_at: "",
+        replies: [
+            make_reply(3i64, 1i64, .Agent, "coding-agent", "Before update", "2026-06-01T10:01:00Z"),
+        ],
+    }
+    assert !glintdiff.store.has_new_reply(fallback_updated_old)
+
+    let fallback_updated_new = glintdiff.model.ReviewComment {
+        created_at: "2026-06-01T10:00:00Z",
+        updated_at: "2026-06-01T10:02:00Z",
+        state_changed_at: "",
+        replies: [
+            make_reply(4i64, 1i64, .Agent, "coding-agent", "After update", "2026-06-01T10:03:00Z"),
+        ],
+    }
+    assert glintdiff.store.has_new_reply(fallback_updated_new)
+
+    let fallback_created = glintdiff.model.ReviewComment {
+        created_at: "2026-06-01T10:00:00Z",
+        updated_at: "",
+        state_changed_at: "",
+        replies: [
+            make_reply(5i64, 1i64, .Agent, "coding-agent", "After creation", "2026-06-01T10:00:01Z"),
+        ],
+    }
+    assert glintdiff.store.has_new_reply(fallback_created)
+}
+
+// =============================================================================
+// 10. SQLite Schema v6 & Idempotent Session Upsert
+// =============================================================================
+
+test "sqlite store ensures schema v6 and get_or_create_session is idempotent and updates head/base" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-schema")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = glintdiff.store.db_path_for(tmp.path())
+
+        assert glintdiff.store.ensure_schema(db_path)
+        // Calling ensure_schema a second time is idempotent
+        assert glintdiff.store.ensure_schema(db_path)
+
+        let sid1 = glintdiff.store.get_or_create_session(
+            db_path,
+            glintdiff.store.SessionParams {
+                branch_name: "feat/pricing",
+                base_ref: "main",
+                merge_base_oid: "mb_0001",
+                head_oid: "head_0001",
+                now_iso: "2026-06-01T10:00:00Z",
+            },
+        )
+        assert sid1 > 0i64
+
+        let sid2 = glintdiff.store.get_or_create_session(
+            db_path,
+            glintdiff.store.SessionParams {
+                branch_name: "feat/pricing",
+                base_ref: "release/v2",
+                merge_base_oid: "mb_0002",
+                head_oid: "head_0002",
+                now_iso: "2026-06-01T11:30:00Z",
+            },
+        )
+        assert sid2 == sid1
+
+        let sid_other = glintdiff.store.get_or_create_session(
+            db_path,
+            glintdiff.store.SessionParams {
+                branch_name: "feat/other",
+                base_ref: "main",
+                merge_base_oid: "mb_0001",
+                head_oid: "head_9999",
+                now_iso: "2026-06-01T12:00:00Z",
+            },
+        )
+        assert sid_other > 0i64
+        assert sid_other != sid1
+
+        // Verify meta.schema_version == "6" and updated session row directly in SQLite
+        let db = bsqlite.Database.open(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        let meta_params: Vec<bsqlite.OwnedVal> = [sql_text_param("schema_version")]
+        let meta_rs = db.query_params("SELECT value FROM meta WHERE key = ?", meta_params.view_of())?
+        assert meta_rs.len() == 1u64
+        assert cell_text(meta_rs, 0u64, 0u64) == glintdiff.model.SCHEMA_VERSION
+        assert cell_text(meta_rs, 0u64, 0u64) == "6"
+
+        let sess_params: Vec<bsqlite.OwnedVal> = [sql_text_param("feat/pricing")]
+        let sess_rs = db.query_params(
+            "SELECT id, base_ref, merge_base_oid, last_opened_head, created_at, updated_at FROM review_sessions WHERE branch_name = ?",
+            sess_params.view_of(),
+        )?
+        assert sess_rs.len() == 1u64
+        assert cell_int(sess_rs, 0u64, 0u64, 0i64) == sid1
+        assert cell_text(sess_rs, 0u64, 1u64) == "release/v2"
+        assert cell_text(sess_rs, 0u64, 2u64) == "mb_0002"
+        assert cell_text(sess_rs, 0u64, 3u64) == "head_0002"
+        assert cell_text(sess_rs, 0u64, 4u64) == "2026-06-01T10:00:00Z"
+        assert cell_text(sess_rs, 0u64, 5u64) == "2026-06-01T11:30:00Z"
+    }
+}
+
+// =============================================================================
+// 11. SQLite File Review Snapshot Preservation
+// =============================================================================
+
+test "sqlite store save_file_review preserves last_reviewed_snapshot when later flagged without snapshot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-file-rev")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = glintdiff.store.db_path_for(tmp.path())
+
+        let sid = glintdiff.store.get_or_create_session(
+            db_path,
+            glintdiff.store.SessionParams {
+                branch_name: "feat/snap",
+                base_ref: "main",
+                merge_base_oid: "mb1",
+                head_oid: "h1",
+                now_iso: "2026-06-01T10:00:00Z",
+            },
+        )
+        assert sid > 0i64
+
+        let snap_v1 = std.bytes.of_str("pub fn total() -> i64 { 100 }\n")
+        let hunks_v1: Vec<str> = ["hh_a", "hh_b"]
+        assert glintdiff.store.save_file_review(
+            db_path,
+            sid,
+            "src/total.rs",
+            .Reviewed,
+            "net_hash_v1",
+            snap_v1.view_of(),
+            true,
+            hunks_v1.view_of(),
+            "2026-06-01T10:01:00Z",
+        )
+
+        // Flag later with store_snapshot=false -> must preserve snap_v1
+        let empty_snap: Vec<u8> = []
+        let no_hunks: Vec<str> = []
+        assert glintdiff.store.save_file_review(
+            db_path,
+            sid,
+            "src/total.rs",
+            .Flagged,
+            "net_hash_v2",
+            empty_snap.view_of(),
+            false,
+            no_hunks.view_of(),
+            "2026-06-01T10:05:00Z",
+        )
+
+        let files = glintdiff.store.load_file_reviews(db_path, sid)
+        assert files.get_view("src/total.rs") is .Some(_)
+        if files.get_view("src/total.rs") is .Some(rec) {
+            assert rec.status is .Flagged
+            assert rec.net_diff_hash == "net_hash_v2"
+            assert rec.reviewed_at == "2026-06-01T10:05:00Z"
+            assert rec.has_snapshot
+            assert std.text.from_utf8_lossy(rec.last_reviewed_snapshot.view_of()) == "pub fn total() -> i64 { 100 }\n"
+        }
+
+        // Re-reviewing with store_snapshot=true replaces the snapshot
+        let snap_v2 = std.bytes.of_str("pub fn total() -> i64 { 200 }\n")
+        assert glintdiff.store.save_file_review(
+            db_path,
+            sid,
+            "src/total.rs",
+            .Reviewed,
+            "net_hash_v3",
+            snap_v2.view_of(),
+            true,
+            hunks_v1.view_of(),
+            "2026-06-01T10:10:00Z",
+        )
+        let files2 = glintdiff.store.load_file_reviews(db_path, sid)
+        assert files2.get_view("src/total.rs") is .Some(_)
+        if files2.get_view("src/total.rs") is .Some(rec2) {
+            assert rec2.status is .Reviewed
+            assert rec2.has_snapshot
+            assert std.text.from_utf8_lossy(rec2.last_reviewed_snapshot.view_of()) == "pub fn total() -> i64 { 200 }\n"
+        }
+    }
+}
+
+// =============================================================================
+// 12. SQLite Hunk Review Auto-Promotion to File Reviewed
+// =============================================================================
+
+test "sqlite store save_hunk_review auto-promotes file to Reviewed when all hunks become Reviewed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-hunk-promo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = glintdiff.store.db_path_for(tmp.path())
+
+        let sid = glintdiff.store.get_or_create_session(
+            db_path,
+            glintdiff.store.SessionParams {
+                branch_name: "feat/hunks",
+                base_ref: "main",
+                merge_base_oid: "mb1",
+                head_oid: "h1",
+                now_iso: "2026-06-01T10:00:00Z",
+            },
+        )
+        assert sid > 0i64
+
+        let all_hunks: Vec<str> = ["hunk_1", "hunk_2", "hunk_3"]
+        let snap = std.bytes.of_str("fn complete() {}\n")
+
+        // Marking 1 of 3 and 2 of 3 hunks must NOT promote file yet
+        assert glintdiff.store.save_hunk_review(
+            db_path,
+            sid,
+            "src/multi.rs",
+            "hunk_1",
+            .Reviewed,
+            all_hunks.view_of(),
+            "net_multi",
+            snap.view_of(),
+            "2026-06-01T10:01:00Z",
+        )
+        assert glintdiff.store.load_file_reviews(db_path, sid).get_view("src/multi.rs") is .None
+
+        assert glintdiff.store.save_hunk_review(
+            db_path,
+            sid,
+            "src/multi.rs",
+            "hunk_2",
+            .Reviewed,
+            all_hunks.view_of(),
+            "net_multi",
+            snap.view_of(),
+            "2026-06-01T10:02:00Z",
+        )
+        assert glintdiff.store.load_file_reviews(db_path, sid).get_view("src/multi.rs") is .None
+
+        // Marking 3rd hunk auto-promotes file_reviews to Reviewed with snapshot
+        assert glintdiff.store.save_hunk_review(
+            db_path,
+            sid,
+            "src/multi.rs",
+            "hunk_3",
+            .Reviewed,
+            all_hunks.view_of(),
+            "net_multi",
+            snap.view_of(),
+            "2026-06-01T10:03:00Z",
+        )
+        let promoted = glintdiff.store.load_file_reviews(db_path, sid)
+        assert promoted.get_view("src/multi.rs") is .Some(_)
+        if promoted.get_view("src/multi.rs") is .Some(rec) {
+            assert rec.status is .Reviewed
+            assert rec.net_diff_hash == "net_multi"
+            assert rec.has_snapshot
+            assert std.text.from_utf8_lossy(rec.last_reviewed_snapshot.view_of()) == "fn complete() {}\n"
+        }
+
+        let per_file = glintdiff.store.load_hunk_reviews(db_path, sid, "src/multi.rs")
+        assert per_file.len() == 3u64
+        assert per_file.lookup("hunk_1") is .Some(.Reviewed)
+        assert per_file.lookup("hunk_2") is .Some(.Reviewed)
+        assert per_file.lookup("hunk_3") is .Some(.Reviewed)
+
+        let all_map = glintdiff.store.load_all_hunk_reviews(db_path, sid)
+        assert all_map.contains("src/multi.rs")
+
+        // Unreviewing one hunk demotes the previously Reviewed file back to Unreviewed
+        assert glintdiff.store.save_hunk_review(
+            db_path,
+            sid,
+            "src/multi.rs",
+            "hunk_2",
+            .Unreviewed,
+            all_hunks.view_of(),
+            "net_multi",
+            snap.view_of(),
+            "2026-06-01T10:04:00Z",
+        )
+        let demoted = glintdiff.store.load_file_reviews(db_path, sid)
+        assert demoted.get_view("src/multi.rs") is .Some(_)
+        if demoted.get_view("src/multi.rs") is .Some(rec_d) {
+            assert rec_d.status is .Unreviewed
+        }
+    }
+}
+
+// =============================================================================
+// 13. SQLite Hunk Review Flagging Preserves Prior Snapshot
+// =============================================================================
+
+test "sqlite store save_hunk_review flags file while preserving prior snapshot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-hunk-flag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = glintdiff.store.db_path_for(tmp.path())
+
+        let sid = glintdiff.store.get_or_create_session(
+            db_path,
+            glintdiff.store.SessionParams {
+                branch_name: "feat/flag-hunk",
+                base_ref: "main",
+                merge_base_oid: "mb1",
+                head_oid: "h1",
+                now_iso: "2026-06-01T10:00:00Z",
+            },
+        )
+        assert sid > 0i64
+
+        let all_hunks: Vec<str> = ["hh_1", "hh_2"]
+        let prior_snap = std.bytes.of_str("prior reviewed file contents\n")
+        assert glintdiff.store.save_file_review(
+            db_path,
+            sid,
+            "src/flag.rs",
+            .Reviewed,
+            "net_v1",
+            prior_snap.view_of(),
+            true,
+            all_hunks.view_of(),
+            "2026-06-01T10:01:00Z",
+        )
+
+        // Flagging a single hunk sets file status to Flagged without clobbering prior_snap
+        let new_snap = std.bytes.of_str("should not overwrite snapshot\n")
+        assert glintdiff.store.save_hunk_review(
+            db_path,
+            sid,
+            "src/flag.rs",
+            "hh_2",
+            .Flagged,
+            all_hunks.view_of(),
+            "net_v2",
+            new_snap.view_of(),
+            "2026-06-01T10:06:00Z",
+        )
+
+        let files = glintdiff.store.load_file_reviews(db_path, sid)
+        assert files.get_view("src/flag.rs") is .Some(_)
+        if files.get_view("src/flag.rs") is .Some(rec) {
+            assert rec.status is .Flagged
+            assert rec.net_diff_hash == "net_v2"
+            assert rec.has_snapshot
+            assert std.text.from_utf8_lossy(rec.last_reviewed_snapshot.view_of()) == "prior reviewed file contents\n"
+        }
+
+        let hunks = glintdiff.store.load_hunk_reviews(db_path, sid, "src/flag.rs")
+        assert hunks.lookup("hh_1") is .Some(.Reviewed)
+        assert hunks.lookup("hh_2") is .Some(.Flagged)
+    }
+}
+
+// =============================================================================
+// 14. SQLite Comment CRUD, edited_at & Cascade Delete to Replies
+// =============================================================================
+
+test "sqlite store comment CRUD sets edited_at on edit and cascades delete to replies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-comments")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = glintdiff.store.db_path_for(tmp.path())
+
+        let sid = glintdiff.store.get_or_create_session(
+            db_path,
+            glintdiff.store.SessionParams {
+                branch_name: "feat/comments",
+                base_ref: "main",
+                merge_base_oid: "mb1",
+                head_oid: "h1",
+                now_iso: "2026-06-01T10:00:00Z",
+            },
+        )
+        assert sid > 0i64
+
+        // Create comment c1
+        let c1 = glintdiff.store.save_comment(
+            db_path,
+            sid,
+            glintdiff.model.CommentDraft {
+                editing_id: 0i64,
+                path: "src/pricing.rs",
+                anchor_kind: .Range,
+                side: .New,
+                start_line: 10u64,
+                end_line: 14u64,
+                hunk_hash: "hh_1",
+                label: "change",
+                blocking: false,
+                body: "Initial body",
+                snippet: "let x = a / b;",
+            },
+            "2026-06-01T10:01:00Z",
+        )
+        assert c1 > 0i64
+
+        let initial_list = glintdiff.store.load_comments(db_path, sid)
+        assert initial_list.len() == 1u64
+        assert initial_list[0u64].id == c1
+        assert initial_list[0u64].anchor_kind is .Range
+        assert initial_list[0u64].start_line == 10u64
+        assert initial_list[0u64].end_line == 14u64
+        assert initial_list[0u64].edited_at == ""
+        assert initial_list[0u64].created_at == "2026-06-01T10:01:00Z"
+        assert initial_list[0u64].updated_at == "2026-06-01T10:01:00Z"
+
+        // Edit comment c1 -> updates label, blocking, body, updated_at, and sets edited_at
+        let edited_id = glintdiff.store.save_comment(
+            db_path,
+            sid,
+            glintdiff.model.CommentDraft {
+                editing_id: c1,
+                path: "src/pricing.rs",
+                anchor_kind: .Range,
+                side: .New,
+                start_line: 10u64,
+                end_line: 14u64,
+                hunk_hash: "hh_1",
+                label: "blocker",
+                blocking: true,
+                body: "Must guard denominator == 0",
+                snippet: "let x = a / b;",
+            },
+            "2026-06-01T10:05:00Z",
+        )
+        assert edited_id == c1
+
+        // Add 2 replies to c1 and a sibling comment c2 with 1 reply
+        let r1 = glintdiff.store.add_comment_reply(
+            db_path,
+            c1,
+            .Agent,
+            "coding-agent",
+            "Added zero guard",
+            "2026-06-01T10:06:00Z",
+        )
+        let r2 = glintdiff.store.add_comment_reply(
+            db_path,
+            c1,
+            .Human,
+            "niklas",
+            "Thanks, please add a test too",
+            "2026-06-01T10:07:00Z",
+        )
+        assert r1 > 0i64 && r2 > r1
+
+        let c2 = glintdiff.store.save_comment(
+            db_path,
+            sid,
+            glintdiff.model.CommentDraft {
+                editing_id: 0i64,
+                path: "src/lib.rs",
+                anchor_kind: .File,
+                side: .New,
+                start_line: 1u64,
+                end_line: 1u64,
+                label: "nit",
+                blocking: false,
+                body: "Keep sibling comment",
+                snippet: "",
+            },
+            "2026-06-01T10:08:00Z",
+        )
+        assert c2 > c1
+        let r3 = glintdiff.store.add_comment_reply(
+            db_path,
+            c2,
+            .Human,
+            "niklas",
+            "Sibling reply stays",
+            "2026-06-01T10:09:00Z",
+        )
+        assert r3 > 0i64
+
+        let before_del = glintdiff.store.load_comments(db_path, sid)
+        assert before_del.len() == 2u64
+        assert before_del[0u64].label == "blocker"
+        assert before_del[0u64].blocking
+        assert before_del[0u64].body == "Must guard denominator == 0"
+        assert before_del[0u64].created_at == "2026-06-01T10:01:00Z"
+        assert before_del[0u64].updated_at == "2026-06-01T10:05:00Z"
+        assert before_del[0u64].edited_at == "2026-06-01T10:05:00Z"
+        assert before_del[0u64].replies.len() == 2u64
+        assert before_del[0u64].replies[0u64].author_kind is .Agent
+        assert before_del[0u64].replies[1u64].author_kind is .Human
+
+        // Delete c1 -> must cascade delete its 2 replies while preserving c2 and its reply
+        assert glintdiff.store.delete_comment(db_path, c1)
+        let after_del = glintdiff.store.load_comments(db_path, sid)
+        assert after_del.len() == 1u64
+        assert after_del[0u64].id == c2
+        assert after_del[0u64].replies.len() == 1u64
+        assert after_del[0u64].replies[0u64].id == r3
+
+        // Confirm directly in SQLite that zero orphaned reply rows remain for c1
+        let db = bsqlite.Database.open(db_path)?
+        defer bsqlite.Database.close(move db)
+        let cnt_params: Vec<bsqlite.OwnedVal> = [.Int(c1)]
+        let cnt_rs = db.query_params("SELECT COUNT(*) FROM comment_replies WHERE comment_id = ?", cnt_params.view_of())?
+        assert cnt_rs.len() == 1u64
+        assert cell_int(cnt_rs, 0u64, 0u64, -1i64) == 0i64
+    }
+}
+
+// =============================================================================
+// 15. SQLite set_comment_state Resets Collapsed & Updates state_changed_at
+// =============================================================================
+
+test "sqlite store set_comment_state resets collapsed override and updates state_changed_at" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-state")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = glintdiff.store.db_path_for(tmp.path())
+
+        let sid = glintdiff.store.get_or_create_session(
+            db_path,
+            glintdiff.store.SessionParams {
+                branch_name: "feat/state",
+                base_ref: "main",
+                merge_base_oid: "mb1",
+                head_oid: "h1",
+                now_iso: "2026-06-01T10:00:00Z",
+            },
+        )
+        assert sid > 0i64
+
+        let cid = glintdiff.store.save_comment(
+            db_path,
+            sid,
+            glintdiff.model.CommentDraft {
+                editing_id: 0i64,
+                path: "src/app.rs",
+                anchor_kind: .Line,
+                side: .New,
+                start_line: 22u64,
+                end_line: 22u64,
+                label: "question",
+                blocking: false,
+                body: "Should this retry?",
+                snippet: "",
+            },
+            "2026-06-01T10:01:00Z",
+        )
+        assert cid > 0i64
+
+        // Manually fold the Open comment
+        assert glintdiff.store.set_comment_fold(db_path, cid, 1i64)
+        let c_folded = glintdiff.store.load_comments(db_path, sid)
+        assert c_folded.len() == 1u64
+        assert c_folded[0u64].collapsed == 1i64
+        assert c_folded[0u64].state_changed_at == ""
+        assert glintdiff.store.is_comment_folded(c_folded[0u64])
+
+        // Transitioning to Addressed clears collapsed -> NULL (-1) and stamps state_changed_at
+        assert glintdiff.store.set_comment_state(db_path, cid, .Addressed, "2026-06-01T10:15:00Z")
+        let c_addr = glintdiff.store.load_comments(db_path, sid)
+        assert c_addr[0u64].state is .Addressed
+        assert c_addr[0u64].collapsed == -1i64
+        assert c_addr[0u64].state_changed_at == "2026-06-01T10:15:00Z"
+        assert c_addr[0u64].updated_at == "2026-06-01T10:15:00Z"
+        assert glintdiff.store.is_comment_folded(c_addr[0u64])
+
+        // Manually expand the Addressed comment, then reopen -> resets collapsed -> -1 again
+        assert glintdiff.store.set_comment_fold(db_path, cid, 0i64)
+        let c_exp = glintdiff.store.load_comments(db_path, sid)
+        assert c_exp[0u64].collapsed == 0i64
+        assert !glintdiff.store.is_comment_folded(c_exp[0u64])
+
+        assert glintdiff.store.set_comment_state(db_path, cid, .Open, "2026-06-01T10:20:00Z")
+        let c_open = glintdiff.store.load_comments(db_path, sid)
+        assert c_open[0u64].state is .Open
+        assert c_open[0u64].collapsed == -1i64
+        assert c_open[0u64].state_changed_at == "2026-06-01T10:20:00Z"
+        assert !glintdiff.store.is_comment_folded(c_open[0u64])
+
+        // Explicit reset via set_comment_fold(..., -1) also clears override
+        assert glintdiff.store.set_comment_fold(db_path, cid, 1i64)
+        assert glintdiff.store.set_comment_fold(db_path, cid, -1i64)
+        let c_reset = glintdiff.store.load_comments(db_path, sid)
+        assert c_reset[0u64].collapsed == -1i64
+    }
+}
+
+// =============================================================================
+// 16. SQLite read_review_glance Strictly Read-Only
+// =============================================================================
+
+test "sqlite store read_review_glance is strictly read-only and never creates missing db file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-glance")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = glintdiff.store.db_path_for(tmp.path())
+
+        // Missing DB: read_review_glance returns .None and never touches disk
+        assert !(std.sys.Fs.exists(db_path) ?? true)
+        assert glintdiff.store.read_review_glance(db_path, "feat/missing") is .None
+        assert !(std.sys.Fs.exists(db_path) ?? true)
+
+        // Read helpers on missing DB also do not create the file
+        assert glintdiff.store.load_file_reviews(db_path, 1i64).len() == 0u64
+        assert glintdiff.store.load_hunk_reviews(db_path, 1i64, "a.rs").len() == 0u64
+        assert glintdiff.store.load_all_hunk_reviews(db_path, 1i64).len() == 0u64
+        assert glintdiff.store.load_comments(db_path, 1i64).len() == 0u64
+        assert !(std.sys.Fs.exists(db_path) ?? true)
+
+        // Populate a session and verify glance counts
+        let sid = glintdiff.store.get_or_create_session(
+            db_path,
+            glintdiff.store.SessionParams {
+                branch_name: "feat/glance",
+                base_ref: "main",
+                merge_base_oid: "mb_1",
+                head_oid: "deadbeef4242",
+                now_iso: "2026-06-01T10:00:00Z",
+            },
+        )
+        assert sid > 0i64
+
+        // Unknown branch returns .None
+        assert glintdiff.store.read_review_glance(db_path, "feat/unknown") is .None
+
+        let empty_snap: Vec<u8> = []
+        let no_hunks: Vec<str> = []
+        assert glintdiff.store.save_file_review(db_path, sid, "a.rs", .Reviewed, "ha", empty_snap.view_of(), false, no_hunks.view_of(), "2026-06-01T10:01:00Z")
+        assert glintdiff.store.save_file_review(db_path, sid, "b.rs", .Reviewed, "hb", empty_snap.view_of(), false, no_hunks.view_of(), "2026-06-01T10:01:00Z")
+        assert glintdiff.store.save_file_review(db_path, sid, "c.rs", .Flagged, "hc", empty_snap.view_of(), false, no_hunks.view_of(), "2026-06-01T10:01:00Z")
+        assert glintdiff.store.save_file_review(db_path, sid, "d.rs", .Question, "hd", empty_snap.view_of(), false, no_hunks.view_of(), "2026-06-01T10:01:00Z")
+
+        let c_open1 = glintdiff.store.save_comment(
+            db_path,
+            sid,
+            glintdiff.model.CommentDraft { path: "a.rs", label: "change", body: "open 1" },
+            "2026-06-01T10:02:00Z",
+        )
+        let c_open2 = glintdiff.store.save_comment(
+            db_path,
+            sid,
+            glintdiff.model.CommentDraft { path: "b.rs", label: "nit", body: "open 2" },
+            "2026-06-01T10:02:30Z",
+        )
+        let c_resolved = glintdiff.store.save_comment(
+            db_path,
+            sid,
+            glintdiff.model.CommentDraft { path: "c.rs", label: "blocker", blocking: true, body: "resolved" },
+            "2026-06-01T10:03:00Z",
+        )
+        assert c_open1 > 0i64 && c_open2 > 0i64 && c_resolved > 0i64
+        assert glintdiff.store.set_comment_state(db_path, c_resolved, .Resolved, "2026-06-01T10:04:00Z")
+
+        let glance_opt = glintdiff.store.read_review_glance(db_path, "feat/glance")
+        assert glance_opt is .Some(_)
+        if glance_opt is .Some(g) {
+            assert g.reviewed_files == 2u64
+            assert g.flagged_files == 1u64
+            assert g.open_comments == 2u64
+            assert g.last_opened_head == "deadbeef4242"
+        }
+    }
+}
+
+// =============================================================================
+// 17. Export AiPrompt Priority Ordering
+// =============================================================================
+
+test "export AiPrompt prioritizes blocking and blocker->change->question->nit->comment order" {
+    let custom = sample_custom_labels()
+    let files: Vec<glintdiff.model.FileChangeStat> = [
+        glintdiff.model.FileChangeStat {
+            path: "src/pricing.rs",
+            kind: .Modified,
+            additions: 18u64,
+            deletions: 4u64,
+            status: .Stale,
+            open_comments: 7u64,
+        },
+        glintdiff.model.FileChangeStat {
+            path: "src/lib.rs",
+            kind: .Modified,
+            additions: 2u64,
+            deletions: 1u64,
+            status: .Reviewed,
+        },
+    ]
+
+    // Intentionally supply comments out of order, including a blocking `nit` override and a custom label
+    let comments: Vec<glintdiff.model.ReviewComment> = [
+        glintdiff.model.ReviewComment {
+            id: 1i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 10u64,
+            label: "perf",
+            blocking: false,
+            state: .Open,
+            body: "MARKER_CUSTOM_PERF",
+        },
+        glintdiff.model.ReviewComment {
+            id: 2i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 12u64,
+            label: "comment",
+            blocking: false,
+            state: .Open,
+            body: "MARKER_COMMENT",
+        },
+        glintdiff.model.ReviewComment {
+            id: 3i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 14u64,
+            label: "nit",
+            blocking: false,
+            state: .Open,
+            body: "MARKER_NIT",
+        },
+        glintdiff.model.ReviewComment {
+            id: 4i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 16u64,
+            label: "question",
+            blocking: false,
+            state: .Open,
+            body: "MARKER_QUESTION",
+        },
+        glintdiff.model.ReviewComment {
+            id: 5i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 18u64,
+            label: "change",
+            blocking: false,
+            state: .Open,
+            body: "MARKER_CHANGE",
+        },
+        glintdiff.model.ReviewComment {
+            id: 6i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 20u64,
+            label: "nit",
+            blocking: true,
+            state: .Open,
+            body: "MARKER_BLOCKING_NIT",
+        },
+        glintdiff.model.ReviewComment {
+            id: 7i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 22u64,
+            label: "blocker",
+            blocking: true,
+            state: .Open,
+            body: "MARKER_BLOCKER",
+        },
+    ]
+
+    let out = glintdiff.export.render_export(
+        sample_export_ctx(),
+        files.view_of(),
+        comments.view_of(),
+        .AiPrompt,
+        false,
+        custom.view_of(),
+    )
+
+    assert out.contains("# Code Review Feedback")
+    assert out.contains("head: `abcdef12`")
+    assert out.contains("merge-base: `12345678`")
+    assert out.contains("## Files Needing Attention")
+    assert out.contains("[NIT · BLOCKING]")
+    assert out.contains("Comments: 7 (2 blocking, 7 open, 0 addressed)")
+
+    let p_blocker = out.find("MARKER_BLOCKER")?
+    let p_blk_nit = out.find("MARKER_BLOCKING_NIT")?
+    let p_change = out.find("MARKER_CHANGE")?
+    let p_question = out.find("MARKER_QUESTION")?
+    let p_nit = out.find("MARKER_NIT")?
+    let p_comment = out.find("MARKER_COMMENT")?
+    let p_custom = out.find("MARKER_CUSTOM_PERF")?
+
+    assert p_blocker < p_blk_nit
+    assert p_blk_nit < p_change
+    assert p_change < p_question
+    assert p_question < p_nit
+    assert p_nit < p_comment
+    assert p_comment < p_custom
+}
+
+// =============================================================================
+// 18. Export Markdown File Table, Grouped Comments & Replies
+// =============================================================================
+
+test "export Markdown renders file summary table, grouped comments, and replies" {
+    let custom = sample_custom_labels()
+    let files: Vec<glintdiff.model.FileChangeStat> = [
+        glintdiff.model.FileChangeStat {
+            path: "src/alpha.rs",
+            kind: .Modified,
+            additions: 10u64,
+            deletions: 2u64,
+            status: .Flagged,
+            open_comments: 1u64,
+            addressed_comments: 1u64,
+        },
+        glintdiff.model.FileChangeStat {
+            path: "src/beta.rs",
+            kind: .Added,
+            additions: 25u64,
+            deletions: 0u64,
+            status: .Reviewed,
+            open_comments: 1u64,
+        },
+    ]
+
+    let comments: Vec<glintdiff.model.ReviewComment> = [
+        glintdiff.model.ReviewComment {
+            id: 10i64,
+            path: "src/beta.rs",
+            anchor_kind: .Range,
+            side: .New,
+            start_line: 5u64,
+            end_line: 8u64,
+            label: "nit",
+            blocking: false,
+            state: .Open,
+            body: "Beta range nit",
+            snippet: "fn beta() -> u64 { 1 }",
+            replies: [],
+        },
+        glintdiff.model.ReviewComment {
+            id: 11i64,
+            path: "",
+            anchor_kind: .Branch,
+            side: .New,
+            start_line: 0u64,
+            label: "question",
+            blocking: false,
+            state: .Open,
+            body: "Overall branch design question",
+            replies: [],
+        },
+        glintdiff.model.ReviewComment {
+            id: 12i64,
+            path: "src/alpha.rs",
+            anchor_kind: .Line,
+            side: .Old,
+            start_line: 42u64,
+            label: "change",
+            blocking: true,
+            state: .Addressed,
+            body: "Clamp negative input",
+            snippet: "let sub = subtotal.max(0);",
+            replies: [
+                make_reply(1i64, 12i64, .Agent, "coding-agent", "Clamped in commit abc123", "2026-06-01T10:15:00Z"),
+                make_reply(2i64, 12i64, .Human, "niklas", "Verified locally", "2026-06-01T10:20:00Z"),
+            ],
+        },
+    ]
+
+    let md = glintdiff.export.render_export(
+        sample_export_ctx(),
+        files.view_of(),
+        comments.view_of(),
+        .Markdown,
+        false,
+        custom.view_of(),
+    )
+
+    assert md.contains("# Code Review Report — `feat/review-parity`")
+    assert md.contains("## File Status Summary")
+    assert md.contains("| Status | File | Kind | Changes | Comments |")
+    assert md.contains("| Flagged | `src/alpha.rs` | M | +10 / -2 | 1 open, 1 addressed |")
+    assert md.contains("| Reviewed | `src/beta.rs` | A | +25 / -0 | 1 |")
+    assert md.contains("## Review Comments")
+
+    // Grouping order: Branch-level first, then src/alpha.rs, then src/beta.rs
+    let pos_branch = md.find("### `Branch-level`")?
+    let pos_alpha = md.find("### `src/alpha.rs`")?
+    let pos_beta = md.find("### `src/beta.rs`")?
+    assert pos_branch < pos_alpha
+    assert pos_alpha < pos_beta
+
+    // Anchor formatting, snippet code block, and threaded replies
+    assert md.contains("`src/alpha.rs:42 (old)`")
+    assert md.contains("`src/beta.rs:5-8`")
+    assert md.contains("let sub = subtotal.max(0);")
+    assert md.contains("- **coding-agent** (agent, 2026-06-01T10:15:00Z): Clamped in commit abc123")
+    assert md.contains("- **niklas** (human, 2026-06-01T10:20:00Z): Verified locally")
+}
+
+// =============================================================================
+// 19. Export Pretty JSON Escaping & Roundtrip Parsing
+// =============================================================================
+
+test "export Json produces valid pretty JSON with escaped quotes, newlines, and backslashes" {
+    let custom = sample_custom_labels()
+    let files: Vec<glintdiff.model.FileChangeStat> = [
+        glintdiff.model.FileChangeStat {
+            path: "src/escape.rs",
+            kind: .Modified,
+            additions: 3u64,
+            deletions: 1u64,
+            net_diff_hash: "deadbeef",
+            status: .Flagged,
+            open_comments: 1u64,
+        },
+    ]
+
+    let tricky_body = "Handle \"quoted\" paths like C:\\Users\\dev\\file.txt\nand second line"
+    let tricky_snippet = "let p = \"C:\\\\tmp\\\\out\";\nprintln!(\"{p}\");"
+    let tricky_reply = "Escaped \\\"ok\\\" on\ntwo lines"
+
+    let comments: Vec<glintdiff.model.ReviewComment> = [
+        glintdiff.model.ReviewComment {
+            id: 77i64,
+            path: "src/escape.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 9u64,
+            end_line: 9u64,
+            hunk_hash: "hh_esc",
+            label: "blocker",
+            blocking: true,
+            state: .Open,
+            body: tricky_body.clone(),
+            snippet: tricky_snippet.clone(),
+            created_at: "2026-06-01T10:00:00Z",
+            updated_at: "2026-06-01T10:01:00Z",
+            replies: [
+                make_reply(5i64, 77i64, .Agent, "agent-1", tricky_reply, "2026-06-01T10:02:00Z"),
+            ],
+        },
+    ]
+
+    let json_text = glintdiff.export.render_export(
+        sample_export_ctx(),
+        files.view_of(),
+        comments.view_of(),
+        .Json,
+        false,
+        custom.view_of(),
+    )
+
+    // Pretty-printed JSON contains newlines and indentation
+    assert json_text.contains("\n  \"branch\"")
+
+    // Parse strictly with std.json.Cursor and assert exact decoded strings
+    let raw = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(raw.view_of())
+    assert cur.field("branch")?.as_str()? == "feat/review-parity"
+    assert cur.field("base_ref")?.as_str()? == "main"
+    assert !cur.field("include_resolved")?.as_bool()?
+
+    let summary = cur.field("summary")?
+    assert summary.field("total_files")?.as_u64()? == 1u64
+    assert summary.field("flagged_files")?.as_u64()? == 1u64
+    assert summary.field("total_comments")?.as_u64()? == 1u64
+    assert summary.field("blocking_comments")?.as_u64()? == 1u64
+
+    let c_arr = cur.field("comments")?
+    let c0 = c_arr.index(0u64)?
+    assert c0.field("id")?.as_i64()? == 77i64
+    assert c0.field("label")?.as_str()? == "blocker"
+    assert c0.field("blocking")?.as_bool()?
+    assert c0.field("body")?.as_str()? == tricky_body
+    assert c0.field("snippet")?.as_str()? == tricky_snippet
+    assert c0.field("written")?.as_str()? == "blocker: $tricky_body"
+
+    let r_arr = c0.field("replies")?
+    let r0 = r_arr.index(0u64)?
+    assert r0.field("id")?.as_i64()? == 5i64
+    assert r0.field("author_kind")?.as_str()? == "agent"
+    assert r0.field("body")?.as_str()? == tricky_reply
+}
+
+// =============================================================================
+// 20. Export include_resolved Filtering Across All Formats
+// =============================================================================
+
+test "export respects include_resolved=false vs include_resolved=true" {
+    let custom = sample_custom_labels()
+    let files: Vec<glintdiff.model.FileChangeStat> = [
+        glintdiff.model.FileChangeStat {
+            path: "src/filter.rs",
+            kind: .Modified,
+            additions: 5u64,
+            deletions: 1u64,
+            status: .Unreviewed,
+            open_comments: 1u64,
+            addressed_comments: 1u64,
+        },
+    ]
+    let comments: Vec<glintdiff.model.ReviewComment> = [
+        glintdiff.model.ReviewComment {
+            id: 1i64,
+            path: "src/filter.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 5u64,
+            label: "change",
+            blocking: false,
+            state: .Open,
+            body: "OPEN_COMMENT_TOKEN",
+        },
+        glintdiff.model.ReviewComment {
+            id: 2i64,
+            path: "src/filter.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 10u64,
+            label: "question",
+            blocking: false,
+            state: .Addressed,
+            body: "ADDRESSED_COMMENT_TOKEN",
+        },
+        glintdiff.model.ReviewComment {
+            id: 3i64,
+            path: "src/filter.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 15u64,
+            label: "nit",
+            blocking: false,
+            state: .Resolved,
+            body: "RESOLVED_COMMENT_TOKEN",
+        },
+    ]
+
+    // AiPrompt
+    let ai_exc = glintdiff.export.render_export(sample_export_ctx(), files.view_of(), comments.view_of(), .AiPrompt, false, custom.view_of())
+    let ai_inc = glintdiff.export.render_export(sample_export_ctx(), files.view_of(), comments.view_of(), .AiPrompt, true, custom.view_of())
+    assert ai_exc.contains("OPEN_COMMENT_TOKEN")
+    assert ai_exc.contains("ADDRESSED_COMMENT_TOKEN")
+    assert !ai_exc.contains("RESOLVED_COMMENT_TOKEN")
+    assert ai_exc.contains("Comments: 2 (0 blocking, 1 open, 1 addressed)")
+    assert ai_inc.contains("OPEN_COMMENT_TOKEN")
+    assert ai_inc.contains("ADDRESSED_COMMENT_TOKEN")
+    assert ai_inc.contains("RESOLVED_COMMENT_TOKEN")
+    assert ai_inc.contains("Comments: 3 (0 blocking, 1 open, 1 addressed, 1 resolved)")
+
+    // Markdown
+    let md_exc = glintdiff.export.render_export(sample_export_ctx(), files.view_of(), comments.view_of(), .Markdown, false, custom.view_of())
+    let md_inc = glintdiff.export.render_export(sample_export_ctx(), files.view_of(), comments.view_of(), .Markdown, true, custom.view_of())
+    assert md_exc.contains("OPEN_COMMENT_TOKEN")
+    assert md_exc.contains("ADDRESSED_COMMENT_TOKEN")
+    assert !md_exc.contains("RESOLVED_COMMENT_TOKEN")
+    assert md_exc.contains("**Comments exported:** 2")
+    assert md_inc.contains("RESOLVED_COMMENT_TOKEN")
+    assert md_inc.contains("**Comments exported:** 3")
+
+    // JSON
+    let js_exc = glintdiff.export.render_export(sample_export_ctx(), files.view_of(), comments.view_of(), .Json, false, custom.view_of())
+    let js_inc = glintdiff.export.render_export(sample_export_ctx(), files.view_of(), comments.view_of(), .Json, true, custom.view_of())
+
+    let raw_exc = std.bytes.of_str(js_exc)
+    let cur_exc = std.json.Cursor.new(raw_exc.view_of())
+    assert !cur_exc.field("include_resolved")?.as_bool()?
+    assert cur_exc.field("summary")?.field("total_comments")?.as_u64()? == 2u64
+
+    let raw_inc = std.bytes.of_str(js_inc)
+    let cur_inc = std.json.Cursor.new(raw_inc.view_of())
+    assert cur_inc.field("include_resolved")?.as_bool()?
+    assert cur_inc.field("summary")?.field("total_comments")?.as_u64()? == 3u64
+}
+
+// =============================================================================
+// 21. Cross-Platform Path Helpers
+// =============================================================================
+
+test "recent_file_path and demo_repo_dir return non-empty cross-platform paths" {
+    // Under live host environment
+    provide { std.sys.Host } {
+        let rp = glintdiff.recent.recent_file_path()
+        let dp = glintdiff.git_ops.demo_repo_dir()
+        assert !rp.is_empty()
+        assert rp.ends_with("recent.json")
+        assert rp.contains("glintdiff")
+        assert !dp.is_empty()
+        assert dp.ends_with("glintdiff_blood_demo_repo")
+    }
+
+    // Under empty test environment (verifies safe fallback paths with zero env vars)
+    provide { std.sys.Env.Test } {
+        let rp_fallback = glintdiff.recent.recent_file_path()
+        let dp_fallback = glintdiff.git_ops.demo_repo_dir()
+        assert !rp_fallback.is_empty()
+        assert rp_fallback.ends_with("recent.json")
+        assert !dp_fallback.is_empty()
+        assert dp_fallback.ends_with("glintdiff_blood_demo_repo")
+
+        // With synthetic env vars populated for macOS / Linux / Windows
+        std.sys.Env.Test.set("HOME", "/sandbox/home")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/sandbox/xdg")
+        std.sys.Env.Test.set("APPDATA", "/sandbox/appdata")
+        std.sys.Env.Test.set("TMPDIR", "/sandbox/tmp")
+        std.sys.Env.Test.set("TEMP", "/sandbox/tmp")
+
+        let rp_seeded = glintdiff.recent.recent_file_path()
+        let dp_seeded = glintdiff.git_ops.demo_repo_dir()
+        assert rp_seeded.starts_with("/sandbox/")
+        assert rp_seeded.ends_with("recent.json")
+        assert dp_seeded.starts_with("/sandbox/tmp")
+        assert dp_seeded.ends_with("glintdiff_blood_demo_repo")
+    }
+}
+
+// =============================================================================
+// 22. Recent Repository Store (MRU, Deduplication, 12-Repo Cap, Remove, Clear)
+// =============================================================================
+
+test "recent repo store records MRU order, deduplicates, enforces 12-repo cap, removes, and clears" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-recent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fake_home = std.path.normalize(tmp.path())
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", std.path.join(fake_home, ".config"))
+            std.sys.Env.Test.set("APPDATA", std.path.join(fake_home, "appdata"))
+            std.sys.Env.Test.set("USERPROFILE", fake_home)
+
+            // Safety guard: guarantee all persistence targets only our TempDir
+            let store_path = glintdiff.recent.recent_file_path()
+            assert store_path.starts_with(fake_home)
+            assert !(std.sys.Fs.exists(store_path) ?? true)
+
+            // Empty initially
+            assert glintdiff.recent.load_recent_paths().len() == 0u64
+
+            let repo_a = std.path.normalize(std.path.join(fake_home, "repos/alpha"))
+            let repo_b = std.path.normalize(std.path.join(fake_home, "repos/beta"))
+            let repo_c = std.path.normalize(std.path.join(fake_home, "repos/gamma"))
+
+            let _ = glintdiff.recent.record_recent_repo(repo_a, "2026-06-01T10:00:00Z")
+            let _ = glintdiff.recent.record_recent_repo(repo_b, "2026-06-01T10:01:00Z")
+            let list3 = glintdiff.recent.record_recent_repo(repo_c, "2026-06-01T10:02:00Z")
+            assert list3.len() == 3u64
+            assert list3[0u64].0 == repo_c
+            assert list3[1u64].0 == repo_b
+            assert list3[2u64].0 == repo_a
+
+            // Re-recording alpha (with trailing slash) deduplicates and moves it to index 0
+            let dedup = glintdiff.recent.record_recent_repo("${repo_a}/", "2026-06-01T10:05:00Z")
+            assert dedup.len() == 3u64
+            assert dedup[0u64].0 == repo_a
+            assert dedup[0u64].1 == "2026-06-01T10:05:00Z"
+            assert dedup[1u64].0 == repo_c
+            assert dedup[2u64].0 == repo_b
+
+            // Record 12 more distinct repos -> enforces MAX_RECENT_REPOSITORIES (12) cap
+            for i in 1u64..=12u64 {
+                let p = std.path.normalize(std.path.join(fake_home, "repos/cap_$i"))
+                let _ = glintdiff.recent.record_recent_repo(p, "2026-06-01T11:00:$i")
+            }
+
+            let capped = glintdiff.recent.load_recent_paths()
+            assert capped.len() == glintdiff.model.MAX_RECENT_REPOSITORIES
+            assert capped.len() == 12u64
+            let newest = std.path.normalize(std.path.join(fake_home, "repos/cap_12"))
+            let oldest_kept = std.path.normalize(std.path.join(fake_home, "repos/cap_1"))
+            assert capped[0u64].0 == newest
+            assert capped[11u64].0 == oldest_kept
+            for entry in capped {
+                assert entry.0 != repo_a
+                assert entry.0 != repo_b
+                assert entry.0 != repo_c
+            }
+
+            // Remove one repo -> drops to 11 while preserving MRU ordering
+            let to_remove = std.path.normalize(std.path.join(fake_home, "repos/cap_6"))
+            let after_remove = glintdiff.recent.remove_recent_repo(to_remove)
+            assert after_remove.len() == 11u64
+            assert after_remove[0u64].0 == newest
+            assert after_remove[10u64].0 == oldest_kept
+            for entry in after_remove {
+                assert entry.0 != to_remove
+            }
+
+            // Reload from disk confirms removal persisted
+            let reloaded = glintdiff.recent.load_recent_paths()
+            assert reloaded.len() == 11u64
+
+            // Clear deletes the persisted file and returns empty list
+            glintdiff.recent.clear_recent_repos()
+            assert glintdiff.recent.load_recent_paths().len() == 0u64
+            assert !(std.sys.Fs.exists(store_path) ?? true)
+        }
+    }
+}

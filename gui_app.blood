@@ -1,0 +1,2357 @@
+namespace glintdiff.gui
+
+/// Renders the GlintDiff brand badge with the authentic Dark/Light GlintDiff icon (never accent-tinted).
+priv fn draw_brand_emblem(mut v: ui.View<glintdiff.model.Msg>, p: glintdiff.theme.GuiPalette) {
+    let badge_st = glintdiff.theme.glass_pill_style(mut v, p.glass_pill, p.border, if p.is_glass { 0.24 } else { 0.0 }, p.is_glass)
+    let lbl_st = v.style(ui.Style { font: glintdiff.theme.font_bold(12.0), color: .Some(p.text) })
+    v.row("brand_badge", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: badge_st }) { mut v =>
+        v.on_click(.OpenAbout)
+        glintdiff.theme.draw_glintdiff_icon(mut v, "brand_ic", 18.0, p.is_light)
+        v.text("brand_txt", "GlintDiff", lbl_st)
+    }
+}
+
+/// Renders a compact capsule pill button inside the top command deck.
+priv fn draw_mode_pill(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    label: str,
+    active: bool,
+    msg: glintdiff.model.Msg,
+) {
+    let st = if active {
+        if p.is_glass {
+            v.style(ui.Style {
+                gradient: .Some(ui.Gradient { from: p.accent, to: p.accent_alt, vertical: false, rim_alpha: 0.30 })
+                border_w: 1.0
+                border: .Some(p.accent.with_alpha(0.85))
+                corners: .Capsule
+                pad: ui.Insets.xy(7.0, 3.0)
+                shadow_blur: 8.0
+                shadow_dy: 1.5
+                shadow_alpha: if p.is_light { 0.14 } else { 0.28 }
+                animate: true
+            })
+        } else {
+            v.style(ui.Style {
+                bg: .Some(p.accent)
+                border_w: 1.0
+                border: .Some(p.accent.with_alpha(0.90))
+                corners: .Capsule
+                pad: ui.Insets.xy(7.0, 3.0)
+                animate: true
+            })
+        }
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(p.hover)
+            corners: .Capsule
+            pad: ui.Insets.xy(6.5, 3.0)
+            animate: true
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        font: if active { glintdiff.theme.font_semibold(10.5) } else { glintdiff.theme.font_medium(10.5) }
+        color: .Some(if active { p.on_accent } else { p.text_secondary })
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(msg.clone())
+        v.text("${key}_t", label, txt_st)
+    }
+}
+
+/// Renders an icon-only glass/matte toggle button in the top command deck.
+priv fn draw_icon_pill(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    symbol: str,
+    active: bool,
+    msg: glintdiff.model.Msg,
+) {
+    let st = if active {
+        glintdiff.theme.glass_pill_style(mut v, p.accent_soft, p.border_glow, if p.is_glass { 0.32 } else { 0.0 }, p.is_glass)
+    } else {
+        glintdiff.theme.glass_pill_style(mut v, p.glass_pill, p.border, if p.is_glass { 0.16 } else { 0.0 }, p.is_glass)
+    }
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg.clone())
+        glintdiff.theme.sf_icon(mut v, "${key}_ic", symbol, 12.5, if active { p.accent } else { p.text_secondary })
+    }
+}
+
+/// Renders the visual review progress capsule with mini accent completion bar + live loading spinner.
+priv fn draw_progress_pill(mut v: ui.View<glintdiff.model.Msg>, p: glintdiff.theme.GuiPalette, s: glintdiff.model.AppState) {
+    let (reviewed, total, stale, notes) = glintdiff.state.review_progress_counts(s)
+    let pill_st = glintdiff.theme.glass_pill_style(mut v, p.tray_bg, p.border, if p.is_glass { 0.18 } else { 0.0 }, p.is_glass)
+    let txt_st = v.style(ui.Style { font: glintdiff.theme.font_medium(11.0), color: .Some(p.text_secondary) })
+    let stale_st = v.style(ui.Style { font: glintdiff.theme.font_semibold(11.0), color: .Some(p.warn) })
+    let track_st = v.style(ui.Style {
+        bg: .Some(p.border.with_alpha(0.32))
+        corners: .Capsule
+    })
+    let frac: f32 = if total == 0 { 0.0 } else { (reviewed.to_f64() / total.to_f64()).to_f32() }
+    let bar_w: f32 = (frac * 34.0).clamp(0.0, 34.0)
+    let fill_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: p.accent, to: p.add_fg, vertical: false })
+        corners: .Capsule
+    })
+
+    v.row("prog_pill", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: pill_st }) { mut v =>
+        if s.diff_loading {
+            ui.kit.spinner(mut v, "prog_spin", 11.0, p.accent)
+        } else {
+            v.row("prog_track", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+                if bar_w > 1.0 {
+                    v.rect("prog_fill", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 6.0 }, style: fill_st })
+                }
+            }
+        }
+        v.text("prog_rev", "$reviewed/$total", txt_st)
+        if stale > 0 {
+            v.text("prog_stale", "· $stale stale", stale_st)
+        }
+        if notes > 0 {
+            v.text("prog_notes", "· $notes notes", txt_st)
+        }
+    }
+}
+
+/// Top full-bleed unified Command Deck (`84pt` left inset & `top: 12pt` on macOS for centered traffic lights; `14pt` on Linux/Windows).
+priv fn draw_toolbar(mut v: ui.View<glintdiff.model.Msg>, p: glintdiff.theme.GuiPalette, s: glintdiff.model.AppState) {
+    let is_mac = std.os.macos()
+    let left_inset: f32 = if is_mac { 84.0 } else { 14.0 }
+    let top_inset: f32 = if is_mac { 12.0 } else { 9.0 }
+    let bot_inset: f32 = if is_mac { 10.0 } else { 9.0 }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.glass_bar)
+        border_w: 1.0
+        border: .Some(p.border_subtle)
+        glass: if p.is_glass { .Surface } else { .Flat }
+        pad: ui.Insets { top: top_inset, right: 12.0, bottom: bot_inset, left: left_inset }
+        shadow_blur: if p.is_glass { 14.0 } else { 4.0 }
+        shadow_dy: 2.0
+        shadow_alpha: if p.is_light { 0.06 } else if p.is_glass { 0.24 } else { 0.14 }
+    })
+    let tray_st = v.style(ui.Style {
+        bg: .Some(p.tray_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        corners: .Capsule
+        pad: ui.Insets.all(2.5)
+    })
+    let branch_st = glintdiff.theme.glass_pill_style(mut v, p.glass_pill, p.border, if p.is_glass { 0.22 } else { 0.0 }, p.is_glass)
+    let branch_txt = v.style(ui.Style { font: glintdiff.theme.font_semibold(11.5), color: .Some(p.text) })
+    let muted_txt = v.style(ui.Style { font: glintdiff.theme.font_medium(11.0), color: .Some(p.muted) })
+
+    v.row("toolbar", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 6.0, style: bar_st }) { mut v =>
+        // Left cluster: pane toggles, Home, Review Queue, brand emblem, branch target, PR & primary issue badges, worktree chip
+        v.row("tb_left", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            draw_icon_pill(mut v, p, "tb_nav_tgl", "sidebar.left", s.show_nav, .ToggleNavPane)
+            draw_icon_pill(mut v, p, "tb_home", "house.fill", !s.review_queue.open && (s.show_start_page || !s.repo_open), .ToggleStartPage)
+            draw_icon_pill(mut v, p, "tb_queue", "tray.full.fill", s.review_queue.open, .ToggleReviewQueuePage)
+            draw_brand_emblem(mut v, p)
+            if s.repo_open {
+                v.row("tb_branch", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: branch_st }) { mut v =>
+                    glintdiff.theme.sf_icon(mut v, "tb_br_ic", "arrow.triangle.branch", 11.5, p.accent)
+                    v.text("tb_br_name", s.branch_name, branch_txt)
+                    v.text("tb_br_arr", "→ ${s.base_ref}", muted_txt)
+                }
+                if s.pull_request.present {
+                    let pr_st = v.style(ui.Style {
+                        bg: .Some(p.accent_soft)
+                        hover_bg: .Some(p.accent_soft.with_alpha(0.45))
+                        border_w: 1.0
+                        border: .Some(p.border_glow)
+                        corners: .Capsule
+                        pad: ui.Insets.xy(7.0, 3.0)
+                        animate: true
+                    })
+                    v.row("tb_pr", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center, style: pr_st }) { mut v =>
+                        v.on_click(.SetSideTab { tab: .PrAndIssues })
+                        v.text("tb_pr_lbl", "PR #${s.pull_request.number}", v.style(ui.Style {
+                            font: glintdiff.theme.font_semibold(10.5)
+                            color: .Some(p.accent)
+                        }))
+                    }
+                }
+                let has_prim = false
+                let prim_key = ""
+                let prim_url = ""
+                for ii in 0u64..s.issues.len() {
+                    if s.issues[ii].is_primary {
+                        has_prim = true
+                        prim_key = s.issues[ii].key.clone()
+                        prim_url = s.issues[ii].url.clone()
+                        break
+                    }
+                }
+                if has_prim && prim_key != "" {
+                    let iss_st = v.style(ui.Style {
+                        bg: .Some(p.info_bg)
+                        hover_bg: .Some(p.info_bg.with_alpha(0.45))
+                        border_w: 1.0
+                        border: .Some(p.info.with_alpha(0.50))
+                        corners: .Capsule
+                        pad: ui.Insets.xy(7.0, 3.0)
+                        animate: true
+                    })
+                    let iss_msg: glintdiff.model.Msg = if prim_url != "" {
+                        .OpenExternalUrl { url: move prim_url }
+                    } else {
+                        .SetSideTab { tab: .PrAndIssues }
+                    }
+                    v.row("tb_issue", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center, style: iss_st }) { mut v =>
+                        v.on_click(move iss_msg)
+                        v.text("tb_iss_lbl", prim_key, v.style(ui.Style {
+                            font: glintdiff.theme.font_semibold(10.5)
+                            color: .Some(p.info)
+                        }))
+                    }
+                }
+                if s.worktrees.len() > 1 {
+                    let wt_st = glintdiff.theme.glass_pill_style(mut v, p.info_bg, p.info.with_alpha(0.50), if p.is_glass { 0.24 } else { 0.0 }, p.is_glass)
+                    v.row("tb_wt", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: wt_st }) { mut v =>
+                        v.on_click(.OpenWorktreeSwitcher)
+                        v.text("tb_wt_lbl", "wt:${s.repo_name}", v.style(ui.Style {
+                            font: glintdiff.theme.font_semibold(10.5)
+                            color: .Some(p.info)
+                        }))
+                    }
+                }
+            }
+        }
+
+        // Center cluster: [Review | Repo] switcher + live progress pill
+        if s.repo_open && !s.show_start_page && !s.review_queue.open {
+            v.row("tb_center", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.row("view_sw", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: tray_st }) { mut v =>
+                    draw_mode_pill(mut v, p, "vw_rev", "Review", s.workspace_view is .Review, .SetWorkspaceView { view: .Review })
+                    draw_mode_pill(mut v, p, "vw_repo", "Repo", s.workspace_view is .Repo, .SetWorkspaceView { view: .Repo })
+                }
+                if s.workspace_view is .Review {
+                    draw_progress_pill(mut v, p, s)
+                } else {
+                    let dirty_st = glintdiff.theme.glass_pill_style(mut v, p.accent_soft, p.border_glow, if p.is_glass { 0.26 } else { 0.0 }, p.is_glass)
+                    let dirty_txt = v.style(ui.Style { font: glintdiff.theme.font_semibold(11.0), color: .Some(p.accent) })
+                    v.row("dirty_chip", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: dirty_st }) { mut v =>
+                        v.on_click(.SetWorkspaceView { view: .Review })
+                        v.text("dirty_lbl", "${s.changed_files.len()} changed → Review", dirty_txt)
+                    }
+                }
+            }
+        }
+
+        // Right cluster: Diff Mode tray, Split/Unified, -w, Theme & Accent swatch pill, ⌘K, Settings, Side Panel toggle
+        v.row("tb_right", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: v.style(ui.Style { snap_children: true }) }) { mut v =>
+            if s.repo_open && !s.show_start_page && !s.review_queue.open && (s.workspace_view is .Review) {
+                v.row("tb_diff_ctrls", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    v.row("mode_tray", ui.Box { w: .Hug, h: .Hug, gap: 1.5, align: .Center, style: tray_st }) { mut v =>
+                        draw_mode_pill(mut v, p, "dm_bwt", "Branch+WT", s.diff_target is .BranchAndWorkingTree, .SetDiffTarget { target: .BranchAndWorkingTree })
+                        draw_mode_pill(mut v, p, "dm_com", "Commits", s.diff_target is .CommittedOnly, .SetDiffTarget { target: .CommittedOnly })
+                        draw_mode_pill(mut v, p, "dm_unc", "Local", s.diff_target is .UncommittedOnly, .SetDiffTarget { target: .UncommittedOnly })
+                        draw_mode_pill(mut v, p, "dm_slr", "Since", s.diff_target is .SinceLastReview, .SetDiffTarget { target: .SinceLastReview })
+                    }
+                    let lay_lbl = if s.diff_layout is .Split { "Split" } else { "Unified" }
+                    draw_mode_pill(mut v, p, "tb_layout", lay_lbl, false, .ToggleDiffLayout)
+                    draw_mode_pill(mut v, p, "tb_ws", "-w", s.diff_opts.ignore_whitespace, .ToggleIgnoreWhitespace)
+                }
+            }
+
+            v.row("tb_global", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                // Theme & Accent Swatch Pill
+                let theme_st = glintdiff.theme.glass_pill_style(mut v, p.accent_soft, p.border_glow, if p.is_glass { 0.36 } else { 0.0 }, p.is_glass)
+                let dot_st = v.style(ui.Style {
+                    gradient: .Some(ui.Gradient { from: p.accent, to: p.accent_alt, vertical: false })
+                    corners: .Circle
+                })
+                let th_lbl_st = v.style(ui.Style { font: glintdiff.theme.font_semibold(11.0), color: .Some(p.text) })
+                v.row("tb_theme", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: theme_st }) { mut v =>
+                    v.on_click(.OpenThemeStudio)
+                    v.rect("tb_acc_dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
+                    v.text("tb_th_txt", s.theme_mode.short_label(), th_lbl_st)
+                }
+
+                // Command Palette (⌘K on macOS, Ctrl+K on Linux/Windows)
+                let pal_st = glintdiff.theme.glass_pill_style(mut v, p.glass_pill, p.border, if p.is_glass { 0.22 } else { 0.0 }, p.is_glass)
+                let pal_txt = v.style(ui.Style { font: glintdiff.theme.font_semibold(11.0), color: .Some(p.text_secondary) })
+                let pal_lbl = if is_mac { "⌘K" } else { "Ctrl+K" }
+                v.row("tb_pal", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pal_st }) { mut v =>
+                    v.on_click(.OpenCommandPalette)
+                    v.text("tb_pal_lbl", pal_lbl, pal_txt)
+                }
+
+                draw_icon_pill(mut v, p, "tb_settings", "gearshape.fill", s.modal is .Settings, .OpenSettings)
+                draw_icon_pill(mut v, p, "tb_side_tgl", "sidebar.right", s.show_side, .ToggleSidePane)
+            }
+        }
+    }
+}
+
+/// Renders a subtle floating hover tooltip chip for hovered toolbar buttons.
+priv fn draw_toolbar_tooltip(mut v: ui.View<glintdiff.model.Msg>, p: glintdiff.theme.GuiPalette, s: glintdiff.model.AppState) {
+    if !(s.modal is .None) { return }
+    let tb = ui.key("window_stack").child("root").child("toolbar")
+    let tl = tb.child("tb_left")
+    let tr = tb.child("tb_right")
+    let is_mac = std.os.macos()
+    let k_pal = if is_mac { "⌘K" } else { "Ctrl+K" }
+    let k_set = if is_mac { "⌘," } else { "Ctrl+," }
+
+    let tip = ""
+    let align_right = false
+    if v.is_hovered(tl.child("tb_nav_tgl")) {
+        tip = if s.show_nav { "Hide file navigator (b)" } else { "Show file navigator (b)" }
+    } else if v.is_hovered(tl.child("tb_home")) {
+        tip = if s.show_start_page { "Back to review (Esc)" } else { "Show Start Page" }
+    } else if v.is_hovered(tl.child("tb_queue")) {
+        tip = if s.review_queue.open { "Close Review Queue (Esc)" } else { "Show Review Queue (Q)" }
+    } else if v.is_hovered(tl.child("brand_badge")) {
+        tip = "About GlintDiff & Updates"
+    } else if v.is_hovered(tr.child("tb_theme")) {
+        tip = "Theme & Accent Studio (T theme · A accent)"
+        align_right = true
+    } else if v.is_hovered(tr.child("tb_pal")) {
+        tip = "Command Palette ($k_pal)"
+        align_right = true
+    } else if v.is_hovered(tr.child("tb_settings")) {
+        tip = "Settings ($k_set)"
+        align_right = true
+    } else if v.is_hovered(tr.child("tb_side_tgl")) {
+        tip = if s.show_side { "Hide side panel (i)" } else { "Show side panel (i)" }
+        align_right = true
+    }
+
+    if tip == "" { return }
+    let chip_st = v.style(ui.Style {
+        bg: .Some(p.glass_modal)
+        border_w: 1.0
+        border: .Some(p.border_glow)
+        radius: 8.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 5.0)
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: if p.is_light { 0.14 } else { 0.36 }
+    })
+    let txt_st = v.style(ui.Style { font: glintdiff.theme.font_medium(11.0), color: .Some(p.text) })
+    v.col("tb_tip_wrap", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: if align_right { .End } else { .Start }
+        justify: .Start
+        style: v.style(ui.Style {
+            overlay: true
+            blocks_input: false
+            pad: ui.Insets { top: 48.0, right: 16.0, bottom: 0.0, left: if is_mac { 84.0 } else { 16.0 } }
+        })
+    }) { mut v =>
+        v.row("tb_tip_chip", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v =>
+            v.text("tb_tip_txt", tip, txt_st)
+        }
+    }
+}
+
+/// Renders a draggable vertical pane splitter with subtle pill grip and double-click reset.
+priv fn draw_pane_splitter(
+    mut v: ui.View<glintdiff.model.Msg>,
+    p: glintdiff.theme.GuiPalette,
+    key: str,
+    is_nav: bool,
+) {
+    let track_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.accent.with_alpha(0.14))
+        pressed_bg: .Some(p.accent.with_alpha(0.26))
+        corners: .Capsule
+        animate: true
+    })
+    let grip_st = v.style(ui.Style {
+        bg: .Some(p.border.with_alpha(0.65))
+        hover_bg: .Some(p.accent)
+        pressed_bg: .Some(p.accent_alt)
+        corners: .Capsule
+        inherit_hover: true
+        animate: true
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: 8.0 }, h: .Fill, align: .Center, justify: .Center, style: track_st }) { mut v =>
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start => .Some(if is_nav { .StartNavSplitDrag } else { .StartSideSplitDrag })
+                .Move => .Some(if is_nav { .DragNavWidth { dx: ev.dx } } else { .DragSideWidth { dx: ev.dx } })
+                .End | .Cancel => .None
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { clicks, .. } if clicks >= 2u32 => {
+                    .Send(if is_nav { .ResetNavWidth } else { .ResetSideWidth })
+                }
+                _ => .Pass
+            }
+        }
+        v.rect("${key}_grip", ui.Box { w: .Fixed { pt: 2.5 }, h: .Fixed { pt: 44.0 }, style: grip_st })
+    }
+}
+
+/// Renders contextual banners (Browse-at-Ref read-only notice, Dirty working-tree reload notice).
+priv fn draw_banners(mut v: ui.View<glintdiff.model.Msg>, p: glintdiff.theme.GuiPalette, s: glintdiff.model.AppState) {
+    if s.browsing_ref != "" {
+        let b_st = v.style(ui.Style {
+            bg: .Some(p.info_bg)
+            border_w: 1.0
+            border: .Some(p.info.with_alpha(0.45))
+            pad: ui.Insets.xy(16.0, 6.0)
+        })
+        let t_st = v.style(ui.Style { font: glintdiff.theme.font_semibold(11.5), color: .Some(p.info) })
+        v.row("browse_banner", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: b_st }) { mut v =>
+            v.text("bb_txt", "Browsing ${s.browsing_ref} · read-only snapshot", t_st)
+            draw_mode_pill(mut v, p, "bb_ret", "Return to working tree", true, .ReturnToWorkingTree)
+        }
+    }
+    if s.dirty_banner != "" {
+        let d_st = v.style(ui.Style {
+            bg: .Some(p.warn_bg)
+            border_w: 1.0
+            border: .Some(p.warn.with_alpha(0.45))
+            pad: ui.Insets.xy(16.0, 6.0)
+        })
+        let t_st = v.style(ui.Style { font: glintdiff.theme.font_semibold(11.5), color: .Some(p.warn) })
+        v.row("dirty_banner", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: d_st }) { mut v =>
+            v.text("db_txt", s.dirty_banner, t_st)
+            draw_mode_pill(mut v, p, "db_rel", "Reload (r)", true, .ReloadRepo)
+        }
+    }
+}
+
+/// Bottom compact status bar with live `ui.kit.spinner` activity indicator & platform shortcut hints.
+priv fn draw_status_bar(mut v: ui.View<glintdiff.model.Msg>, p: glintdiff.theme.GuiPalette, s: glintdiff.model.AppState) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.glass_bar)
+        border_w: 1.0
+        border: .Some(p.border_subtle)
+        pad: ui.Insets.xy(14.0, 5.0)
+    })
+    let hint_st = v.style(ui.Style { font: glintdiff.theme.font_sans(11.0), color: .Some(p.muted) })
+    let msg_st = v.style(ui.Style { font: glintdiff.theme.font_medium(11.0), color: .Some(p.text_secondary) })
+    let acc_st = v.style(ui.Style { font: glintdiff.theme.font_semibold(11.0), color: .Some(p.accent) })
+
+    let is_mac = std.os.macos()
+    let k_pal = if is_mac { "⌘K" } else { "Ctrl+K" }
+    let k_open = if is_mac { "⌘O" } else { "Ctrl+Shift+O" }
+    let k_find = if is_mac { "⌘F" } else { "Ctrl+F" }
+    let k_search = if is_mac { "⇧⌘F" } else { "Ctrl+Shift+F" }
+    let k_copy = if is_mac { "⌘C" } else { "Ctrl+C" }
+    let busy = s.in_flight_ops > 0u64 || s.diff_loading || s.file_loading || s.review_queue.refreshing || s.updates.status.is_busy()
+    let text = if busy && s.activity_label != "" {
+        s.activity_label.clone()
+    } else if s.review_queue.refreshing {
+        "Refreshing Review Queue…"
+    } else if s.diff_loading {
+        "Switching diff view…"
+    } else if s.file_loading {
+        "Loading file diff…"
+    } else if s.status_message != "" {
+        s.status_message.clone()
+    } else if s.review_queue.open {
+        "Review Queue · [/] views · r refresh · N next · Esc/q close · $k_pal palette · T theme"
+    } else if !s.repo_open || s.show_start_page {
+        "Start page · # open PR · Q queue · Esc back to review · $k_open open repository · $k_pal palette · T theme"
+    } else if s.workspace_view is .Repo {
+        "Tab panes · j/k move · $k_copy copy · B blame · $k_find find · $k_search repo search · \\ Review · Q queue"
+    } else {
+        "Tab panes · j/k move · n/p hunk · v review · c comment · $k_copy copy · # PR · Q queue · P publish · $k_pal palette"
+    }
+
+    v.row("status_bar", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 12.0, style: st }) { mut v =>
+        v.row("sb_lwrap", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            if busy {
+                ui.kit.spinner(mut v, "sb_spin", 11.5, p.accent)
+            }
+            v.text("sb_left", text, if busy || s.status_message != "" { msg_st } else { hint_st })
+        }
+        v.row("sb_right", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("sb_theme", "${s.theme_mode.label()} · ${s.accent.label()}", acc_st)
+            if s.repo_open {
+                v.text("sb_tgt", s.diff_target.short_label(), hint_st)
+            }
+        }
+    }
+}
+
+/// Top-level `pkg/ui` draw function with GPU image cache (for live window & screenshots).
+pub fn draw_with_imgs(
+    s: glintdiff.model.AppState,
+    imgs: glintdiff.theme.GpuImageCache,
+    mut v: ui.View<glintdiff.model.Msg>,
+) {
+    let p = glintdiff.theme.resolve_palette(s.theme_mode, s.accent)
+    let root_st = if p.is_glass {
+        v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: p.bg_top, to: p.bg_bot, vertical: true })
+        })
+    } else {
+        v.style(ui.Style { bg: .Some(p.bg_top) })
+    }
+    let body_pad = v.style(ui.Style {
+        pad: ui.Insets { top: 8.0, right: 10.0, bottom: 8.0, left: 10.0 }
+    })
+
+    v.stack("window_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+            draw_toolbar(mut v, p, s)
+            draw_banners(mut v, p, s)
+
+            v.col("workspace_pad", ui.Box { w: .Fill, h: .Fill, style: body_pad }) { mut v =>
+                if s.review_queue.open {
+                    glintdiff.gui_queue.draw_review_queue_page(mut v, p, s)
+                } else if !s.repo_open || s.show_start_page {
+                    glintdiff.gui_modals.draw_start_page(mut v, p, s)
+                } else {
+                    v.row("workspace_3pane", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                        if s.show_nav {
+                            glintdiff.gui_panes.draw_navigator(mut v, p, s)
+                            draw_pane_splitter(mut v, p, "nav_splitter", true)
+                        }
+                        glintdiff.gui_panes.draw_main_pane(mut v, p, s, imgs)
+                        if s.show_side {
+                            draw_pane_splitter(mut v, p, "side_splitter", false)
+                            glintdiff.gui_panes.draw_side_panel(mut v, p, s)
+                        }
+                    }
+                }
+            }
+
+            draw_status_bar(mut v, p, s)
+        }
+
+        // Toolbar hover tooltip overlay
+        draw_toolbar_tooltip(mut v, p, s)
+
+        // Mouse-positioned Review Queue PR Hover Card / Tooltip Overlay
+        glintdiff.gui_queue.draw_review_queue_hover_overlay(mut v, p, s)
+
+        // Floating Toast banner
+        if !(s.toast_level is .None) && s.toast_text != "" {
+            let tone: ui.kit.FeedbackTone = match s.toast_level {
+                .Success => .Ok
+                .Error => .Danger
+                .Info | .None => .Info
+            }
+            v.col("toast_wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .End
+                justify: .End
+                style: v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.all(26.0) })
+            }) { mut v =>
+                ui.kit.toast(mut v, "toast_banner", tone, s.toast_text, "Dismiss", p.kit_theme, .Some(.DismissToast))
+            }
+        }
+
+        // True Modal Overlay (all modal keys including Escape are scoped inside modal_scrim!)
+        glintdiff.gui_modals.draw_modal_overlay(mut v, p, s)
+    }
+
+    // When a modal is open, all modal shortcuts (Escape, Enter, arrows, etc.) live inside draw_modal_overlay!
+    if !(s.modal is .None) { return }
+
+    // Complete cross-platform GlintDiff keyboard map (⌘ on macOS + Ctrl on Linux/Windows)
+    let no_mod = ui.Mods {}
+    let shift_mod = ui.Mods { shift: true }
+    let cmd_mod = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let ctrl_mod = ui.Mods { ctrl: true }
+    let ctrl_shift = ui.Mods { ctrl: true, shift: true }
+
+    // Global command shortcuts (macOS Cmd + Linux/Windows Ctrl)
+    v.key(
+        ui.KeyIn.Escape,
+        no_mod,
+        if s.code_sel.active {
+            .ClearCodeSelection
+        } else if s.find_open {
+            .CloseInFileFind
+        } else if s.review_queue.open {
+            if s.review_queue.save_view_open { .CancelSaveQueueView } else { .ToggleReviewQueuePage }
+        } else if s.show_start_page && s.repo_open {
+            .ToggleStartPage
+        } else if s.browsing_ref != "" {
+            .ReturnToWorkingTree
+        } else {
+            .DismissToast
+        },
+    )
+    v.key(ui.KeyIn.Char { ch: 'k' }, cmd_mod, .OpenCommandPalette)
+    v.key(ui.KeyIn.Char { ch: 'k' }, ctrl_mod, .OpenCommandPalette)
+    v.key(ui.KeyIn.Char { ch: 'o' }, cmd_mod, .PickRepoDialog)
+    v.key(ui.KeyIn.Char { ch: 'o' }, ctrl_shift, .PickRepoDialog)
+    v.key(ui.KeyIn.Char { ch: 'f' }, cmd_mod, .OpenInFileFind)
+    v.key(ui.KeyIn.Char { ch: 'f' }, ctrl_mod, .OpenInFileFind)
+    v.key(ui.KeyIn.Char { ch: 'f' }, cmd_shift, .OpenRepoSearch)
+    v.key(ui.KeyIn.Char { ch: 'f' }, ctrl_shift, .OpenRepoSearch)
+    v.key(ui.KeyIn.Char { ch: ',' }, cmd_mod, .OpenSettings)
+    v.key(ui.KeyIn.Char { ch: ',' }, ctrl_mod, .OpenSettings)
+    v.key(ui.KeyIn.Char { ch: '=' }, cmd_mod, .NudgeCodeFontSize { delta: 1.0 })
+    v.key(ui.KeyIn.Char { ch: '=' }, ctrl_mod, .NudgeCodeFontSize { delta: 1.0 })
+    v.key(ui.KeyIn.Char { ch: '+' }, cmd_shift, .NudgeCodeFontSize { delta: 1.0 })
+    v.key(ui.KeyIn.Char { ch: '-' }, cmd_mod, .NudgeCodeFontSize { delta: -1.0 })
+    v.key(ui.KeyIn.Char { ch: '-' }, ctrl_mod, .NudgeCodeFontSize { delta: -1.0 })
+    v.key(ui.KeyIn.Char { ch: 'r' }, cmd_mod, .ReloadRepo)
+    v.key(ui.KeyIn.Char { ch: 'r' }, ctrl_mod, .ReloadRepo)
+    v.key(ui.KeyIn.Char { ch: 'c' }, cmd_mod, .CopyCodeSelection)
+    v.key(ui.KeyIn.Char { ch: 'c' }, ctrl_mod, .CopyCodeSelection)
+    v.key(ui.KeyIn.Char { ch: 'o' }, ctrl_mod, .JumpBack)
+    v.key(ui.KeyIn.Char { ch: 'i' }, ctrl_mod, .JumpForward)
+
+    if s.review_queue.open {
+        v.key(ui.KeyIn.Char { ch: 'q' }, no_mod, .ToggleReviewQueuePage)
+        v.key(ui.KeyIn.Char { ch: 'Q' }, shift_mod, .ToggleReviewQueuePage)
+        v.key(ui.KeyIn.Char { ch: 'Q' }, no_mod, .ToggleReviewQueuePage)
+        v.key(ui.KeyIn.Char { ch: '[' }, no_mod, .CycleQueueView { forward: false })
+        v.key(ui.KeyIn.Char { ch: ']' }, no_mod, .CycleQueueView { forward: true })
+        v.key(ui.KeyIn.Char { ch: 'r' }, no_mod, .RefreshReviewQueue)
+        v.key(ui.KeyIn.Char { ch: 'N' }, shift_mod, .NextInReviewQueue)
+        v.key(ui.KeyIn.Char { ch: 'N' }, no_mod, .NextInReviewQueue)
+        v.key(ui.KeyIn.Char { ch: 'S' }, shift_mod, .OpenSaveQueueView)
+        v.key(ui.KeyIn.Char { ch: 'E' }, shift_mod, .OpenQueueViewEditor)
+        v.key(ui.KeyIn.Char { ch: 'T' }, shift_mod, .CycleThemeMode)
+        v.key(ui.KeyIn.Char { ch: 'T' }, no_mod, .CycleThemeMode)
+        v.key(ui.KeyIn.Char { ch: 'A' }, shift_mod, .CycleAccent)
+        v.key(ui.KeyIn.Char { ch: 'A' }, no_mod, .CycleAccent)
+        v.key(ui.KeyIn.Char { ch: '#' }, shift_mod, .OpenPrModal)
+        v.key(ui.KeyIn.Char { ch: '#' }, no_mod, .OpenPrModal)
+        return
+    }
+
+    if !s.repo_open || s.show_start_page {
+        v.key(ui.KeyIn.Char { ch: 'T' }, shift_mod, .CycleThemeMode)
+        v.key(ui.KeyIn.Char { ch: 'T' }, no_mod, .CycleThemeMode)
+        v.key(ui.KeyIn.Char { ch: 'A' }, shift_mod, .CycleAccent)
+        v.key(ui.KeyIn.Char { ch: 'A' }, no_mod, .CycleAccent)
+        v.key(ui.KeyIn.Char { ch: 'o' }, no_mod, .PickRepoDialog)
+        v.key(ui.KeyIn.Char { ch: '/' }, no_mod, .OpenCommandPalette)
+        v.key(ui.KeyIn.Char { ch: '#' }, shift_mod, .OpenPrModal)
+        v.key(ui.KeyIn.Char { ch: '#' }, no_mod, .OpenPrModal)
+        v.key(ui.KeyIn.Char { ch: 'Q' }, shift_mod, .ToggleReviewQueuePage)
+        v.key(ui.KeyIn.Char { ch: 'Q' }, no_mod, .ToggleReviewQueuePage)
+        v.key(ui.KeyIn.Char { ch: 'N' }, shift_mod, .NextInReviewQueue)
+        v.key(ui.KeyIn.Char { ch: 'N' }, no_mod, .NextInReviewQueue)
+        return
+    }
+
+    // Workspace navigation & review keys (bind shift_mod + no_mod for uppercase/symbol keys)
+    v.key(ui.KeyIn.Tab, no_mod, .FocusNextPane)
+    v.key(ui.KeyIn.Tab, shift_mod, .FocusPrevPane)
+    v.key(ui.KeyIn.Char { ch: 'j' }, no_mod, .MoveCursor { delta: 1 })
+    v.key(ui.KeyIn.Char { ch: 'k' }, no_mod, .MoveCursor { delta: -1 })
+    v.key(ui.KeyIn.Down, no_mod, .MoveCursor { delta: 1 })
+    v.key(ui.KeyIn.Up, no_mod, .MoveCursor { delta: -1 })
+    if (s.focus_pane is .Main) && ((s.main_mode is .Source) || (s.main_mode is .Diff)) {
+        v.key(ui.KeyIn.Left, no_mod, .ScrollCodeHBy { dx: -48.0 })
+        v.key(ui.KeyIn.Right, no_mod, .ScrollCodeHBy { dx: 48.0 })
+    }
+    v.key(ui.KeyIn.PageDown, no_mod, .PageMove { delta: 20 })
+    v.key(ui.KeyIn.PageUp, no_mod, .PageMove { delta: -20 })
+    v.key(ui.KeyIn.Char { ch: 'g' }, no_mod, .JumpTop)
+    v.key(ui.KeyIn.Char { ch: 'G' }, shift_mod, .JumpBottom)
+    v.key(ui.KeyIn.Char { ch: 'G' }, no_mod, .JumpBottom)
+    v.key(ui.KeyIn.Char { ch: 'n' }, no_mod, .NextHunk)
+    v.key(ui.KeyIn.Char { ch: 'p' }, no_mod, .PrevHunk)
+    v.key(ui.KeyIn.Char { ch: 'v' }, no_mod, .ToggleFileReviewed)
+    v.key(ui.KeyIn.Char { ch: 'V' }, shift_mod, .CycleFileStatus)
+    v.key(ui.KeyIn.Char { ch: 'V' }, no_mod, .CycleFileStatus)
+    v.key(ui.KeyIn.Char { ch: 'x' }, no_mod, .ToggleHunkReviewed { hunk_index: 0 })
+    v.key(ui.KeyIn.Char { ch: 'c' }, no_mod, .OpenCommentComposer { kind: .Line, line: s.cursor_line, side: s.cursor_side, hunk_hash: "" })
+    v.key(ui.KeyIn.Char { ch: 's' }, no_mod, .ToggleDiffLayout)
+    v.key(ui.KeyIn.Char { ch: 'w' }, no_mod, .ToggleIgnoreWhitespace)
+    v.key(ui.KeyIn.Char { ch: 'F' }, shift_mod, .ToggleExpandAllContext)
+    v.key(ui.KeyIn.Char { ch: 'F' }, no_mod, .ToggleExpandAllContext)
+    v.key(ui.KeyIn.Char { ch: 'o' }, no_mod, .ToggleSourceDiff)
+    v.key(ui.KeyIn.Char { ch: 'M' }, shift_mod, .TogglePreview)
+    v.key(ui.KeyIn.Char { ch: 'M' }, no_mod, .TogglePreview)
+    v.key(ui.KeyIn.Char { ch: 'B' }, shift_mod, .ToggleBlame)
+    v.key(ui.KeyIn.Char { ch: 'B' }, no_mod, .ToggleBlame)
+    v.key(ui.KeyIn.Char { ch: 't' }, no_mod, .CycleNavViewMode)
+    v.key(ui.KeyIn.Char { ch: 'a' }, no_mod, .ToggleNavScope)
+    v.key(ui.KeyIn.Char { ch: 'b' }, no_mod, .ToggleNavPane)
+    v.key(ui.KeyIn.Char { ch: 'i' }, no_mod, .ToggleSidePane)
+    v.key(ui.KeyIn.Char { ch: '\\' }, no_mod, .ToggleWorkspaceView)
+    v.key(ui.KeyIn.Char { ch: '1' }, no_mod, .SetSideTab { tab: if s.workspace_view is .Review { .Comments } else { .AstSymbols } })
+    v.key(ui.KeyIn.Char { ch: '2' }, no_mod, .SetSideTab { tab: if s.workspace_view is .Review { .AstSymbols } else { .FileInfo } })
+    if s.workspace_view is .Review {
+        v.key(ui.KeyIn.Char { ch: '3' }, no_mod, .SetSideTab { tab: .PrAndIssues })
+    }
+    v.key(ui.KeyIn.Char { ch: ']' }, no_mod, .CycleSideTab { forward: true })
+    v.key(ui.KeyIn.Char { ch: '#' }, shift_mod, .OpenPrModal)
+    v.key(ui.KeyIn.Char { ch: '#' }, no_mod, .OpenPrModal)
+    v.key(ui.KeyIn.Char { ch: 'Q' }, shift_mod, .ToggleReviewQueuePage)
+    v.key(ui.KeyIn.Char { ch: 'Q' }, no_mod, .ToggleReviewQueuePage)
+    v.key(ui.KeyIn.Char { ch: 'N' }, shift_mod, .NextInReviewQueue)
+    v.key(ui.KeyIn.Char { ch: 'N' }, no_mod, .NextInReviewQueue)
+    v.key(ui.KeyIn.Char { ch: 'S' }, shift_mod, .SyncPullRequest)
+    v.key(ui.KeyIn.Char { ch: 'S' }, no_mod, .SyncPullRequest)
+    v.key(ui.KeyIn.Char { ch: 'P' }, shift_mod, .OpenPublishReviewModal)
+    v.key(ui.KeyIn.Char { ch: 'P' }, no_mod, .OpenPublishReviewModal)
+    v.key(ui.KeyIn.Char { ch: 'H' }, shift_mod, .CycleCommentFilter)
+    v.key(ui.KeyIn.Char { ch: 'H' }, no_mod, .CycleCommentFilter)
+    v.key(ui.KeyIn.Char { ch: 'T' }, shift_mod, .CycleThemeMode)
+    v.key(ui.KeyIn.Char { ch: 'T' }, no_mod, .CycleThemeMode)
+    v.key(ui.KeyIn.Char { ch: 'A' }, shift_mod, .CycleAccent)
+    v.key(ui.KeyIn.Char { ch: 'A' }, no_mod, .CycleAccent)
+    v.key(ui.KeyIn.Char { ch: 'r' }, no_mod, .ReloadRepo)
+    v.key(ui.KeyIn.Char { ch: '/' }, no_mod, .OpenCommandPalette)
+    v.key(ui.KeyIn.Char { ch: 'K' }, shift_mod, .PeekDefinition)
+    v.key(ui.KeyIn.Char { ch: 'K' }, no_mod, .PeekDefinition)
+    v.key(ui.KeyIn.Char { ch: 'I' }, shift_mod, .CycleImageCompareMode)
+    v.key(ui.KeyIn.Char { ch: 'I' }, no_mod, .CycleImageCompareMode)
+    v.key(ui.KeyIn.Char { ch: '<' }, shift_mod, .NudgeImageSlider { delta: -5 })
+    v.key(ui.KeyIn.Char { ch: '<' }, no_mod, .NudgeImageSlider { delta: -5 })
+    v.key(ui.KeyIn.Char { ch: '>' }, shift_mod, .NudgeImageSlider { delta: 5 })
+    v.key(ui.KeyIn.Char { ch: '>' }, no_mod, .NudgeImageSlider { delta: 5 })
+    v.key(ui.KeyIn.Char { ch: 'e' }, no_mod, .OpenInEditor)
+}
+
+/// Top-level `pkg/ui` draw function (tests & FakeShell).
+pub fn draw(s: glintdiff.model.AppState, mut v: ui.View<glintdiff.model.Msg>) {
+    draw_with_imgs(s, glintdiff.theme.GpuImageCache {}, mut v)
+}
+
+// =============================================================================
+// Scroll Metrics, Programmatic AST Jumps, Cursors & GPU Image Texture Sync
+// =============================================================================
+
+priv fn active_nav_scroll_id(s: glintdiff.model.AppState) -> ui.Id {
+    let nav = ui.key("window_stack").child("root").child("workspace_pad").child("workspace_3pane").child("navigator_pane")
+    match s.workspace_view {
+        .Review => nav.child("nav_body").child("nav_scroll")
+        .Repo => nav.child("rnav_body").child("rnav_scroll")
+    }
+}
+
+priv fn active_main_scroll_id(s: glintdiff.model.AppState) -> ui.Id {
+    let mp = ui.key("window_stack").child("root").child("workspace_pad").child("workspace_3pane").child("main_pane")
+    match s.main_mode {
+        .Diff => mp.child("diff_body_row").child("diff_scroll")
+        .Source => mp.child("src_body_row").child("src_scroll")
+        .Preview => mp.child("md_body").child("md_scroll")
+        .CommitInspector => mp.child("ci_body_row").child("ci_scroll")
+    }
+}
+
+priv fn active_side_scroll_id(s: glintdiff.model.AppState) -> ui.Id {
+    let sp = ui.key("window_stack").child("root").child("workspace_pad").child("workspace_3pane").child("side_panel")
+    let tab = if s.workspace_view is .Review { s.review_side_tab } else { s.repo_side_tab }
+    match tab {
+        .Comments => sp.child("cmt_body").child("cmt_scroll")
+        .AstSymbols => sp.child("sym_body").child("sym_scroll")
+        .PrAndIssues => sp.child("pr_body").child("pr_issues_scroll")
+        .FileInfo => sp.child("fi_body").child("fi_scroll")
+    }
+}
+
+priv fn rq_list_scroll_id() -> ui.Id {
+    ui.key("window_stack").child("root").child("workspace_pad").child("queue_page").child("rq_main_stack").child("rq_main").child("rq_list_wrap").child("rq_list")
+}
+
+priv fn rq_detail_scroll_id() -> ui.Id {
+    ui.key("window_stack").child("root").child("workspace_pad").child("queue_page").child("rq_detail").child("rq_det_wrap").child("rq_det_scroll")
+}
+
+priv fn estimate_diff_row_y(s: glintdiff.model.AppState, target_row: u64) -> f32 {
+    let (start, end) = if s.main_mode is .Source {
+        let total = s.source_lines.len()
+        if total <= 600u64 { (0u64, total) } else {
+            let half: u64 = 300u64
+            let st = if s.scroll_row > half { s.scroll_row - half } else { 0u64 }
+            let en = if st + 600u64 < total { st + 600u64 } else { total }
+            let adj_st = if en - st < 600u64 && en > 600u64 { en - 600u64 } else { st }
+            (adj_st, en)
+        }
+    } else {
+        (0u64, 0u64)
+    }
+    let line_h: f32 = (s.settings.code_font_size * 1.38 + 1.5).max(16.0)
+    if s.main_mode is .Source {
+        let row_h = line_h + 1.0
+        let rel = if target_row >= start { target_row - start } else { 0u64 }
+        return rel.to_f32() * row_h
+    }
+    let y: f32 = 10.0
+    let row_ix: u64 = 0u64
+    let is_split = s.diff_layout is .Split
+    for hi in 0u64..s.current_diff.hunks.len() {
+        let h = s.current_diff.hunks[hi]
+        if h.hidden_before > 0u64 { y += 30.0 }
+        y += 34.0
+        let count = if is_split { h.side_by_side.len() } else { h.lines.len() }
+        if target_row < row_ix + count {
+            return y + (target_row - row_ix).to_f32() * line_h
+        }
+        row_ix += count
+        y += count.to_f32() * line_h + 10.0
+    }
+    y
+}
+
+priv fn estimate_main_content_h(s: glintdiff.model.AppState) -> f32 {
+    let line_h: f32 = (s.settings.code_font_size * 1.38 + 1.5).max(16.0)
+    match s.main_mode {
+        .Diff => {
+            let h_total: f32 = 24.0
+            let is_split = s.diff_layout is .Split
+            for hi in 0u64..s.current_diff.hunks.len() {
+                let h = s.current_diff.hunks[hi]
+                let n = if is_split { h.side_by_side.len() } else { h.lines.len() }
+                h_total += 46.0 + n.to_f32() * line_h
+            }
+            h_total + s.comments.len().to_f32() * 64.0
+        }
+        .Source => 24.0 + s.source_lines.len().to_f32() * line_h
+        .Preview => 40.0 + s.md_preview.len().to_f32() * 44.0
+        .CommitInspector => 240.0 + s.selected_commit.files.len().to_f32() * 28.0
+    }
+}
+
+priv fn find_scroll_range(scene: ui.Scene<glintdiff.model.Msg>, id: ui.Id) -> Option<ui.engine.ScrollRange> {
+    let .Some(r) = scene.rect_of(id) else { return .None }
+    if r.w <= 2.0 || r.h <= 2.0 { return .None }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    if scene.scroll_range(cx, cy) is .Some(top_sr) {
+        if top_sr.key == id.bits { return .Some(top_sr) }
+    }
+    let before: u64 = std.u64.MAX
+    for _step in 0u64..8u64 {
+        match scene.scroll_range_below(cx, cy, before) {
+            .Some((sr, row)) => {
+                if sr.key == id.bits { return .Some(sr) }
+                if row == 0u64 || row >= before { break }
+                before = row
+            }
+            .None => break
+        }
+    }
+    let ix = r.x + 8.0
+    let iy = r.y + 8.0
+    if scene.scroll_range(ix, iy) is .Some(top_sr) {
+        if top_sr.key == id.bits { return .Some(top_sr) }
+    }
+    .None
+}
+
+priv fn detect_always_show_scrollbars() -> bool needs { std.sys.Process } {
+    if !std.os.macos() { return true }
+    let cmd = std.sys.command("defaults")
+    cmd.args = ["read", "-g", "AppleShowScrollBars"]
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    out.stdout.trim() == "Always"
+}
+
+priv fn finalize_scroll_metrics(
+    prev: glintdiff.model.ScrollMetrics,
+    y: f32,
+    viewport_h: f32,
+    max_y: f32,
+    now_ns: u64,
+    active_scroll: bool,
+    always_show: bool,
+) -> glintdiff.model.ScrollMetrics {
+    if always_show {
+        return glintdiff.model.ScrollMetrics {
+            y
+            viewport_h
+            max_y
+            visible_until_ns: 0u64
+            show_thumb: max_y > 1.0
+        }
+    }
+    let moved = (y - prev.y).abs() > 0.5
+    let vis_until: u64 = if max_y > 1.0 && (moved || active_scroll) {
+        now_ns + 1_100_000_000u64
+    } else {
+        prev.visible_until_ns
+    }
+    glintdiff.model.ScrollMetrics {
+        y
+        viewport_h
+        max_y
+        visible_until_ns: vis_until
+        show_thumb: max_y > 1.0 && vis_until > now_ns
+    }
+}
+
+priv fn compute_real_metrics(
+    scene: ui.Scene<glintdiff.model.Msg>,
+    id: ui.Id,
+    prev: glintdiff.model.ScrollMetrics,
+    now_ns: u64,
+    always_show: bool,
+) -> glintdiff.model.ScrollMetrics {
+    let .Some(r) = scene.rect_of(id) else { return prev }
+    match find_scroll_range(scene, id) {
+        .Some(sr) => {
+            let max_y = sr.most.max(0.0)
+            let vp_h: f32 = if sr.height > 20.0 { sr.height } else { 40.0 }
+            let y = scene.eph.scroll_at(id, now_ns).x.clamp(0.0, max_y)
+            finalize_scroll_metrics(prev, y, vp_h, max_y, now_ns, (y - prev.y).abs() > 0.5, always_show)
+        }
+        .None => finalize_scroll_metrics(prev, 0.0, r.h.max(40.0), 0.0, now_ns, false, always_show)
+    }
+}
+
+priv fn compute_main_h_metrics(s: glintdiff.model.AppState, now_ns: u64, active_scroll: bool) -> glintdiff.model.ScrollMetrics {
+    if !(s.main_mode is .Source) && !(s.main_mode is .Diff) {
+        return glintdiff.model.ScrollMetrics { y: 0.0, viewport_h: 0.0, max_y: 0.0, visible_until_ns: 0u64, show_thumb: false }
+    }
+    let pane_w = if s.main_pane_w_pt > 120.0 { s.main_pane_w_pt } else { 900.0 }
+    let vp_w: f32 = if s.main_mode is .Source {
+        (pane_w - (if s.blame_enabled { 154.0 } else { 0.0 }) - 104.0).max(140.0)
+    } else if s.diff_layout is .Unified {
+        (pane_w - 144.0).max(140.0)
+    } else {
+        ((pane_w - 52.0) * 0.5 - 64.0).max(120.0)
+    }
+    let char_w: f32 = (s.settings.code_font_size * 0.602).max(5.0)
+    let content_w: f32 = (s.max_code_cols.to_f32() + 4.0) * char_w
+    let max_x: f32 = (content_w - vp_w).max(0.0)
+    let y: f32 = s.main_h_scroll.y.clamp(0.0, max_x)
+    finalize_scroll_metrics(s.main_h_scroll, y, vp_w, max_x, now_ns, active_scroll, s.always_show_scrollbars)
+}
+
+priv fn scroll_id_for_pane(s: glintdiff.model.AppState, pane: str) -> ui.Id {
+    if pane == "nav" {
+        active_nav_scroll_id(s)
+    } else if pane == "side" {
+        active_side_scroll_id(s)
+    } else if pane == "rq_list" {
+        rq_list_scroll_id()
+    } else if pane == "rq_detail" {
+        rq_detail_scroll_id()
+    } else {
+        active_main_scroll_id(s)
+    }
+}
+
+priv fn scroll_metrics_changed(a: glintdiff.model.ScrollMetrics, b: glintdiff.model.ScrollMetrics) -> bool {
+    (a.y - b.y).abs() > 0.5
+        || (a.viewport_h - b.viewport_h).abs() > 0.5
+        || (a.max_y - b.max_y).abs() > 0.5
+        || a.show_thumb != b.show_thumb
+}
+
+priv fn bump_mac_scrollbar_visible(mut s: glintdiff.model.AppState, pane: str, now_ns: u64) {
+    if s.always_show_scrollbars { return }
+    let until = now_ns + 1_100_000_000u64
+    if pane == "nav" {
+        s.nav_scroll.visible_until_ns = until
+        s.nav_scroll.show_thumb = s.nav_scroll.max_y > 1.0
+    } else if pane == "side" {
+        s.side_scroll.visible_until_ns = until
+        s.side_scroll.show_thumb = s.side_scroll.max_y > 1.0
+    } else if pane == "rq_list" {
+        s.rq_list_scroll.visible_until_ns = until
+        s.rq_list_scroll.show_thumb = s.rq_list_scroll.max_y > 1.0
+    } else if pane == "rq_detail" {
+        s.rq_detail_scroll.visible_until_ns = until
+        s.rq_detail_scroll.show_thumb = s.rq_detail_scroll.max_y > 1.0
+    } else if pane == "main_h" {
+        s.main_h_scroll.visible_until_ns = until
+        s.main_h_scroll.show_thumb = s.main_h_scroll.max_y > 1.0
+    } else {
+        s.main_scroll.visible_until_ns = until
+        s.main_scroll.show_thumb = s.main_scroll.max_y > 1.0
+    }
+}
+
+priv fn any_mac_scrollbar_pending_hide(s: glintdiff.model.AppState) -> bool {
+    if s.always_show_scrollbars { return false }
+    (s.nav_scroll.show_thumb && s.nav_scroll.visible_until_ns > 0u64)
+        || (s.main_scroll.show_thumb && s.main_scroll.visible_until_ns > 0u64)
+        || (s.main_h_scroll.show_thumb && s.main_h_scroll.visible_until_ns > 0u64)
+        || (s.side_scroll.show_thumb && s.side_scroll.visible_until_ns > 0u64)
+        || (s.rq_list_scroll.show_thumb && s.rq_list_scroll.visible_until_ns > 0u64)
+        || (s.rq_detail_scroll.show_thumb && s.rq_detail_scroll.visible_until_ns > 0u64)
+}
+
+priv fn sync_scroll_metrics(mut s: glintdiff.model.AppState, scene: ui.Scene<glintdiff.model.Msg>) -> bool {
+    // Guard against mid-draw swaps where RunDriver has temporarily moved w.slab.v into w.draft.
+    let .Some(wr) = scene.rect_of(ui.key("window_stack")) else { return false }
+    if !(s.modal is .None) { return false }
+    let changed = false
+    if wr.w > 120.0 && (s.win_w_pt - wr.w).abs() > 0.5 { s.win_w_pt = wr.w; changed = true }
+    if wr.h > 120.0 && (s.win_h_pt - wr.h).abs() > 0.5 { s.win_h_pt = wr.h; changed = true }
+    let now_ns = scene.now_ns
+    let always_show = s.always_show_scrollbars
+    if s.review_queue.open {
+        let rl = compute_real_metrics(scene, rq_list_scroll_id(), s.rq_list_scroll, now_ns, always_show)
+        let rd = compute_real_metrics(scene, rq_detail_scroll_id(), s.rq_detail_scroll, now_ns, always_show)
+        if scroll_metrics_changed(s.rq_list_scroll, rl) { s.rq_list_scroll = rl; changed = true }
+        if scroll_metrics_changed(s.rq_detail_scroll, rd) { s.rq_detail_scroll = rd; changed = true }
+    } else if !s.show_start_page && s.repo_open {
+        let mp_id = ui.key("window_stack").child("root").child("workspace_pad").child("workspace_3pane").child("main_pane")
+        if scene.rect_of(mp_id) is .Some(mp) {
+            if mp.w > 120.0 && (s.main_pane_w_pt - mp.w).abs() > 0.5 { s.main_pane_w_pt = mp.w; changed = true }
+            if mp.h > 120.0 && (s.main_pane_h_pt - mp.h).abs() > 0.5 { s.main_pane_h_pt = mp.h; changed = true }
+        }
+        let nm = compute_real_metrics(scene, active_nav_scroll_id(s), s.nav_scroll, now_ns, always_show)
+        let mm = compute_real_metrics(scene, active_main_scroll_id(s), s.main_scroll, now_ns, always_show)
+        let sm = compute_real_metrics(scene, active_side_scroll_id(s), s.side_scroll, now_ns, always_show)
+        let main_v_moved = (mm.y - s.main_scroll.y).abs() > 0.5
+        let hm = compute_main_h_metrics(s, now_ns, main_v_moved)
+        if scroll_metrics_changed(s.nav_scroll, nm) { s.nav_scroll = nm; changed = true }
+        if scroll_metrics_changed(s.main_scroll, mm) { s.main_scroll = mm; changed = true }
+        if scroll_metrics_changed(s.side_scroll, sm) { s.side_scroll = sm; changed = true }
+        if scroll_metrics_changed(s.main_h_scroll, hm) { s.main_h_scroll = hm; changed = true }
+    }
+    changed
+}
+
+priv fn flush_pending_scroll(mut s: glintdiff.model.AppState, mut scene: ui.Scene<glintdiff.model.Msg>) {
+    if s.pending_scroll_to_row < 0i64 { return }
+    let target_row = s.pending_scroll_to_row.to_u64()
+    let ensure_only = s.pending_scroll_ensure
+    s.pending_scroll_to_row = -1i64
+    s.pending_scroll_ensure = false
+    let id = active_main_scroll_id(s)
+    let (vp_h, max_y) = match find_scroll_range(scene, id) {
+        .Some(sr) => (if sr.height > 20.0 { sr.height } else { 40.0 }, sr.most.max(0.0))
+        .None => {
+            let vh: f32 = match scene.rect_of(id) {
+                .Some(r) => if r.h > 40.0 { r.h } else { 520.0 }
+                .None => 520.0
+            }
+            (vh, (estimate_main_content_h(s) - vh).max(0.0))
+        }
+    }
+    let shown_y = scene.eph.scroll_at(id, scene.now_ns).x
+    let row_y = estimate_diff_row_y(s, target_row)
+    if ensure_only {
+        let row_h: f32 = (s.settings.code_font_size * 1.38 + 2.5).max(17.0)
+        let margin: f32 = (row_h * 2.0).min(vp_h * 0.25)
+        if row_y < shown_y + margin {
+            let want_y = (row_y - margin).clamp(0.0, max_y)
+            let _ = scene.eph.pan(id, want_y - shown_y, max_y, vp_h, scene.now_ns, .None)
+        } else if row_y + row_h > shown_y + vp_h - margin {
+            let want_y = (row_y + row_h + margin - vp_h).clamp(0.0, max_y)
+            let _ = scene.eph.pan(id, want_y - shown_y, max_y, vp_h, scene.now_ns, .None)
+        }
+        return
+    }
+    let want_y = (row_y - vp_h * 0.25).clamp(0.0, max_y)
+    let _ = scene.eph.pan(id, want_y - shown_y, max_y, vp_h, scene.now_ns, .None)
+}
+
+priv fn apply_scroll_ratio(s: glintdiff.model.AppState, mut scene: ui.Scene<glintdiff.model.Msg>, pane: str, ratio: f32) {
+    let r = ratio.clamp(0.0, 1.0)
+    let id = scroll_id_for_pane(s, pane)
+    let .Some(sr) = find_scroll_range(scene, id) else { return }
+    let max_y = sr.most.max(0.0)
+    if max_y <= 0.5 { return }
+    let vp_h: f32 = if sr.height > 20.0 { sr.height } else { 40.0 }
+    let shown_y = scene.eph.scroll_at(id, scene.now_ns).x
+    let want_y = r * max_y
+    let _ = scene.eph.pan(id, want_y - shown_y, max_y, vp_h, scene.now_ns, .None)
+}
+
+priv fn apply_scroll_delta(
+    s: glintdiff.model.AppState,
+    mut scene: ui.Scene<glintdiff.model.Msg>,
+    pane: str,
+    dy: f32,
+    precise: bool,
+) -> bool {
+    let id = scroll_id_for_pane(s, pane)
+    let .Some(sr) = find_scroll_range(scene, id) else { return false }
+    let max_y = sr.most.max(0.0)
+    if max_y <= 0.5 { return false }
+    let vp_h: f32 = if sr.height > 20.0 { sr.height } else { 40.0 }
+    if precise {
+        let _ = scene.eph.pan(id, dy, max_y, vp_h, scene.now_ns, .None)
+    } else {
+        let _ = scene.eph.scroll_by(id, dy, max_y, scene.now_ns)
+    }
+    true
+}
+
+priv struct GpuImgTracker {
+    pub cache: glintdiff.theme.GpuImageCache = glintdiff.theme.GpuImageCache {}
+    pub key_path: str = ""
+    pub old_len: u64 = 0
+    pub new_len: u64 = 0
+    pub diff_len: u64 = 0
+    pub md_img_count: u64 = 0
+}
+
+priv fn sync_gpu_images(
+    mut sh: ui.Window,
+    s: glintdiff.model.AppState,
+    mut tr: GpuImgTracker,
+) needs { ui.WindowHost } {
+    let img = s.image_preview
+    let changed = tr.key_path != s.selected_file_path
+        || tr.old_len != img.old_rgba.len()
+        || tr.new_len != img.new_rgba.len()
+        || tr.diff_len != img.diff_rgba.len()
+        || tr.md_img_count != s.md_images.len()
+    if !changed { return }
+
+    tr.key_path = s.selected_file_path.clone()
+    tr.old_len = img.old_rgba.len()
+    tr.new_len = img.new_rgba.len()
+    tr.diff_len = img.diff_rgba.len()
+    tr.md_img_count = s.md_images.len()
+
+    let ow = img.old_w.to_u64()
+    let oh = img.old_h.to_u64()
+    if img.has_old && ow > 0u64 && oh > 0u64 && img.old_rgba.len() == ow * oh * 4u64 {
+        tr.cache.old_id = sh.replace_image(tr.cache.old_id, img.old_rgba.view_of(), ow, oh)
+        tr.cache.old_w = ow
+        tr.cache.old_h = oh
+    } else if !tr.cache.old_id.is_none() {
+        sh.release_image(tr.cache.old_id)
+        tr.cache.old_id = ui.ImageId.none()
+        tr.cache.old_w = 0u64
+        tr.cache.old_h = 0u64
+    }
+
+    let nw = img.new_w.to_u64()
+    let nh = img.new_h.to_u64()
+    if img.has_new && nw > 0u64 && nh > 0u64 && img.new_rgba.len() == nw * nh * 4u64 {
+        tr.cache.new_id = sh.replace_image(tr.cache.new_id, img.new_rgba.view_of(), nw, nh)
+        tr.cache.new_w = nw
+        tr.cache.new_h = nh
+    } else if !tr.cache.new_id.is_none() {
+        sh.release_image(tr.cache.new_id)
+        tr.cache.new_id = ui.ImageId.none()
+        tr.cache.new_w = 0u64
+        tr.cache.new_h = 0u64
+    }
+
+    let dw = img.diff_w.to_u64()
+    let dh = img.diff_h.to_u64()
+    if dw > 0u64 && dh > 0u64 && img.diff_rgba.len() == dw * dh * 4u64 {
+        tr.cache.diff_id = sh.replace_image(tr.cache.diff_id, img.diff_rgba.view_of(), dw, dh)
+        tr.cache.diff_w = dw
+        tr.cache.diff_h = dh
+    } else if !tr.cache.diff_id.is_none() {
+        sh.release_image(tr.cache.diff_id)
+        tr.cache.diff_id = ui.ImageId.none()
+        tr.cache.diff_w = 0u64
+        tr.cache.diff_h = 0u64
+    }
+
+    for mi in 0u64..tr.cache.md_imgs.len() {
+        if !tr.cache.md_imgs[mi].id.is_none() {
+            sh.release_image(tr.cache.md_imgs[mi].id)
+        }
+    }
+    tr.cache.md_imgs = []
+    for mi in 0u64..s.md_images.len() {
+        let md_im = s.md_images[mi]
+        let mw = md_im.w.to_u64()
+        let mh = md_im.h.to_u64()
+        if mw > 0u64 && mh > 0u64 && md_im.rgba.len() == mw * mh * 4u64 {
+            let gid = sh.upload_image(md_im.rgba.view_of(), mw, mh)
+            if !gid.is_none() {
+                tr.cache.md_imgs.push(glintdiff.theme.GpuMdImage {
+                    src: md_im.src.clone()
+                    id: gid
+                    w: mw
+                    h: mh
+                })
+            }
+        }
+    }
+}
+
+priv fn release_gpu_images(mut sh: ui.Window, mut tr: GpuImgTracker) needs { ui.WindowHost } {
+    if !tr.cache.old_id.is_none() { sh.release_image(tr.cache.old_id) }
+    if !tr.cache.new_id.is_none() { sh.release_image(tr.cache.new_id) }
+    if !tr.cache.diff_id.is_none() { sh.release_image(tr.cache.diff_id) }
+    for mi in 0u64..tr.cache.md_imgs.len() {
+        if !tr.cache.md_imgs[mi].id.is_none() {
+            sh.release_image(tr.cache.md_imgs[mi].id)
+        }
+    }
+    tr.cache = glintdiff.theme.GpuImageCache {}
+}
+
+priv fn sync_cursor(mut sh: ui.Window, scene: ui.Scene<glintdiff.model.Msg>) needs { ui.WindowHost } {
+    let wp = ui.key("window_stack").child("root").child("workspace_pad")
+    let pane3 = wp.child("workspace_3pane")
+    let nav_sp = pane3.child("nav_splitter")
+    let side_sp = pane3.child("side_splitter")
+    let rq = wp.child("queue_page")
+    let rq_v_sp = rq.child("rq_views_splitter")
+    let rq_d_sp = rq.child("rq_detail_splitter")
+    let drag = scene.drag_id()
+    let hov = scene.hovered()
+    let is_resize = drag == nav_sp || drag == side_sp || drag == rq_v_sp || drag == rq_d_sp
+        || hov == nav_sp || hov == side_sp || hov == rq_v_sp || hov == rq_d_sp
+    if is_resize {
+        let _ = sh.set_cursor(.ResizeEW)
+    } else {
+        let _ = sh.set_cursor(.Default)
+    }
+}
+
+priv fn sync_window_chrome(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<glintdiff.model.Msg>,
+    s: glintdiff.model.AppState,
+    mut last_glass_state: i64,
+) needs { ui.WindowHost } {
+    let want_glass: i64 = if s.theme_mode.is_crystal() {
+        2i64
+    } else if s.theme_mode.is_glass() {
+        1i64
+    } else {
+        0i64
+    }
+    if want_glass != last_glass_state {
+        last_glass_state = want_glass
+        if sh.has_cap(ui.CAP_GLASS) {
+            if want_glass > 0i64 {
+                let _ = sh.set_glass(ui.GlassKnobs.glass(ui.GlassStyle.Regular, 0.0))
+            } else {
+                let _ = sh.set_glass(ui.GlassKnobs.off())
+            }
+        }
+    }
+    let pref: ui.MotionPref = match s.settings.animations.mode {
+        .Off => .Instant
+        .On => if s.settings.animations.speed_scale <= 0.05 { .Instant } else { .Full }
+        .Auto => if s.settings.animations.speed_scale <= 0.05 { .Instant } else { .Full }
+    }
+    scene.prefer(pref)
+}
+
+// =============================================================================
+// Non-Blocking Background I/O Worker & Effect Routing
+// =============================================================================
+
+priv struct WorkerJob {
+    pub state: glintdiff.model.AppState
+    pub eff: glintdiff.model.AppEffect
+}
+
+priv fn is_async_effect(eff: glintdiff.model.AppEffect) -> bool {
+    match eff {
+        .LoadFileDossier { .. }
+        | .LoadBlame { .. }
+        | .LoadCommitDetail { .. }
+        | .RunRepoSearch { .. }
+        | .FindDefinitions { .. }
+        | .SyncPullRequest { .. }
+        | .ExecuteThreadAction { .. }
+        | .PublishPullRequestReview { .. }
+        | .RefreshReviewQueue { .. }
+        | .EnrichQueueRow { .. } => true
+        _ => false
+    }
+}
+
+/// Builds a lightweight snapshot for background worker jobs so we never clone
+/// decoded RGBA preview buffers, commit caches, or full diffs across threads.
+priv fn make_worker_state(s: glintdiff.model.AppState, eff: glintdiff.model.AppEffect) -> glintdiff.model.AppState {
+    let ws = glintdiff.model.AppState {
+        repo_open: s.repo_open
+        repo_root: s.repo_root.clone()
+        repo_name: s.repo_name.clone()
+        git_common_dir: s.git_common_dir.clone()
+        branch_name: s.branch_name.clone()
+        base_ref: s.base_ref.clone()
+        head_oid: s.head_oid.clone()
+        merge_base_oid: s.merge_base_oid.clone()
+        browsing_ref: s.browsing_ref.clone()
+        session_id: s.session_id
+        diff_target: s.diff_target.clone()
+        diff_opts: s.diff_opts.clone()
+    }
+    match eff {
+        .RunRepoSearch { .. } => {
+            ws.selected_file_path = s.selected_file_path.clone()
+            ws.repo_files = s.repo_files.clone()
+        }
+        .FindDefinitions { path, .. } => {
+            ws.repo_files = s.repo_files.clone()
+            ws.changed_files = s.changed_files.clone()
+            if path == s.current_diff.path {
+                ws.current_diff = glintdiff.model.FileDiff {
+                    path: s.current_diff.path.clone()
+                    new_text: s.current_diff.new_text.clone()
+                }
+            }
+        }
+        .SyncPullRequest { .. } => {
+            ws.commits = s.commits.clone()
+        }
+        .ExecuteThreadAction { .. } => {
+            ws.pull_request = s.pull_request.clone()
+        }
+        .PublishPullRequestReview { .. } => {
+            ws.pull_request = s.pull_request.clone()
+            ws.comments = s.comments.clone()
+            ws.settings = s.settings.clone()
+        }
+        .RefreshReviewQueue { .. } => {
+            ws.recent_repos = s.recent_repos.clone()
+            ws.review_queue = glintdiff.model.ReviewQueueState {
+                snoozes: s.review_queue.snoozes.clone()
+            }
+        }
+        _ => {}
+    }
+    move ws
+}
+
+priv fn schedule_poll(
+    mut cmds: ui.Cmds<glintdiff.model.Msg>,
+    mut poll_scheduled: bool,
+    delay_ms: i64,
+) {
+    if !poll_scheduled {
+        poll_scheduled = true
+        cmds.after(std.time.millis(delay_ms), .PollAsync)
+    }
+}
+
+/// Processes one GUI message: instant UI/clipboard/scroll effects run inline; slow Git/gh/HTTP effects dispatch off-thread.
+priv fn dispatch_gui_msg(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<glintdiff.model.Msg>,
+    mut s: glintdiff.model.AppState,
+    req_ch: std.sync.Channel<WorkerJob>,
+    mut poll_scheduled: bool,
+    move msg: glintdiff.model.Msg,
+    move cmds: ui.Cmds<glintdiff.model.Msg>,
+) -> ui.Cmds<glintdiff.model.Msg> needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+    let is_h_scroll = (msg is .ScrollCodeHBy { .. }) || (msg is .ScrollCodeHToRatio { .. })
+    let effs = glintdiff.state.reduce(mut s, move msg)
+    if is_h_scroll {
+        bump_mac_scrollbar_visible(mut s, "main_h", scene.now_ns)
+        if !s.always_show_scrollbars {
+            schedule_poll(mut cmds, mut poll_scheduled, 120i64)
+        }
+    }
+    let pending: Vec<glintdiff.model.AppEffect> = move effs
+    let steps: u64 = 0u64
+    while pending.len() > 0u64 && steps < 8u64 {
+        steps += 1u64
+        let batch = std.mem.take(mut pending)
+        for eff in move batch {
+            match eff {
+                .Quit => cmds.quit()
+                .ScrollPaneRatio { pane, ratio } => {
+                    bump_mac_scrollbar_visible(mut s, pane, scene.now_ns)
+                    apply_scroll_ratio(s, mut scene, pane, ratio)
+                    if !s.always_show_scrollbars {
+                        schedule_poll(mut cmds, mut poll_scheduled, 120i64)
+                    }
+                }
+                .ScrollPaneBy { pane, dy, precise } => {
+                    let moved = apply_scroll_delta(s, mut scene, pane, dy, precise)
+                    if moved {
+                        bump_mac_scrollbar_visible(mut s, pane, scene.now_ns)
+                        if !precise && scene.eph.scroll_busy(scene.now_ns) {
+                            schedule_poll(mut cmds, mut poll_scheduled, 16i64)
+                        } else if !s.always_show_scrollbars {
+                            schedule_poll(mut cmds, mut poll_scheduled, 120i64)
+                        }
+                    }
+                }
+                .CopyText { text, label } => {
+                    if sh.clipboard_write(text) {
+                        s.status_message = label.clone()
+                        s.toast_level = .Success
+                        s.toast_text = label.clone()
+                    } else if glintdiff.git_ops.execute_effect(s, .CopyText { text: text.clone(), label: label.clone() }) is .Some(reply) {
+                        let next_effs = glintdiff.state.reduce(mut s, move reply)
+                        for ne in move next_effs { pending.push(move ne) }
+                    }
+                }
+                _ => {
+                    if is_async_effect(eff) {
+                        let ws = make_worker_state(s, eff)
+                        let _ = req_ch.try_send(WorkerJob { state: move ws, eff })
+                        schedule_poll(mut cmds, mut poll_scheduled, 32i64)
+                    } else if glintdiff.git_ops.execute_effect(s, eff) is .Some(reply) {
+                        let next_effs = glintdiff.state.reduce(mut s, move reply)
+                        for ne in move next_effs { pending.push(move ne) }
+                    }
+                }
+            }
+        }
+    }
+    flush_pending_scroll(mut s, mut scene)
+    move cmds
+}
+
+/// Drives a single message + cascading effects synchronously (used by CLI `--export` and headless screenshots).
+pub fn pump_msg(
+    mut s: glintdiff.model.AppState,
+    move msg: glintdiff.model.Msg,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+    let effs = glintdiff.state.reduce(mut s, move msg)
+    let pending: Vec<glintdiff.model.AppEffect> = move effs
+    let steps: u64 = 0
+    while pending.len() > 0 && steps < 8 {
+        steps += 1
+        let batch = std.mem.take(mut pending)
+        for eff in move batch {
+            if !(eff is .Quit) {
+                if glintdiff.git_ops.execute_effect(s, eff) is .Some(reply) {
+                    let next_effs = glintdiff.state.reduce(mut s, move reply)
+                    for ne in move next_effs {
+                        pending.push(move ne)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs the native cross-platform GPU desktop GUI window with instant open & non-blocking background I/O.
+pub fn run_gui(start_path: str, base_override: str, start_repo_view: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let state = glintdiff.state.initial_state(start_path)
+    if base_override != "" {
+        state.base_ref = base_override.clone()
+    }
+    if start_repo_view {
+        state.workspace_view = .Repo
+    }
+    if start_path == "" {
+        state.show_start_page = true
+    } else {
+        state.in_flight_ops = 1u64
+        state.diff_loading = true
+        state.activity_label = "Opening repository…"
+    }
+
+    let mode = ui.SurfaceMode.Standard {
+        unified_toolbar: std.os.macos()
+        min_w_pt: 1080.0
+        min_h_pt: 680.0
+    }
+    let sh = ui.Window.open(1440.0, 900.0, "GlintDiff", ui.tokens.Theme.Dark, mode)
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    if sh.has_cap(ui.CAP_GLASS) {
+        let _ = sh.set_glass(ui.GlassKnobs.glass(ui.GlassStyle.Regular, 0.0))
+    }
+
+    let req_ch = std.sync.Channel.new<WorkerJob>(64u64)
+    let res_ch = std.sync.Channel.new<glintdiff.model.Msg>(64u64)
+    defer std.sync.Channel.release(move req_ch)
+    defer std.sync.Channel.release(move res_ch)
+
+    let img_tr = GpuImgTracker {}
+    defer release_gpu_images(mut sh, mut img_tr)
+
+    scope {
+        let worker = fork {
+            let pending_jobs: Vec<WorkerJob> = []
+            loop {
+                let job = if pending_jobs.len() > 0u64 {
+                    let batch = std.mem.take(mut pending_jobs)
+                    let first_opt: Option<WorkerJob> = .None
+                    for item in move batch {
+                        if first_opt is .None {
+                            first_opt = .Some(move item)
+                        } else {
+                            pending_jobs.push(move item)
+                        }
+                    }
+                    match first_opt {
+                        .Some(j) => move j
+                        .None => continue
+                    }
+                } else {
+                    match (try req_ch.recv()) {
+                        .Ok(j) => move j
+                        .Err(_) => break
+                    }
+                }
+                // Coalesce rapid commit switching: drop superseded LoadCommitDetail jobs before spawning git.
+                if job.eff is .LoadCommitDetail { .. } {
+                    while req_ch.try_recv() is .Ok(nj) {
+                        pending_jobs.push(move nj)
+                    }
+                    let superseded = for pj in pending_jobs {
+                        if pj.eff is .LoadCommitDetail { .. } { break true }
+                    } else { false }
+                    if superseded { continue }
+                }
+                if glintdiff.git_ops.execute_worker_effect(job.state, job.eff) is .Some(reply) {
+                    let _ = res_ch.send(move reply)
+                }
+            }
+        }
+
+        // Load persisted settings & snoozes quickly (<1ms) before first frame, then open repo right after first frame!
+        if glintdiff.recent.load_settings() is .Some(loaded) {
+            let (st_cfg, tm, acc) = loaded
+            let _ = glintdiff.state.reduce(mut state, .SettingsLoaded { settings: st_cfg, theme_mode: tm, accent: acc })
+        }
+        state.review_queue.snoozes = glintdiff.review_queue.load_snoozes()
+        state.always_show_scrollbars = detect_always_show_scrollbars()
+        let startup_repo_pending = start_path != ""
+        let startup_recent_pending = true
+        let startup_update_pending = glintdiff.updates.should_auto_check(glintdiff.updates.AutoCheckInputs {
+            mode: state.settings.updates.check
+            headless: false
+            ci: glintdiff.updates.ci_environment_detected()
+            debug_build: false
+        })
+
+        let scene = ui.Scene.new<glintdiff.model.Msg>(1440.0, 900.0)
+        let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16u64)
+        let done = false
+        let last_glass: i64 = -1i64
+        let last_synced_frame: u64 = 0u64
+        let first_frame_drawn = false
+        let poll_scheduled = false
+        defer { if !done { drv.abort(mut scene) } }
+
+        loop {
+            // Drain any completed background worker replies without blocking
+            let drained = false
+            while res_ch.try_recv() is .Ok(reply_msg) {
+                drained = true
+                let sink = ui.dispatch_prepare(mut scene)
+                let sink2 = dispatch_gui_msg(mut sh, mut scene, mut state, req_ch, mut poll_scheduled, move reply_msg, move sink)
+                ui.dispatch_commit(mut scene, move sink2)
+            }
+            if drained {
+                scene.invalidate()
+            }
+
+            // Load initial repository, recent repos & optional auto-update check right after the first frame is visible
+            if (startup_repo_pending || startup_recent_pending || startup_update_pending) && first_frame_drawn {
+                if startup_recent_pending {
+                    startup_recent_pending = false
+                    if glintdiff.git_ops.execute_effect(state, .LoadRecentRepos) is .Some(rec_msg) {
+                        let sink = ui.dispatch_prepare(mut scene)
+                        let sink2 = dispatch_gui_msg(mut sh, mut scene, mut state, req_ch, mut poll_scheduled, move rec_msg, move sink)
+                        ui.dispatch_commit(mut scene, move sink2)
+                    }
+                }
+                if startup_repo_pending {
+                    startup_repo_pending = false
+                    let load_msg = glintdiff.git_ops.load_repo_msg(start_path, state.diff_target, base_override)
+                    let sink = ui.dispatch_prepare(mut scene)
+                    let sink2 = dispatch_gui_msg(mut sh, mut scene, mut state, req_ch, mut poll_scheduled, move load_msg, move sink)
+                    ui.dispatch_commit(mut scene, move sink2)
+                }
+                if startup_update_pending {
+                    startup_update_pending = false
+                    let sink = ui.dispatch_prepare(mut scene)
+                    let sink2 = dispatch_gui_msg(mut sh, mut scene, mut state, req_ch, mut poll_scheduled, .CheckForUpdates, move sink)
+                    ui.dispatch_commit(mut scene, move sink2)
+                }
+                scene.invalidate()
+            }
+
+            match move pump {
+                .Done => break
+                .Draw => {
+                    sync_window_chrome(mut sh, mut scene, state, mut last_glass)
+                    sync_cursor(mut sh, scene)
+                    sync_gpu_images(mut sh, state, mut img_tr)
+                    if img_tr.cache.old_id.is_none() && img_tr.cache.new_id.is_none() && img_tr.cache.diff_id.is_none() && img_tr.cache.md_imgs.len() == 0u64 {
+                        draw(state, mut scene.draft)
+                    } else {
+                        draw_with_imgs(state, img_tr.cache, mut scene.draft)
+                    }
+                    first_frame_drawn = true
+                    let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
+                    drv = move next_d
+                    pump = move next_p
+                    if !(pump is .Draw) && scene.frames != last_synced_frame {
+                        last_synced_frame = scene.frames
+                        if sync_scroll_metrics(mut state, scene) {
+                            scene.invalidate()
+                        }
+                        if any_mac_scrollbar_pending_hide(state) && !poll_scheduled {
+                            let sink = ui.dispatch_prepare(mut scene)
+                            schedule_poll(mut sink, mut poll_scheduled, 120i64)
+                            ui.dispatch_commit(mut scene, move sink)
+                        }
+                    }
+                }
+                .On { msg } => {
+                    let is_poll = msg is .PollAsync
+                    if is_poll {
+                        poll_scheduled = false
+                    }
+                    let sink = ui.dispatch_prepare(mut scene)
+                    let sink2 = dispatch_gui_msg(mut sh, mut scene, mut state, req_ch, mut poll_scheduled, move msg, move sink)
+                    if is_poll {
+                        if sync_scroll_metrics(mut state, scene) {
+                            scene.invalidate()
+                        }
+                        if state.in_flight_ops > 0u64 || state.review_queue.refreshing || state.updates.status.is_busy() {
+                            schedule_poll(mut sink2, mut poll_scheduled, 32i64)
+                        } else if scene.eph.scroll_busy(scene.now_ns) {
+                            schedule_poll(mut sink2, mut poll_scheduled, 16i64)
+                        } else if any_mac_scrollbar_pending_hide(state) {
+                            schedule_poll(mut sink2, mut poll_scheduled, 120i64)
+                        }
+                    }
+                    ui.dispatch_commit(mut scene, move sink2)
+                    pump = .Draw
+                }
+            }
+        }
+        done = true
+        req_ch.close()
+        res_ch.close()
+        let _ = worker.join_ok()
+    }
+    0u8
+}
+
+priv fn pure_on_noop(
+    mut s: glintdiff.model.AppState,
+    move msg: glintdiff.model.Msg,
+    move cmds: ui.Cmds<glintdiff.model.Msg>,
+) -> ui.Cmds<glintdiff.model.Msg> {
+    let _ = glintdiff.state.reduce(mut s, move msg)
+    move cmds
+}
+
+priv fn capture_view_png(
+    mut sh: ui.Window,
+    state: glintdiff.model.AppState,
+    out_path: str,
+) -> bool needs { ui.WindowHost } {
+    let img_tr = GpuImgTracker {}
+    defer release_gpu_images(mut sh, mut img_tr)
+    sync_gpu_images(mut sh, state, mut img_tr)
+    let imgs = img_tr.cache
+    let scene = ui.Scene.new<glintdiff.model.Msg>(1440.0, 900.0)
+    let st_mut = state.clone()
+    let k1 = scene.step_host_with(st_mut, mut sh) { st, mut v => draw_with_imgs(st, imgs, mut v) }
+    let _ = sh.present_offscreen(mut scene, k1, true)
+    let _ = sync_scroll_metrics(mut st_mut, scene)
+    scene.input_with(mut st_mut, .Tick { now_ns: 650_000_000u64 }, { st, mut v => draw_with_imgs(st, imgs, mut v) }, pure_on_noop)
+    let k2 = scene.step_host_with(st_mut, mut sh) { st, mut v => draw_with_imgs(st, imgs, mut v) }
+    let _ = sh.present_offscreen(mut scene, k2, true)
+    sh.screenshot(out_path)
+}
+
+priv fn step_and_sync(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<glintdiff.model.Msg>,
+    mut state: glintdiff.model.AppState,
+    mut img_tr: GpuImgTracker,
+) needs { ui.WindowHost } {
+    sync_gpu_images(mut sh, state, mut img_tr)
+    let imgs = img_tr.cache
+    scene.invalidate()
+    let k1 = scene.step_host_with(state, mut sh) { st, mut v => draw_with_imgs(st, imgs, mut v) }
+    let _ = sh.present_offscreen(mut scene, k1, true)
+    let _ = sync_scroll_metrics(mut state, scene)
+    flush_pending_scroll(mut state, mut scene)
+    scene.input_with(mut state, .Tick { now_ns: scene.now_ns + 650_000_000u64 }, { st, mut v => draw_with_imgs(st, imgs, mut v) }, pure_on_noop)
+    scene.invalidate()
+    let k2 = scene.step_host_with(state, mut sh) { st, mut v => draw_with_imgs(st, imgs, mut v) }
+    let _ = sh.present_offscreen(mut scene, k2, true)
+    let _ = sync_scroll_metrics(mut state, scene)
+}
+
+priv fn inject_wheel_and_sync(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<glintdiff.model.Msg>,
+    mut state: glintdiff.model.AppState,
+    mut img_tr: GpuImgTracker,
+    pane: str,
+    dy: f32,
+) needs { ui.WindowHost } {
+    let sid = scroll_id_for_pane(state, pane)
+    if scene.rect_of(sid) is .Some(r) {
+        let cx = r.x + r.w * 0.5
+        let cy = r.y + r.h * 0.5
+        let imgs = img_tr.cache
+        scene.input_with(
+            mut state,
+            .Wheel { x: cx, y: cy, dy, dx: 0.0, phase: .Changed, momentum_phase: .None, precise: true },
+            { st, mut v => draw_with_imgs(st, imgs, mut v) },
+            pure_on_noop,
+        )
+        scene.input_with(
+            mut state,
+            .Tick { now_ns: scene.now_ns + 16_000_000u64 },
+            { st, mut v => draw_with_imgs(st, imgs, mut v) },
+            pure_on_noop,
+        )
+        let k = scene.step_host_with(state, mut sh) { st, mut v => draw_with_imgs(st, imgs, mut v) }
+        let _ = sh.present_offscreen(mut scene, k, true)
+        let _ = sync_scroll_metrics(mut state, scene)
+    }
+}
+
+/// Returns the list of built-in headless scenes supported by `--snap <PNG> --scene <NAME>`.
+pub fn list_scenes() -> str {
+    "diff\ncomments\nsymbols\ntheme-studio\npalette\npreview\nrepo-blame\nreview-queue\nqueue-hover\npr-panel\nstart-home\nstart-matte\nsettings-views\nsettings-labels\nimage-preview\n"
+}
+
+priv fn parse_theme_arg(name: str) -> glintdiff.model.ThemeMode {
+    if name == "light" { return .Light }
+    if name == "paper" { return .Paper }
+    if name == "crystal-dark" { return .CrystalDark }
+    if name == "crystal-light" { return .CrystalLight }
+    if name == "midnight" { return .Midnight }
+    if name == "catppuccin-mocha" || name == "matte" { return .CatppuccinMocha }
+    if name == "catppuccin-latte" { return .CatppuccinLatte }
+    if name == "tokyo-night" { return .TokyoNight }
+    if name == "nord" { return .Nord }
+    if name == "gruvbox-dark" { return .GruvboxDark }
+    if name == "dracula" { return .Dracula }
+    if name == "solarized-dark" { return .SolarizedDark }
+    if name == "solarized-light" { return .SolarizedLight }
+    if name == "glint-dark" { return .GlintDark }
+    if name == "glint-light" { return .GlintLight }
+    .Dark
+}
+
+pub struct SceneShotSpec {
+    pub repo_path: str = ""
+    pub out_path: str = ""
+    pub scene_name: str = "diff"
+    pub theme_name: str = ""
+    pub file_override: str = ""
+    pub width: f32 = 1440.0
+    pub height: f32 = 900.0
+}
+
+/// Captures a single named scene on a real or demo repo at arbitrary `width x height` Retina 2x.
+pub fn render_single_scene(
+    spec: SceneShotSpec,
+) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let target_repo = if spec.repo_path != "" { spec.repo_path.clone() } else { "." }
+    let scene_name = spec.scene_name.clone()
+    let theme_name = spec.theme_name.clone()
+    let file_override = spec.file_override.clone()
+    let out_path = spec.out_path.clone()
+    let width = spec.width
+    let height = spec.height
+    let state = glintdiff.state.initial_state(target_repo)
+    let load_msg = glintdiff.git_ops.load_repo_msg(target_repo, .BranchAndWorkingTree, "")
+    pump_msg(mut state, move load_msg)
+    if theme_name != "" {
+        pump_msg(mut state, .SetThemeMode { mode: parse_theme_arg(theme_name) })
+    }
+    state.show_start_page = false
+    state.review_queue.open = false
+    if scene_name == "preview" {
+        pump_msg(mut state, .SetWorkspaceView { view: .Repo })
+        state.nav_view_mode = .DirectoryTree
+        state.show_side = false
+        let f = if file_override != "" { file_override.clone() } else { "README.md" }
+        pump_msg(mut state, .SelectFile { path: f })
+        pump_msg(mut state, .SetMainMode { mode: .Preview })
+    } else if scene_name == "comments" {
+        state.show_side = true
+        pump_msg(mut state, .SetSideTab { tab: .Comments })
+    } else if scene_name == "symbols" {
+        state.show_side = true
+        state.nav_view_mode = .DirectoryTree
+        pump_msg(mut state, .SetSideTab { tab: .AstSymbols })
+    } else if scene_name == "theme-studio" {
+        pump_msg(mut state, .OpenThemeStudio)
+    } else if scene_name == "palette" {
+        pump_msg(mut state, .OpenCommandPalette)
+    } else if scene_name == "repo-blame" {
+        pump_msg(mut state, .SetWorkspaceView { view: .Repo })
+        state.show_side = true
+        pump_msg(mut state, .SetMainMode { mode: .Source })
+        pump_msg(mut state, .ToggleBlame)
+        pump_msg(mut state, .SetSideTab { tab: .FileInfo })
+    } else if scene_name == "review-queue" || scene_name == "queue-hover" {
+        let (demo_login, demo_rows, demo_snoozes) = glintdiff.review_queue.demo_review_queue(target_repo)
+        state.settings.review_queue.enabled = true
+        state.settings.review_queue.views = glintdiff.review_queue.builtin_views()
+        state.review_queue.account_login = move demo_login
+        state.review_queue.rows = move demo_rows
+        state.review_queue.snoozes = move demo_snoozes
+        state.review_queue.open = true
+        state.review_queue.show_sidebar = true
+        state.review_queue.status_line = "6 PRs · @alex · just now"
+    } else if scene_name == "pr-panel" {
+        let (demo_pr, demo_issues) = glintdiff.github_pr.demo_pull_request()
+        state.pull_request = move demo_pr
+        state.issues = move demo_issues
+        state.show_side = true
+        state.review_side_tab = .PrAndIssues
+    } else if scene_name == "start-home" || scene_name == "start-matte" {
+        state.show_start_page = true
+        if scene_name == "start-matte" {
+            pump_msg(mut state, .SetThemeMode { mode: .CatppuccinMocha })
+        }
+    } else if scene_name == "settings-views" {
+        pump_msg(mut state, .OpenSettings)
+        pump_msg(mut state, .SetSettingsSection { section: .ReviewQueue })
+    } else if scene_name == "settings-labels" {
+        pump_msg(mut state, .OpenSettings)
+        pump_msg(mut state, .SetSettingsSection { section: .Comments })
+    } else if file_override != "" {
+        pump_msg(mut state, .SelectFile { path: file_override.clone() })
+    }
+    pump_msg(mut state, .DismissToast)
+
+    let sh = ui.Window.open(width, height, "GlintDiff", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let scene = ui.Scene.new<glintdiff.model.Msg>(width, height)
+    let img_tr = GpuImgTracker {}
+    defer release_gpu_images(mut sh, mut img_tr)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    if scene_name == "queue-hover" {
+        let row_id = ui.key("window_stack").child("root").child("workspace_pad").child("queue_page").child("rq_main_stack").child("rq_main").child("rq_list_wrap").child("rq_list").child("rq_r_1")
+        let (hx, hy) = match scene.rect_of(row_id) {
+            .Some(r) => (r.x + r.w * 0.45, r.y + r.h * 0.5)
+            .None => (420.0f32, 260.0f32)
+        }
+        pump_msg(mut state, .QueueHoverRow { row_idx: 1i64, kind: 0u64, x: hx, y: hy })
+        step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    }
+    if sh.screenshot(out_path) { 0u8 } else { 3u8 }
+}
+
+/// Drives the real app interactively against a real repository using `ui.Scene.input_with`
+/// (`Move`, `Wheel`, `Tick`) and saves Retina 2x GPU audit screenshots covering dense Markdown,
+/// embedded local repo images, multi-line GFM tables, scrollbars, narrow 1024px layout,
+/// Matte Start Page, mouse-positioned PR hover card, Settings forms, and real Split Diff.
+pub fn run_audit(
+    repo_path: str,
+    out_dir: str,
+) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        std.sys.IoError { .. } => return 4u8
+    }
+    let state = glintdiff.state.initial_state(repo_path)
+    let load_msg = glintdiff.git_ops.load_repo_msg(repo_path, .BranchAndWorkingTree, "")
+    pump_msg(mut state, move load_msg)
+    pump_msg(mut state, .DismissToast)
+
+    let sh = ui.Window.open(1440.0, 900.0, "GlintDiff Audit", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let scene = ui.Scene.new<glintdiff.model.Msg>(1440.0, 900.0)
+    let img_tr = GpuImgTracker {}
+    defer release_gpu_images(mut sh, mut img_tr)
+
+    // 1. Real chaos-gateway/README.md in All Files + Tree + Preview (Dark Glass)
+    state.show_start_page = false
+    state.review_queue.open = false
+    state.show_side = false
+    state.nav_view_mode = .DirectoryTree
+    pump_msg(mut state, .SetThemeMode { mode: .Dark })
+    pump_msg(mut state, .SetAccent { accent: .Indigo })
+    pump_msg(mut state, .SetWorkspaceView { view: .Repo })
+    pump_msg(mut state, .SelectFile { path: "chaos-gateway/README.md" })
+    pump_msg(mut state, .SetMainMode { mode: .Preview })
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok1 = sh.screenshot(std.path.join(out_dir, "audit-01-chaos-readme.png"))
+
+    // 2. Real .agents/skills/blood/references/errors.md dense GFM table (Dark Glass)
+    pump_msg(mut state, .SelectFile { path: ".agents/skills/blood/references/errors.md" })
+    pump_msg(mut state, .SetMainMode { mode: .Preview })
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok2 = sh.screenshot(std.path.join(out_dir, "audit-02-errors-table.png"))
+
+    // 3. Real Wheel scroll on File Tree (nav) AND errors.md table (main)
+    inject_wheel_and_sync(mut sh, mut scene, mut state, mut img_tr, "nav", 240.0)
+    inject_wheel_and_sync(mut sh, mut scene, mut state, mut img_tr, "main", 420.0)
+    let ok3 = sh.screenshot(std.path.join(out_dir, "audit-03-scrolled-tree-and-md.png"))
+
+    // 4. Narrow 1024x720 window on chaos-gateway/README.md
+    let sh_n = ui.Window.open(1024.0, 720.0, "GlintDiff Audit Narrow", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    let ok4 = if sh_n.is_open() {
+        defer sh_n.close()
+        let sc_n = ui.Scene.new<glintdiff.model.Msg>(1024.0, 720.0)
+        let tr_n = GpuImgTracker {}
+        defer release_gpu_images(mut sh_n, mut tr_n)
+        let st_n = state.clone()
+        st_n.win_w_pt = 1024.0
+        st_n.win_h_pt = 720.0
+        st_n.main_pane_w_pt = 0.0
+        pump_msg(mut st_n, .SelectFile { path: "chaos-gateway/README.md" })
+        pump_msg(mut st_n, .SetMainMode { mode: .Preview })
+        pump_msg(mut st_n, .DismissToast)
+        step_and_sync(mut sh_n, mut sc_n, mut st_n, mut tr_n)
+        sh_n.screenshot(std.path.join(out_dir, "audit-04-narrow-1024.png"))
+    } else {
+        false
+    }
+
+    // 5. Matte Catppuccin Mocha Start Page
+    state.show_start_page = true
+    state.review_queue.open = false
+    pump_msg(mut state, .SetThemeMode { mode: .CatppuccinMocha })
+    pump_msg(mut state, .SetAccent { accent: .Violet })
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok5 = sh.screenshot(std.path.join(out_dir, "audit-05-start-matte.png"))
+
+    // 6. Review Queue with mouse-positioned hover card over row 1
+    let (demo_login, demo_rows, demo_snoozes) = glintdiff.review_queue.demo_review_queue(repo_path)
+    state.settings.review_queue.enabled = true
+    state.settings.review_queue.views = glintdiff.review_queue.builtin_views()
+    state.review_queue.account_login = move demo_login
+    state.review_queue.rows = move demo_rows
+    state.review_queue.snoozes = move demo_snoozes
+    state.review_queue.status_line = "6 PRs · @alex · just now"
+    state.show_start_page = false
+    state.review_queue.open = true
+    state.review_queue.show_sidebar = true
+    pump_msg(mut state, .SetThemeMode { mode: .Dark })
+    pump_msg(mut state, .SetAccent { accent: .Indigo })
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let row_id = ui.key("window_stack").child("root").child("workspace_pad").child("queue_page").child("rq_main_stack").child("rq_main").child("rq_list_wrap").child("rq_list").child("rq_r_1")
+    let (hx, hy) = match scene.rect_of(row_id) {
+        .Some(r) => (r.x + r.w * 0.45, r.y + r.h * 0.5)
+        .None => (420.0f32, 260.0f32)
+    }
+    pump_msg(mut state, .QueueHoverRow { row_idx: 1i64, kind: 0u64, x: hx, y: hy })
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok6 = sh.screenshot(std.path.join(out_dir, "audit-06-queue-hover.png"))
+
+    // 7. Settings -> Review Queue View Filter Editor (+ Add View open)
+    pump_msg(mut state, .QueueHoverLeave { row_idx: 1i64 })
+    state.review_queue.open = false
+    pump_msg(mut state, .OpenSettings)
+    pump_msg(mut state, .SetSettingsSection { section: .ReviewQueue })
+    pump_msg(mut state, .StartAddQueueView)
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok7 = sh.screenshot(std.path.join(out_dir, "audit-07-settings-views.png"))
+
+    // 8. Settings -> Comment Labels (collapsed default state)
+    pump_msg(mut state, .SetSettingsSection { section: .Comments })
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok8 = sh.screenshot(std.path.join(out_dir, "audit-08-settings-labels.png"))
+
+    // 9. Real repo changed file Split Diff + AST Symbols + Wheel scroll
+    pump_msg(mut state, .CloseModal)
+    pump_msg(mut state, .SetWorkspaceView { view: .Review })
+    state.show_side = true
+    state.review_side_tab = .AstSymbols
+    pump_msg(mut state, .SetMainMode { mode: .Diff })
+    state.diff_layout = .Split
+    if state.changed_files.len() > 0u64 {
+        pump_msg(mut state, .SelectFile { path: state.changed_files[0u64].path.clone() })
+    }
+    pump_msg(mut state, .MoveCursor { delta: 12i64 })
+    state.pending_scroll_to_row = -1i64
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    inject_wheel_and_sync(mut sh, mut scene, mut state, mut img_tr, "main", 260.0)
+    let ok9 = sh.screenshot(std.path.join(out_dir, "audit-09-diff-split-scroll.png"))
+
+    // 10. Narrow 220pt Right Side Panel tab buttons (Review View)
+    state.side_width_pt = 220.0
+    state.show_side = true
+    state.review_side_tab = .Comments
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok10 = sh.screenshot(std.path.join(out_dir, "audit-10-narrow-side-panel.png"))
+    state.side_width_pt = 310.0
+
+    // 11. Commit Inspector with rapid switching + LRU cache revisit
+    pump_msg(mut state, .SetWorkspaceView { view: .Repo })
+    state.repo_nav_tab = .Commits
+    state.show_side = false
+    if state.commits.len() >= 3u64 {
+        pump_msg(mut state, .OpenCommitInspector { oid: state.commits[0u64].oid.clone() })
+        pump_msg(mut state, .OpenCommitInspector { oid: state.commits[1u64].oid.clone() })
+        pump_msg(mut state, .OpenCommitInspector { oid: state.commits[2u64].oid.clone() })
+        pump_msg(mut state, .OpenCommitInspector { oid: state.commits[0u64].oid.clone() })
+    } else if state.commits.len() > 0u64 {
+        pump_msg(mut state, .OpenCommitInspector { oid: state.commits[0u64].oid.clone() })
+    }
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok11 = sh.screenshot(std.path.join(out_dir, "audit-11-commit-inspector.png"))
+
+    // 12. language.md wide table with 900-char cell + code columns
+    state.repo_nav_tab = .Files
+    pump_msg(mut state, .SelectFile { path: ".agents/skills/blood/references/language.md" })
+    pump_msg(mut state, .SetMainMode { mode: .Preview })
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    inject_wheel_and_sync(mut sh, mut scene, mut state, mut img_tr, "main", 2150.0)
+    let ok12 = sh.screenshot(std.path.join(out_dir, "audit-12-language-table.png"))
+
+    // 13. Image Preview Fit mode scaling to full pane (no side panel)
+    state.show_side = false
+    pump_msg(mut state, .SelectFile { path: "chaos-gateway/assets/gui-cockpit-dark.png" })
+    pump_msg(mut state, .SetMainMode { mode: .Preview })
+    pump_msg(mut state, .SetImageCompareMode { mode: .TwoUp })
+    pump_msg(mut state, .SetImageZoom { pct: 100u64 })
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok13 = sh.screenshot(std.path.join(out_dir, "audit-13-image-fit-resize.png"))
+
+    // 14. Source View multi-line partial code selection (exact repro of chaos-gateway/README.md L68-L72)
+    //     + active cursor line highlight + side-by-side overview rail & draggable scrollbar
+    state.show_side = false
+    state.settings.overview_rail = true
+    pump_msg(mut state, .SetWorkspaceView { view: .Repo })
+    pump_msg(mut state, .SelectFile { path: "chaos-gateway/README.md" })
+    pump_msg(mut state, .SetMainMode { mode: .Source })
+    pump_msg(mut state, .StartCodeSelection { row: 67u64, col: 49u64, side: .New, extend: false })
+    pump_msg(mut state, .UpdateCodeSelection { row: 71u64, col: 73u64 })
+    state.scroll_row = 62u64
+    state.pending_scroll_to_row = 62i64
+    state.pending_scroll_ensure = false
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok14 = sh.screenshot(std.path.join(out_dir, "audit-14-source-selection-and-cursor.png"))
+
+    // 15. Horizontal scrolling + horizontal scrollbar in Source View on long lines
+    pump_msg(mut state, .ClearCodeSelection)
+    pump_msg(mut state, .ScrollCodeHBy { dx: 180.0 })
+    state.main_h_scroll.visible_until_ns = scene.now_ns + 5_000_000_000u64
+    state.main_h_scroll.show_thumb = true
+    state.main_scroll.visible_until_ns = scene.now_ns + 5_000_000_000u64
+    state.main_scroll.show_thumb = state.main_scroll.max_y > 1.0
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok15 = sh.screenshot(std.path.join(out_dir, "audit-15-horizontal-scroll.png"))
+
+    // 16. Split Diff multi-hunk selection on real modified file (verifies exact row_idx & char-col alignment)
+    pump_msg(mut state, .SetWorkspaceView { view: .Review })
+    state.show_side = false
+    state.diff_layout = .Split
+    pump_msg(mut state, .SetMainMode { mode: .Diff })
+    pump_msg(mut state, .SelectFile { path: "glintdiff/gui_panes.blood" })
+    if state.current_diff.hunks.len() >= 2u64 {
+        let h1_start = state.current_diff.hunks[0u64].side_by_side.len() + 2u64
+        pump_msg(mut state, .StartCodeSelection { row: h1_start, col: 4u64, side: .New, extend: false })
+        pump_msg(mut state, .UpdateCodeSelection { row: h1_start + 2u64, col: 28u64 })
+    } else {
+        pump_msg(mut state, .StartCodeSelection { row: 1u64, col: 4u64, side: .New, extend: false })
+        pump_msg(mut state, .UpdateCodeSelection { row: 3u64, col: 28u64 })
+    }
+    pump_msg(mut state, .DismissToast)
+    step_and_sync(mut sh, mut scene, mut state, mut img_tr)
+    let ok16 = sh.screenshot(std.path.join(out_dir, "audit-16-split-diff-selection.png"))
+
+    if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 && ok14 && ok15 && ok16 { 0u8 } else { 3u8 }
+}
+
+/// Renders 12 headless Retina 2x GPU screenshots covering Glass, Crystal, Matte themes, Tree mode, Image Swipe, PRs, and Review Queue.
+pub fn render_screenshots(out_dir: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        std.sys.IoError { .. } => return 4u8
+    }
+    let demo_dir = glintdiff.git_ops.demo_repo_dir()
+    let repo_path = glintdiff.git_ops.create_demo_repo(demo_dir)
+    if repo_path == "" { return 4u8 }
+
+    let state = glintdiff.state.initial_state(repo_path)
+    let load_msg = glintdiff.git_ops.load_repo_msg(repo_path, .BranchAndWorkingTree, "main")
+    pump_msg(mut state, move load_msg)
+    pump_msg(mut state, .SelectFile { path: "src/pricing.rs" })
+    pump_msg(mut state, .DismissToast)
+
+    let sh = ui.Window.open(1440.0, 900.0, "GlintDiff", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    if sh.has_cap(ui.CAP_GLASS) {
+        let _ = sh.set_glass(ui.GlassKnobs.glass(ui.GlassStyle.Regular, 0.0))
+    }
+
+    // 1. Dark Glass + Glint Indigo: tight Split Diff with stale hunk, reviewed hunks, inline comment, overview rail, splitters
+    state.show_side = false
+    let ok1 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-diff-dark.png"))
+
+    // 2. Dark Glass + Mint Emerald accent: Split Diff + Comments Side Panel
+    state.show_side = true
+    pump_msg(mut state, .SetAccent { accent: .Emerald })
+    pump_msg(mut state, .SetSideTab { tab: .Comments })
+    pump_msg(mut state, .DismissToast)
+    let ok2 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-comments-emerald.png"))
+
+    // 3. Light Glass + Electric Blue accent: Split Diff + AST Symbols Side Panel + Hierarchical Tree Mode
+    pump_msg(mut state, .SetThemeMode { mode: .Light })
+    pump_msg(mut state, .SetAccent { accent: .Blue })
+    pump_msg(mut state, .SetSideTab { tab: .AstSymbols })
+    state.nav_view_mode = .DirectoryTree
+    pump_msg(mut state, .JumpToSymbol { index: 0u64 })
+    pump_msg(mut state, .DismissToast)
+    let ok3 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-symbols-light.png"))
+    state.nav_view_mode = .TriageGroups
+    state.landing_line = 0u64
+    state.status_message = ""
+
+    // 4. Shiny Crystal Glass + Blood Crimson accent: 21-Theme & Accent Studio modal
+    pump_msg(mut state, .SetThemeMode { mode: .CrystalDark })
+    pump_msg(mut state, .SetAccent { accent: .Crimson })
+    pump_msg(mut state, .OpenThemeStudio)
+    pump_msg(mut state, .DismissToast)
+    let ok4 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-theme-studio.png"))
+
+    // 5. Dark Glass + Royal Violet accent: Command Palette (⌘K)
+    pump_msg(mut state, .CloseModal)
+    pump_msg(mut state, .SetThemeMode { mode: .Dark })
+    pump_msg(mut state, .SetAccent { accent: .Violet })
+    pump_msg(mut state, .OpenCommandPalette)
+    pump_msg(mut state, .DismissToast)
+    let ok5 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-palette-dark.png"))
+
+    // 6. Warm Paper + Solar Amber accent: Markdown + Mermaid Preview
+    pump_msg(mut state, .CloseModal)
+    pump_msg(mut state, .SetThemeMode { mode: .Paper })
+    pump_msg(mut state, .SetAccent { accent: .Amber })
+    state.show_side = false
+    pump_msg(mut state, .SelectFile { path: "README.md" })
+    pump_msg(mut state, .SetMainMode { mode: .Preview })
+    pump_msg(mut state, .DismissToast)
+    let ok6 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-preview-paper.png"))
+
+    // 7. Dark Glass + Arctic Cyan accent: Repo View with Source + Blame Gutter + File Info Dossier
+    pump_msg(mut state, .SetThemeMode { mode: .Dark })
+    pump_msg(mut state, .SetAccent { accent: .Cyan })
+    state.show_side = true
+    pump_msg(mut state, .SetWorkspaceView { view: .Repo })
+    pump_msg(mut state, .SelectFile { path: "src/pricing.rs" })
+    pump_msg(mut state, .SetMainMode { mode: .Source })
+    pump_msg(mut state, .ToggleBlame)
+    pump_msg(mut state, .SetSideTab { tab: .FileInfo })
+    pump_msg(mut state, .DismissToast)
+    let ok7 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-repo-blame.png"))
+
+    // Seed demo PR, linked Issues, and 6-PR Review Queue for screenshots 8–10
+    let (demo_pr, demo_issues) = glintdiff.github_pr.demo_pull_request()
+    let (demo_login, demo_rows, demo_snoozes) = glintdiff.review_queue.demo_review_queue(repo_path)
+    state.pull_request = move demo_pr
+    state.issues = move demo_issues
+    state.settings.review_queue.enabled = true
+    state.settings.review_queue.home_suggestions = true
+    state.settings.review_queue.views = glintdiff.review_queue.builtin_views()
+    state.review_queue.account_login = move demo_login
+    state.review_queue.account_host = "github.com"
+    state.review_queue.rows = move demo_rows
+    state.review_queue.snoozes = move demo_snoozes
+    state.review_queue.active_view_idx = 0u64
+    state.review_queue.selected_idx = 0u64
+    state.review_queue.status_line = "6 PRs · @alex · just now"
+    state.review_queue.error_banner = ""
+    state.review_queue.refreshing = false
+
+    // 8. Dark Glass + Glint Indigo: Full-Window 3-column Review Queue page with rich Markdown PR Details
+    pump_msg(mut state, .SetThemeMode { mode: .Dark })
+    pump_msg(mut state, .SetAccent { accent: .Indigo })
+    state.show_start_page = false
+    state.review_queue.open = true
+    state.review_queue.show_sidebar = true
+    pump_msg(mut state, .DismissToast)
+    let ok8 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-review-queue.png"))
+
+    // 9. Light Glass + Electric Blue: Review View Split Diff + PR & Issues side panel (rich Markdown)
+    state.review_queue.open = false
+    state.show_start_page = false
+    state.blame_enabled = false
+    pump_msg(mut state, .SetThemeMode { mode: .Light })
+    pump_msg(mut state, .SetAccent { accent: .Blue })
+    pump_msg(mut state, .SetWorkspaceView { view: .Review })
+    pump_msg(mut state, .SelectFile { path: "src/pricing.rs" })
+    pump_msg(mut state, .SetMainMode { mode: .Diff })
+    state.diff_layout = .Split
+    state.show_side = true
+    state.review_side_tab = .PrAndIssues
+    pump_msg(mut state, .DismissToast)
+    let ok9 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-pr-panel-light.png"))
+
+    // 10. Dark Glass + Mint Emerald: Start Page with authentic GlintDiff icon + Suggested Reviews & Recent Repos
+    state.review_queue.open = false
+    state.show_start_page = true
+    pump_msg(mut state, .SetThemeMode { mode: .Dark })
+    pump_msg(mut state, .SetAccent { accent: .Emerald })
+    if state.recent_repos.len() == 0u64 {
+        state.recent_repos = [
+            glintdiff.model.RecentRepo {
+                path: repo_path.clone()
+                name: "checkout-totals"
+                branch: "proj-142-totals"
+                opened_at: "just now"
+                exists: true
+                has_review: true
+                glance: glintdiff.model.ReviewGlance {
+                    reviewed_files: 2u64
+                    flagged_files: 1u64
+                    open_comments: 3u64
+                }
+            }
+        ]
+    }
+    pump_msg(mut state, .DismissToast)
+    let ok10 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-start-home.png"))
+
+    // 11. Shiny Crystal Glass + Arctic Cyan: Hierarchical Tree Mode + Splitters
+    state.show_start_page = false
+    state.review_queue.open = false
+    pump_msg(mut state, .SetThemeMode { mode: .CrystalDark })
+    pump_msg(mut state, .SetAccent { accent: .Cyan })
+    state.nav_view_mode = .DirectoryTree
+    state.show_side = true
+    state.review_side_tab = .Comments
+    pump_msg(mut state, .SelectFile { path: "src/pricing.rs" })
+    pump_msg(mut state, .SetMainMode { mode: .Diff })
+    pump_msg(mut state, .DismissToast)
+    let ok11 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-crystal-glass.png"))
+
+    // 12. Original Non-Glass Matte (Catppuccin Mocha) + Full Settings Modal (Animations + View Editor)
+    pump_msg(mut state, .SetThemeMode { mode: .CatppuccinMocha })
+    pump_msg(mut state, .SetAccent { accent: .Violet })
+    pump_msg(mut state, .OpenSettings)
+    pump_msg(mut state, .SetSettingsSection { section: .ReviewQueue })
+    pump_msg(mut state, .DismissToast)
+    let ok12 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-settings-views.png"))
+
+    // 13. Full-Resolution GPU Image Comparison Preview (Swipe mode on assets/badge.png)
+    pump_msg(mut state, .CloseModal)
+    pump_msg(mut state, .SetThemeMode { mode: .Dark })
+    pump_msg(mut state, .SetAccent { accent: .Indigo })
+    state.show_side = false
+    pump_msg(mut state, .SelectFile { path: "assets/badge.png" })
+    pump_msg(mut state, .SetMainMode { mode: .Preview })
+    pump_msg(mut state, .SetImageCompareMode { mode: .Swipe })
+    pump_msg(mut state, .DismissToast)
+    let ok13 = capture_view_png(mut sh, state, std.path.join(out_dir, "gui-image-preview.png"))
+
+    if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 { 0u8 } else { 3u8 }
+}
+
+test "GUI renders Liquid-Glass diff, Theme & Accent Studio, Command Palette, and Repo View" {
+    let s = glintdiff.state.initial_state("/demo")
+    let snap_msg = glintdiff.model.Msg.RepoLoaded {
+        repo_root: "/demo"
+        repo_name: "demo"
+        git_common_dir: "/demo/.git"
+        branch_name: "feat/totals"
+        base_ref: "main"
+        head_oid: "1234567890abcdef"
+        merge_base_oid: "abcdef1234567890"
+        session_id: 1
+        changed_files: [
+            glintdiff.model.FileChangeStat {
+                path: "src/pricing.rs"
+                kind: .Modified
+                additions: 5
+                deletions: 2
+                status: .Stale
+                base_bucket: .Source
+                open_comments: 1
+            }
+        ]
+        repo_files: [
+            glintdiff.model.RepoFileEntry {
+                path: "src/pricing.rs"
+                language: "Rust"
+                is_changed: true
+            }
+        ]
+        comments: [
+            glintdiff.model.ReviewComment {
+                id: 1
+                session_id: 1
+                path: "src/pricing.rs"
+                anchor_kind: .Line
+                side: .New
+                start_line: 2
+                label: "change"
+                blocking: true
+                state: .Open
+                body: "Use saturating arithmetic"
+            }
+        ]
+        commits: []
+        refs: []
+        worktrees: []
+    }
+    let _ = glintdiff.state.reduce(mut s, move snap_msg)
+    let empty_h: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    let fd = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/pricing.rs"
+            old_path: ""
+            old_text: "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n"
+            new_text: "pub fn add(a: i64, b: i64) -> i64 {\n    a.saturating_add(b)\n}\n"
+        },
+        glintdiff.model.DiffOptions {},
+        empty_h,
+        true,
+    )
+    let syms = glintdiff.ast.diff_symbols("src/pricing.rs", fd.old_text, fd.new_text, fd)
+    let src = glintdiff.diff_engine.build_source_lines("src/pricing.rs", fd.new_text, fd, s.comments.view_of())
+    let ov = glintdiff.overview_rail.build_diff_overview(fd, .Split, s.comments.view_of())
+    let _ = glintdiff.state.reduce(mut s, .FileDiffLoaded {
+        diff: move fd
+        source_lines: move src
+        symbols: move syms
+        overview: move ov
+        dossier: glintdiff.model.FileDossier { path: "src/pricing.rs", language: "Rust", line_count: 3 }
+        md_preview: []
+        md_images: []
+        image_preview: glintdiff.model.ImagePreviewData {}
+    })
+
+    let w = ui.Scene.open<glintdiff.model.Msg>(4096, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+
+    // Render Review View Split Diff
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Cycle Theme Mode via 'T' (Dark -> CrystalDark) and Accent via 'A'
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 'T' }, mods: ui.Mods { shift: true } }, draw, pure_on_noop)
+    assert s.theme_mode is .CrystalDark
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 'A' }, mods: ui.Mods { shift: true } }, draw, pure_on_noop)
+    assert s.accent is .Blue
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Open Theme Studio, verify Escape closes it inside the modal overlay!
+    let _ = glintdiff.state.reduce(mut s, .OpenThemeStudio)
+    assert s.modal is .ThemeStudio
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, draw, pure_on_noop)
+    assert s.modal is .None
+
+    // Open Command Palette via '/' and close with Escape
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: '/' }, mods: ui.Mods {} }, draw, pure_on_noop)
+    assert s.modal is .CommandPalette
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, draw, pure_on_noop)
+    assert s.modal is .None
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Toggle to Repo View via '\' and render Source + File Info
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: '\\' }, mods: ui.Mods {} }, draw, pure_on_noop)
+    assert s.workspace_view is .Repo
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}

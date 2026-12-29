@@ -1,0 +1,2299 @@
+namespace glintdiff.pr_queue_updates_tests
+
+// =============================================================================
+// Private Test Helpers (priv fn so blood lint never flags unwired_export)
+// =============================================================================
+
+priv fn test_ed25519_seed(salt: u8) -> [u8; 32] {
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        seed[i] = i.to_u8() ^ salt
+    }
+    seed
+}
+
+priv fn b64_of_32(arr: [u8; 32]) -> str {
+    let v: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        v.push(arr[i])
+    }
+    std.enc.base64_str(v.view_of(), .Standard)
+}
+
+priv fn b64_of_64(arr: [u8; 64]) -> str {
+    let v: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 {
+        v.push(arr[i])
+    }
+    std.enc.base64_str(v.view_of(), .Standard)
+}
+
+priv fn sample_sha256(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for _i in 0u64..64u64 {
+        b.push_byte(ch)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn sign_manifest_target(
+    manifest: glintdiff.updates.ReleaseManifest,
+    move target: glintdiff.updates.ManifestTarget,
+    seed: [u8; 32],
+) -> (glintdiff.updates.ManifestTarget, str) {
+    let signed = move target
+    let pk = std.crypto.ed25519_public(seed)
+    let pk_b64 = b64_of_32(pk)
+    let msg_res = glintdiff.updates.target_signing_message(manifest, signed)
+    assert msg_res is .Ok(_)
+    if msg_res is .Ok(msg) {
+        let sig = std.crypto.ed25519_sign_bytes(seed, msg.view_of())
+        signed.signature = b64_of_64(sig)
+    }
+    (move signed, move pk_b64)
+}
+
+priv fn make_sample_manifest_and_target(
+    channel: str,
+    version: str,
+    sequence: u64,
+    sha_hex: str,
+) -> (glintdiff.updates.ReleaseManifest, glintdiff.updates.ManifestTarget) {
+    let ver_clean = if version.starts_with("v") {
+        let v: view str = version[1u64..version.len()]
+        v.to_owned()
+    } else {
+        version.clone()
+    }
+    let url = "${glintdiff.updates.DEFAULT_WEB_BASE}/releases/download/v${ver_clean}/glintdiff-darwin-aarch64.tar.gz"
+    let tgt = glintdiff.updates.ManifestTarget {
+        target_key: "darwin-aarch64"
+        url: move url
+        size: 1_048_576u64
+        sha256: sha_hex.clone()
+        signature: ""
+    }
+    let m = glintdiff.updates.ReleaseManifest {
+        schema: 1u64
+        app: glintdiff.updates.APP_NAME
+        artifact: glintdiff.updates.ARTIFACT_NAME
+        channel: channel.clone()
+        sequence
+        version: version.clone()
+        rollout_percent: 100u64
+        required: false
+        notes: "Release notes for ${version}"
+        targets: [tgt.clone()]
+    }
+    (move m, move tgt)
+}
+
+priv fn make_queue_row(repo_path: str, number: u64, author: str) -> glintdiff.model.QueueRow {
+    glintdiff.model.QueueRow {
+        host: "github.com"
+        repo_path: repo_path.clone()
+        number
+        url: "https://github.com/${repo_path}/pull/${number}"
+        title: "PR #${number} in ${repo_path}"
+        author: author.clone()
+        base_ref: "main"
+        head_ref: "feat/pr-${number}"
+        head_oid: "aaaaaaa111111111111111111111111111111111"
+        created_at: "2026-04-14T10:00:00Z"
+        updated_at: "2026-04-15T09:00:00Z"
+        updated_age: "1h ago"
+    }
+}
+
+priv fn parse_and_verify_publish_json(raw: str) -> bool {
+    let bytes = std.bytes.of_str(raw)
+    try {
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if !(cur.kind()? is .Object) { return false }
+
+        let .Some(c_oid) = cur.get_field("commit_id")? else { return false }
+        if c_oid.as_str()? != "9f3e7b1c4d2a80e5f6123456789abcdef0123456" { return false }
+
+        let .Some(c_ev) = cur.get_field("event")? else { return false }
+        if c_ev.as_str()? != "REQUEST_CHANGES" { return false }
+
+        let .Some(c_body) = cur.get_field("body")? else { return false }
+        let body = c_body.as_str()?
+        if !body.contains("Please address saturation.") { return false }
+        if !body.contains("`src/pricing.rs`:") { return false }
+        if !body.contains("Document enterprise cap.") { return false }
+        if !body.contains("Overall architecture looks solid.") { return false }
+        if body.contains("Already resolved note.") { return false }
+
+        let .Some(c_arr_val) = cur.get_field("comments")? else { return false }
+        if !(c_arr_val.kind()? is .Array) { return false }
+        let arr = c_arr_val
+        let count: u64 = 0u64
+        while arr.next_elem()? is .Some(item) {
+            if !(item.kind()? is .Object) { return false }
+            let .Some(p_c) = item.get_field("path")? else { return false }
+            let .Some(s_c) = item.get_field("side")? else { return false }
+            let .Some(l_c) = item.get_field("line")? else { return false }
+            let .Some(b_c) = item.get_field("body")? else { return false }
+
+            if count == 0u64 {
+                if p_c.as_str()? != "src/pricing.rs" { return false }
+                if s_c.as_str()? != "RIGHT" { return false }
+                if l_c.as_u64()? != 34u64 { return false }
+                if !b_c.as_str()?.contains("blocker: Use saturating_add.") { return false }
+            } else if count == 1u64 {
+                if p_c.as_str()? != "web/cart.ts" { return false }
+                if s_c.as_str()? != "LEFT" { return false }
+                let .Some(sl_c) = item.get_field("start_line")? else { return false }
+                let .Some(ss_c) = item.get_field("start_side")? else { return false }
+                if sl_c.as_u64()? != 10u64 { return false }
+                if ss_c.as_str()? != "LEFT" { return false }
+                if l_c.as_u64()? != 14u64 { return false }
+                if !b_c.as_str()?.contains("nit: Keep negative formatting consistent.") { return false }
+            } else {
+                return false
+            }
+            count += 1u64
+        }
+        count == 2u64
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn build_pr_queue_gui_state() -> glintdiff.model.AppState {
+    let s = glintdiff.state.initial_state("/demo/checkout-totals")
+    let snap = glintdiff.model.Msg.RepoLoaded {
+        repo_root: "/demo/checkout-totals"
+        repo_name: "checkout-totals"
+        git_common_dir: "/demo/checkout-totals/.git"
+        branch_name: "proj-142-totals"
+        base_ref: "main"
+        head_oid: "9f3e7b1c4d2a80e5f6123456789abcdef0123456"
+        merge_base_oid: "4a8c19e2f0b731d5a9e6c4b2d8f013579ace2468"
+        session_id: 1i64
+        changed_files: [
+            glintdiff.model.FileChangeStat {
+                path: "src/pricing.rs"
+                kind: .Modified
+                additions: 6u64
+                deletions: 2u64
+                status: .Unreviewed
+                base_bucket: .Source
+                open_comments: 1u64
+            },
+            glintdiff.model.FileChangeStat {
+                path: "web/cart.ts"
+                kind: .Modified
+                additions: 3u64
+                deletions: 1u64
+                status: .Reviewed
+                base_bucket: .Source
+            },
+        ]
+        repo_files: [
+            glintdiff.model.RepoFileEntry {
+                path: "src/pricing.rs"
+                language: "Rust"
+                is_changed: true
+                change_kind: .Modified
+                additions: 6u64
+                deletions: 2u64
+            },
+            glintdiff.model.RepoFileEntry {
+                path: "web/cart.ts"
+                language: "TypeScript"
+                is_changed: true
+                change_kind: .Modified
+                additions: 3u64
+                deletions: 1u64
+            },
+        ]
+        comments: [
+            glintdiff.model.ReviewComment {
+                id: 1i64
+                session_id: 1i64
+                path: "src/pricing.rs"
+                anchor_kind: .Line
+                side: .New
+                start_line: 34u64
+                end_line: 34u64
+                label: "blocker"
+                blocking: true
+                state: .Open
+                body: "Use saturating_add to prevent overflow."
+                snippet: "    for item in items {"
+                created_at: "2026-04-15T09:30:00Z"
+            },
+        ]
+        commits: [
+            glintdiff.model.CommitSummary {
+                oid: "9f3e7b1c4d2a80e5f6123456789abcdef0123456"
+                short_oid: "9f3e7b1c"
+                subject: "PROJ-142: saturate order totals"
+                author: "niklas"
+                age_label: "18m ago"
+            },
+        ]
+        refs: []
+        worktrees: []
+    }
+    let _ = glintdiff.state.reduce(mut s, move snap)
+
+    let (pr, issues) = glintdiff.github_pr.demo_pull_request()
+    s.pull_request = move pr
+    s.issues = move issues
+
+    let (viewer, rows, snoozes) = glintdiff.review_queue.demo_review_queue("/demo/checkout-totals")
+    s.settings.review_queue.enabled = true
+    s.settings.review_queue.home_suggestions = true
+    s.review_queue.account_login = move viewer
+    s.review_queue.account_host = "github.com"
+    s.review_queue.rows = move rows
+    s.review_queue.snoozes = move snoozes
+    s.review_queue.status_line = "6 PRs · @alex"
+
+    s.recent_repos = [
+        glintdiff.model.RecentRepo {
+            path: "/demo/checkout-totals"
+            name: "checkout-totals"
+            branch: "proj-142-totals"
+            opened_at: "2026-04-15T09:00:00Z"
+            exists: true
+            has_review: true
+            glance: glintdiff.model.ReviewGlance { reviewed_files: 1u64, open_comments: 1u64 }
+        },
+    ]
+    move s
+}
+
+priv fn draw_queue_page_scene(s: glintdiff.model.AppState, mut v: ui.View<glintdiff.model.Msg>) {
+    let p = glintdiff.theme.resolve_palette(s.theme_mode, s.accent)
+    v.col("test_rq_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        glintdiff.gui_queue.draw_review_queue_page(mut v, p, s)
+    }
+}
+
+priv fn draw_start_suggestions_scene(s: glintdiff.model.AppState, mut v: ui.View<glintdiff.model.Msg>) {
+    let p = glintdiff.theme.resolve_palette(s.theme_mode, s.accent)
+    v.col("test_start_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        glintdiff.gui_queue.draw_start_summary_and_suggestions(mut v, p, s)
+    }
+}
+
+priv fn draw_pr_tab_scene(s: glintdiff.model.AppState, mut v: ui.View<glintdiff.model.Msg>) {
+    let p = glintdiff.theme.resolve_palette(s.theme_mode, s.accent)
+    v.col("test_pr_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        glintdiff.gui_queue.draw_pr_issues_tab(mut v, p, s)
+    }
+}
+
+priv fn draw_gh_threads_scene(s: glintdiff.model.AppState, mut v: ui.View<glintdiff.model.Msg>) {
+    let p = glintdiff.theme.resolve_palette(s.theme_mode, s.accent)
+    v.col("test_thr_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        glintdiff.gui_queue.draw_github_threads_section(mut v, p, s)
+    }
+}
+
+priv fn draw_pr_modals_scene(s: glintdiff.model.AppState, mut v: ui.View<glintdiff.model.Msg>) {
+    let p = glintdiff.theme.resolve_palette(s.theme_mode, s.accent)
+    v.col("test_mod_root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let handled = glintdiff.gui_queue.draw_pr_queue_modals(mut v, p, s)
+        let expect_handled = match s.modal {
+            .OpenPullRequest | .PublishReview | .ThreadAction | .SnoozePrompt => true
+            _ => false
+        }
+        assert handled == expect_handled
+    }
+}
+
+// =============================================================================
+// Group 1: GitHub PRs, Threads, Publish & Issues (Tests 1-15)
+// =============================================================================
+
+test "parse_pr_ref parses bare numbers, #N, owner/repo#N, https URLs, and scheme-less URLs" {
+    let bare = glintdiff.github_pr.parse_pr_ref("128")
+    assert bare is .Some(_)
+    if bare is .Some(r) {
+        assert r.host == ""
+        assert r.owner == ""
+        assert r.repo == ""
+        assert r.number == 128u64
+    }
+
+    let hash = glintdiff.github_pr.parse_pr_ref("  #42  ")
+    assert hash is .Some(_)
+    if hash is .Some(r) {
+        assert r.host == ""
+        assert r.owner == ""
+        assert r.repo == ""
+        assert r.number == 42u64
+    }
+
+    let slug = glintdiff.github_pr.parse_pr_ref("acme/checkout-totals#128")
+    assert slug is .Some(_)
+    if slug is .Some(r) {
+        assert r.host == ""
+        assert r.owner == "acme"
+        assert r.repo == "checkout-totals"
+        assert r.number == 128u64
+    }
+
+    let https_url = glintdiff.github_pr.parse_pr_ref("https://GitHub.com/acme/checkout-totals/pull/128")
+    assert https_url is .Some(_)
+    if https_url is .Some(r) {
+        assert r.host == "github.com"
+        assert r.owner == "acme"
+        assert r.repo == "checkout-totals"
+        assert r.number == 128u64
+    }
+
+    let ghe_url = glintdiff.github_pr.parse_pr_ref("https://GHE.Corp.Example:8443/org/service/pull/77/files?w=1#diff-1")
+    assert ghe_url is .Some(_)
+    if ghe_url is .Some(r) {
+        assert r.host == "ghe.corp.example"
+        assert r.owner == "org"
+        assert r.repo == "service"
+        assert r.number == 77u64
+    }
+
+    let schemeless = glintdiff.github_pr.parse_pr_ref("github.com/acme/checkout-totals/pull/99/commits/")
+    assert schemeless is .Some(_)
+    if schemeless is .Some(r) {
+        assert r.host == "github.com"
+        assert r.owner == "acme"
+        assert r.repo == "checkout-totals"
+        assert r.number == 99u64
+    }
+}
+
+test "parse_pr_ref rejects zero, negative, empty, and malformed inputs" {
+    assert glintdiff.github_pr.parse_pr_ref("") is .None
+    assert glintdiff.github_pr.parse_pr_ref("   \t  ") is .None
+    assert glintdiff.github_pr.parse_pr_ref("0") is .None
+    assert glintdiff.github_pr.parse_pr_ref("#0") is .None
+    assert glintdiff.github_pr.parse_pr_ref("-5") is .None
+    assert glintdiff.github_pr.parse_pr_ref("#-12") is .None
+    assert glintdiff.github_pr.parse_pr_ref("acme/repo#0") is .None
+    assert glintdiff.github_pr.parse_pr_ref("acme/repo#-3") is .None
+    assert glintdiff.github_pr.parse_pr_ref("acme/repo/extra#12") is .None
+    assert glintdiff.github_pr.parse_pr_ref("/repo#12") is .None
+    assert glintdiff.github_pr.parse_pr_ref("https://github.com/acme/repo/issues/12") is .None
+    assert glintdiff.github_pr.parse_pr_ref("https://github.com/../repo/pull/12") is .None
+    assert glintdiff.github_pr.parse_pr_ref("https://localhost/acme/repo/pull/12") is .None
+    assert glintdiff.github_pr.parse_pr_ref("https://github.com/acme/repo/pull/0") is .None
+    assert glintdiff.github_pr.parse_pr_ref("not-a-pr-ref") is .None
+}
+
+test "parse_github_remote parses https, ssh, and SCP git@ remotes and strips .git" {
+    let https_git = glintdiff.github_pr.parse_github_remote("https://github.com/acme/checkout-totals.git")
+    assert https_git is .Some(_)
+    if https_git is .Some(r) {
+        assert r.host == "github.com"
+        assert r.owner == "acme"
+        assert r.repo == "checkout-totals"
+    }
+
+    let https_slash = glintdiff.github_pr.parse_github_remote("https://GITHUB.COM/acme/checkout-totals/")
+    assert https_slash is .Some(_)
+    if https_slash is .Some(r) {
+        assert r.host == "github.com"
+        assert r.owner == "acme"
+        assert r.repo == "checkout-totals"
+    }
+
+    let ssh_url = glintdiff.github_pr.parse_github_remote("ssh://git@github.com:22/acme/checkout-totals.git")
+    assert ssh_url is .Some(_)
+    if ssh_url is .Some(r) {
+        assert r.host == "github.com"
+        assert r.owner == "acme"
+        assert r.repo == "checkout-totals"
+    }
+
+    let scp_ghe = glintdiff.github_pr.parse_github_remote("git@GHE.Acme.Example:platform/ledger.git")
+    assert scp_ghe is .Some(_)
+    if scp_ghe is .Some(r) {
+        assert r.host == "ghe.acme.example"
+        assert r.owner == "platform"
+        assert r.repo == "ledger"
+    }
+
+    let scp_plain = glintdiff.github_pr.parse_github_remote("git@github.com:acme/design-system")
+    assert scp_plain is .Some(_)
+    if scp_plain is .Some(r) {
+        assert r.host == "github.com"
+        assert r.owner == "acme"
+        assert r.repo == "design-system"
+    }
+
+    assert glintdiff.github_pr.parse_github_remote("") is .None
+    assert glintdiff.github_pr.parse_github_remote("file:///tmp/repo.git") is .None
+    assert glintdiff.github_pr.parse_github_remote("https://github.com/only-owner") is .None
+    assert glintdiff.github_pr.parse_github_remote("git@github.com:a/b/c.git") is .None
+}
+
+test "match_remote matches case-insensitively and prefers origin for bare numbers" {
+    let remotes: Vec<glintdiff.github_pr.GitHubRemote> = [
+        glintdiff.github_pr.GitHubRemote { remote_name: "fork", host: "github.com", owner: "me", repo: "app" },
+        glintdiff.github_pr.GitHubRemote { remote_name: "upstream", host: "github.com", owner: "Acme", repo: "App" },
+        glintdiff.github_pr.GitHubRemote { remote_name: "origin", host: "github.com", owner: "Acme", repo: "App" },
+    ]
+
+    let bare_ref = glintdiff.github_pr.PullRequestRef { number: 12u64 }
+    let m_bare = glintdiff.github_pr.match_remote(bare_ref, remotes.view_of())
+    assert m_bare is .Some(_)
+    if m_bare is .Some(r) {
+        assert r.remote_name == "origin"
+    }
+
+    let no_origin: Vec<glintdiff.github_pr.GitHubRemote> = [
+        glintdiff.github_pr.GitHubRemote { remote_name: "fork", host: "github.com", owner: "me", repo: "app" },
+        glintdiff.github_pr.GitHubRemote { remote_name: "upstream", host: "github.com", owner: "Acme", repo: "App" },
+    ]
+    let m_up = glintdiff.github_pr.match_remote(bare_ref, no_origin.view_of())
+    assert m_up is .Some(_)
+    if m_up is .Some(r) {
+        assert r.remote_name == "upstream"
+    }
+
+    let ci_ref = glintdiff.github_pr.PullRequestRef {
+        host: "GITHUB.COM"
+        owner: "acme"
+        repo: "APP"
+        number: 12u64
+    }
+    let m_ci = glintdiff.github_pr.match_remote(ci_ref, remotes.view_of())
+    assert m_ci is .Some(_)
+    if m_ci is .Some(r) {
+        assert r.remote_name == "origin"
+    }
+
+    let miss_ref = glintdiff.github_pr.PullRequestRef {
+        host: "github.com"
+        owner: "other"
+        repo: "app"
+        number: 12u64
+    }
+    assert glintdiff.github_pr.match_remote(miss_ref, remotes.view_of()) is .None
+
+    let empty_remotes: Vec<glintdiff.github_pr.GitHubRemote> = []
+    assert glintdiff.github_pr.match_remote(bare_ref, empty_remotes.view_of()) is .None
+}
+
+test "pr_head_ref, pr_base_ref, pr_review_name, and pr_range_target follow refs/glintdiff/pr/ format" {
+    assert glintdiff.github_pr.pr_head_ref("origin", 128u64) == "refs/glintdiff/pr/origin/128/head"
+    assert glintdiff.github_pr.pr_base_ref("origin", 128u64) == "refs/glintdiff/pr/origin/128/base"
+    assert glintdiff.github_pr.pr_review_name("origin", 128u64) == "PR #128 (origin)"
+
+    let tgt = glintdiff.github_pr.pr_range_target("upstream", 42u64)
+    assert !tgt.is_working_tree()
+    assert tgt.short_label() == "PR #42 (upstream)"
+    assert tgt is .Range { .. }
+    if tgt is .Range { base, head, name } {
+        assert base == "refs/glintdiff/pr/upstream/42/base"
+        assert head == "refs/glintdiff/pr/upstream/42/head"
+        assert name == "PR #42 (upstream)"
+    }
+}
+
+test "extract_issues prioritizes branch -> PR title -> PR body -> commits and excludes own PR" {
+    let pr = glintdiff.model.PullRequestInfo {
+        present: true
+        number: 128u64
+        host: "github.com"
+        repo_path: "acme/app"
+        title: "Fix #128 and CORE-20"
+        body: "Addresses #30 and self #128"
+    }
+    let commits: Vec<str> = ["chore: link OPS-40 and #50 (refs #128)"]
+    let issues = glintdiff.github_pr.extract_issues(
+        "feat/proj-10-fix",
+        pr,
+        commits.view_of(),
+        "github.com",
+        "acme/app",
+    )
+
+    assert issues.len() == 5u64
+    assert issues[0u64].key == "PROJ-10"
+    assert issues[0u64].source_label == "branch"
+    assert issues[0u64].is_primary
+    assert issues[0u64].url == ""
+
+    assert issues[1u64].key == "CORE-20"
+    assert issues[1u64].source_label == "PR title"
+    assert !issues[1u64].is_primary
+
+    assert issues[2u64].key == "#30"
+    assert issues[2u64].source_label == "PR body"
+    assert issues[2u64].url == "https://github.com/acme/app/issues/30"
+
+    assert issues[3u64].key == "OPS-40"
+    assert issues[3u64].source_label == "commit"
+
+    assert issues[4u64].key == "#50"
+    assert issues[4u64].source_label == "commit"
+    assert issues[4u64].url == "https://github.com/acme/app/issues/50"
+
+    for item in issues {
+        assert item.key != "#128"
+    }
+}
+
+test "extract_issues parses Jira keys, #N, GH-N, and branch leading numbers without duplicates" {
+    let pr = glintdiff.model.PullRequestInfo {
+        present: true
+        number: 500u64
+        host: "github.com"
+        repo_path: "acme/checkout-totals"
+        title: "PROJ-142: fix GH-77 and #88 and gh-99"
+        body: "Dup #88, GH-99, AB-1, ignore #0, &123, and x#45"
+    }
+    let commits: Vec<str> = ["PROJ-142 follow-up on #77 and AB-1"]
+    let issues = glintdiff.github_pr.extract_issues(
+        "feature/77-proj-142-totals",
+        pr,
+        commits.view_of(),
+        "github.com",
+        "acme/checkout-totals",
+    )
+
+    assert issues.len() == 5u64
+    assert issues[0u64].key == "#77"
+    assert issues[0u64].source_label == "branch"
+    assert issues[0u64].is_primary
+    assert issues[1u64].key == "PROJ-142"
+    assert issues[1u64].source_label == "branch"
+    assert issues[2u64].key == "#88"
+    assert issues[3u64].key == "#99"
+    assert issues[4u64].key == "AB-1"
+}
+
+test "apply_issue_pin handles Auto, Pinned, and Cleared states" {
+    let raw: Vec<glintdiff.model.IssueReference> = [
+        glintdiff.model.IssueReference { key: "PROJ-142", source_label: "branch" },
+        glintdiff.model.IssueReference { key: "#37", source_label: "PR body" },
+        glintdiff.model.IssueReference { key: "OPS-9", source_label: "commit" },
+    ]
+
+    let auto_out = glintdiff.github_pr.apply_issue_pin(raw.view_of(), .Auto)
+    assert auto_out.len() == 3u64
+    assert auto_out[0u64].is_primary && !auto_out[0u64].is_pinned
+    assert !auto_out[1u64].is_primary && !auto_out[2u64].is_primary
+
+    let pin_out = glintdiff.github_pr.apply_issue_pin(raw.view_of(), .Pinned { key: "#37" })
+    assert !pin_out[0u64].is_primary && !pin_out[0u64].is_pinned
+    assert pin_out[1u64].is_primary && pin_out[1u64].is_pinned
+    assert !pin_out[2u64].is_primary
+
+    let pin_ci = glintdiff.github_pr.apply_issue_pin(raw.view_of(), .Pinned { key: "ops-9" })
+    assert !pin_ci[0u64].is_primary
+    assert pin_ci[2u64].is_primary && pin_ci[2u64].is_pinned
+
+    let pin_miss = glintdiff.github_pr.apply_issue_pin(raw.view_of(), .Pinned { key: "MISSING-1" })
+    assert pin_miss[0u64].is_primary && !pin_miss[0u64].is_pinned
+
+    let cleared = glintdiff.github_pr.apply_issue_pin(raw.view_of(), .Cleared)
+    for item in cleared {
+        assert !item.is_primary && !item.is_pinned
+    }
+
+    let empty_in: Vec<glintdiff.model.IssueReference> = []
+    assert glintdiff.github_pr.apply_issue_pin(empty_in.view_of(), .Auto).len() == 0u64
+}
+
+test "place_thread_in_diff places matching line accurately and refuses outdated/changed lines" {
+    let fd = glintdiff.model.FileDiff {
+        path: "src/pricing.rs"
+        hunks: [
+            glintdiff.model.DiffHunk {
+                index: 0u64
+                lines: [
+                    glintdiff.model.DiffLine { kind: .Context, old_line: 32u64, new_line: 32u64, content: "pub fn sum_subtotals(items: &[LineItem]) -> i64 {" },
+                    glintdiff.model.DiffLine { kind: .Context, old_line: 33u64, new_line: 33u64, content: "    let mut total = 0;" },
+                    glintdiff.model.DiffLine { kind: .Added, old_line: 0u64, new_line: 34u64, content: "    for item in items {" },
+                ]
+            },
+        ]
+    }
+
+    let ok_thread = glintdiff.model.PrReviewThread {
+        id: "t1"
+        path: "src/pricing.rs"
+        line: 34u64
+        original_line: 34u64
+        side: .New
+        diff_hunk: "@@ -32,3 +32,3 @@\n pub fn sum_subtotals(items: &[LineItem]) -> i64 {\n     let mut total = 0;\n+    for item in items {"
+    }
+    let p_ok = glintdiff.github_pr.place_thread_in_diff(ok_thread, fd)
+    assert p_ok is .Line { side: .New, line: 34u64 }
+
+    let changed_thread = glintdiff.model.PrReviewThread {
+        id: "t2"
+        path: "src/pricing.rs"
+        line: 34u64
+        original_line: 34u64
+        side: .New
+        diff_hunk: "@@ -32,3 +32,3 @@\n pub fn sum_subtotals(items: &[LineItem]) -> i64 {\n     let mut total = 0;\n+    for different_item in items {"
+    }
+    assert glintdiff.github_pr.place_thread_in_diff(changed_thread, fd) is .UnplacedChanged
+
+    let outdated_flag = glintdiff.model.PrReviewThread {
+        id: "t3"
+        path: "src/pricing.rs"
+        line: 34u64
+        original_line: 34u64
+        side: .New
+        is_outdated: true
+    }
+    assert glintdiff.github_pr.place_thread_in_diff(outdated_flag, fd) is .UnplacedOutdated
+
+    let outdated_zero = glintdiff.model.PrReviewThread {
+        id: "t4"
+        path: "src/pricing.rs"
+        line: 0u64
+        original_line: 34u64
+        side: .New
+    }
+    assert glintdiff.github_pr.place_thread_in_diff(outdated_zero, fd) is .UnplacedOutdated
+
+    let file_level = glintdiff.model.PrReviewThread {
+        id: "t5"
+        path: "src/pricing.rs"
+        line: 0u64
+        original_line: 0u64
+        side: .New
+    }
+    assert glintdiff.github_pr.place_thread_in_diff(file_level, fd) is .File
+
+    let wrong_file = glintdiff.model.PrReviewThread {
+        id: "t6"
+        path: "web/cart.ts"
+        line: 34u64
+        side: .New
+    }
+    assert glintdiff.github_pr.place_thread_in_diff(wrong_file, fd) is .UnplacedNotInDiff
+
+    let missing_line = glintdiff.model.PrReviewThread {
+        id: "t7"
+        path: "src/pricing.rs"
+        line: 999u64
+        side: .New
+    }
+    assert glintdiff.github_pr.place_thread_in_diff(missing_line, fd) is .UnplacedNotInDiff
+
+    assert glintdiff.github_pr.thread_location_label(ok_thread) == "src/pricing.rs:34"
+    assert glintdiff.github_pr.thread_location_label(outdated_zero) == "src/pricing.rs:34 (outdated)"
+    assert glintdiff.github_pr.thread_location_label(file_level) == "src/pricing.rs (file)"
+}
+
+test "thread_folded_by_default folds resolved and outdated threads and ToggleThreadFold flips state" {
+    let t_open = glintdiff.model.PrReviewThread { id: "thr_open", path: "a.rs", line: 10u64 }
+    let t_resolved = glintdiff.model.PrReviewThread { id: "thr_res", path: "a.rs", line: 12u64, is_resolved: true }
+    let t_outdated = glintdiff.model.PrReviewThread { id: "thr_out", path: "a.rs", line: 14u64, is_outdated: true }
+
+    assert !glintdiff.github_pr.thread_folded_by_default(t_open)
+    assert glintdiff.github_pr.thread_folded_by_default(t_resolved)
+    assert glintdiff.github_pr.thread_folded_by_default(t_outdated)
+
+    let empty_ids: Vec<str> = []
+    assert !glintdiff.github_pr.is_thread_folded(t_open, empty_ids.view_of())
+    assert glintdiff.github_pr.is_thread_folded(t_resolved, empty_ids.view_of())
+    assert glintdiff.github_pr.is_thread_folded(t_outdated, empty_ids.view_of())
+
+    let s = glintdiff.state.initial_state("/demo/repo")
+    let _ = glintdiff.state.reduce(mut s, .ToggleThreadFold { thread_id: "thr_open" })
+    assert glintdiff.github_pr.is_thread_folded(t_open, s.folded_threads.view_of())
+    let _ = glintdiff.state.reduce(mut s, .ToggleThreadFold { thread_id: "thr_open" })
+    assert !glintdiff.github_pr.is_thread_folded(t_open, s.folded_threads.view_of())
+
+    let _ = glintdiff.state.reduce(mut s, .ToggleThreadFold { thread_id: "thr_res" })
+    assert !glintdiff.github_pr.is_thread_folded(t_resolved, s.folded_threads.view_of())
+    let _ = glintdiff.state.reduce(mut s, .ToggleThreadFold { thread_id: "thr_res" })
+    assert glintdiff.github_pr.is_thread_folded(t_resolved, s.folded_threads.view_of())
+}
+
+test "validate_thread_action refuses empty/overlong replies, already-resolved, and lacking permissions" {
+    let missing_id = glintdiff.model.PrReviewThread { id: "  ", path: "a.rs", line: 5u64 }
+    assert glintdiff.github_pr.validate_thread_action(missing_id, .Reply, "hello") is .Some(_)
+
+    let open_t = glintdiff.model.PrReviewThread {
+        id: "PRRT_open"
+        path: "src/pricing.rs"
+        line: 34u64
+        is_resolved: false
+        viewer_can_resolve: true
+        viewer_can_unresolve: true
+    }
+    assert glintdiff.github_pr.validate_thread_action(open_t, .Reply, "") is .Some(_)
+    assert glintdiff.github_pr.validate_thread_action(open_t, .Reply, "   \t\n ") is .Some(_)
+    assert glintdiff.github_pr.validate_thread_action(open_t, .Reply, "Switched to saturating_add.") is .None
+    assert glintdiff.github_pr.validate_thread_action(open_t, .Resolve, "") is .None
+    assert glintdiff.github_pr.validate_thread_action(open_t, .Reopen, "") is .Some(_)
+
+    let resolved_t = glintdiff.model.PrReviewThread {
+        id: "PRRT_res"
+        path: "src/pricing.rs"
+        line: 34u64
+        is_resolved: true
+        viewer_can_resolve: true
+        viewer_can_unresolve: true
+    }
+    assert glintdiff.github_pr.validate_thread_action(resolved_t, .Resolve, "") is .Some(_)
+    assert glintdiff.github_pr.validate_thread_action(resolved_t, .Reopen, "") is .None
+
+    let no_perm_open = glintdiff.model.PrReviewThread {
+        id: "PRRT_np1"
+        is_resolved: false
+        viewer_can_resolve: false
+        viewer_can_unresolve: false
+    }
+    assert glintdiff.github_pr.validate_thread_action(no_perm_open, .Resolve, "") is .Some(_)
+
+    let no_perm_res = glintdiff.model.PrReviewThread {
+        id: "PRRT_np2"
+        is_resolved: true
+        viewer_can_resolve: false
+        viewer_can_unresolve: false
+    }
+    assert glintdiff.github_pr.validate_thread_action(no_perm_res, .Reopen, "") is .Some(_)
+
+    let reply_draft = glintdiff.model.ThreadActionDraft {
+        thread_id: "PRRT_open"
+        location: "src/pricing.rs:34"
+        kind: .Reply
+        body: "Done"
+    }
+    assert glintdiff.github_pr.thread_confirm_sentence(reply_draft).contains("src/pricing.rs:34")
+    let res_draft = glintdiff.model.ThreadActionDraft {
+        thread_id: "PRRT_open"
+        location: "src/pricing.rs:34"
+        kind: .Resolve
+    }
+    assert glintdiff.github_pr.thread_confirm_sentence(res_draft).contains("Resolve")
+    let reopen_draft = glintdiff.model.ThreadActionDraft {
+        thread_id: "PRRT_res"
+        location: "src/pricing.rs:34"
+        kind: .Reopen
+    }
+    assert glintdiff.github_pr.thread_confirm_sentence(reopen_draft).contains("Reopen")
+}
+
+test "build_publish_draft defaults to RequestChanges when blocking comments exist else Comment" {
+    let with_blocker: Vec<glintdiff.model.ReviewComment> = [
+        glintdiff.model.ReviewComment {
+            id: 1i64
+            path: "src/pricing.rs"
+            anchor_kind: .Line
+            start_line: 34u64
+            label: "blocker"
+            blocking: true
+            state: .Open
+            body: "Fix overflow"
+        },
+        glintdiff.model.ReviewComment {
+            id: 2i64
+            path: "src/pricing.rs"
+            anchor_kind: .File
+            label: "comment"
+            blocking: false
+            state: .Open
+            body: "File note"
+        },
+        glintdiff.model.ReviewComment {
+            id: 3i64
+            path: ""
+            anchor_kind: .Branch
+            label: "comment"
+            blocking: false
+            state: .Open
+            body: "Branch note"
+        },
+        glintdiff.model.ReviewComment {
+            id: 4i64
+            path: "web/cart.ts"
+            anchor_kind: .Line
+            start_line: 10u64
+            label: "blocker"
+            blocking: true
+            state: .Resolved
+            body: "Already fixed"
+        },
+    ]
+
+    let d_blk = glintdiff.github_pr.build_publish_draft(with_blocker.view_of())
+    assert d_blk.verdict is .RequestChanges
+    assert d_blk.inline_count == 1u64
+    assert d_blk.note_count == 2u64
+    assert d_blk.blocking_count == 1u64
+
+    let no_blocker: Vec<glintdiff.model.ReviewComment> = [
+        glintdiff.model.ReviewComment {
+            id: 5i64
+            path: "src/pricing.rs"
+            anchor_kind: .Line
+            start_line: 20u64
+            label: "nit"
+            blocking: false
+            state: .Open
+            body: "Rename local"
+        },
+        glintdiff.model.ReviewComment {
+            id: 6i64
+            path: "src/pricing.rs"
+            anchor_kind: .Line
+            start_line: 22u64
+            label: "blocker"
+            blocking: true
+            state: .Resolved
+            body: "Resolved blocker ignored"
+        },
+    ]
+    let d_ok = glintdiff.github_pr.build_publish_draft(no_blocker.view_of())
+    assert d_ok.verdict is .Comment
+    assert d_ok.inline_count == 1u64
+    assert d_ok.note_count == 0u64
+    assert d_ok.blocking_count == 0u64
+}
+
+test "publish_warning warns only when approving with open blocking comments" {
+    let w1 = glintdiff.github_pr.publish_warning(glintdiff.model.PublishReviewDraft {
+        verdict: .Approve
+        blocking_count: 1u64
+    })
+    assert w1.contains("1 blocking comment")
+
+    let w3 = glintdiff.github_pr.publish_warning(glintdiff.model.PublishReviewDraft {
+        verdict: .Approve
+        blocking_count: 3u64
+    })
+    assert w3.contains("3 blocking comments")
+
+    assert glintdiff.github_pr.publish_warning(glintdiff.model.PublishReviewDraft {
+        verdict: .Approve
+        blocking_count: 0u64
+    }) == ""
+
+    assert glintdiff.github_pr.publish_warning(glintdiff.model.PublishReviewDraft {
+        verdict: .RequestChanges
+        blocking_count: 2u64
+    }) == ""
+
+    assert glintdiff.github_pr.publish_warning(glintdiff.model.PublishReviewDraft {
+        verdict: .Comment
+        blocking_count: 2u64
+    }) == ""
+}
+
+test "build_publish_json produces valid GitHub review JSON with inline comments and summary notes" {
+    let comments: Vec<glintdiff.model.ReviewComment> = [
+        glintdiff.model.ReviewComment {
+            id: 1i64
+            path: "src/pricing.rs"
+            anchor_kind: .Line
+            side: .New
+            start_line: 34u64
+            end_line: 34u64
+            label: "blocker"
+            blocking: true
+            state: .Open
+            body: "Use saturating_add."
+        },
+        glintdiff.model.ReviewComment {
+            id: 2i64
+            path: "web/cart.ts"
+            anchor_kind: .Range
+            side: .Old
+            start_line: 10u64
+            end_line: 14u64
+            label: "nit"
+            blocking: false
+            state: .Open
+            body: "Keep negative formatting consistent."
+        },
+        glintdiff.model.ReviewComment {
+            id: 3i64
+            path: "src/pricing.rs"
+            anchor_kind: .File
+            label: "comment"
+            blocking: false
+            state: .Open
+            body: "Document enterprise cap."
+        },
+        glintdiff.model.ReviewComment {
+            id: 4i64
+            path: ""
+            anchor_kind: .Branch
+            label: "comment"
+            blocking: false
+            state: .Open
+            body: "Overall architecture looks solid."
+        },
+        glintdiff.model.ReviewComment {
+            id: 5i64
+            path: "src/pricing.rs"
+            anchor_kind: .Line
+            side: .New
+            start_line: 40u64
+            label: "comment"
+            blocking: false
+            state: .Resolved
+            body: "Already resolved note."
+        },
+    ]
+
+    let draft = glintdiff.github_pr.build_publish_draft(comments.view_of())
+    draft.summary = "Please address saturation."
+    let empty_labels: Vec<glintdiff.model.CommentLabelDef> = []
+    let raw_json = glintdiff.github_pr.build_publish_json(
+        draft,
+        comments.view_of(),
+        "9f3e7b1c4d2a80e5f6123456789abcdef0123456",
+        empty_labels.view_of(),
+    )
+
+    assert parse_and_verify_publish_json(raw_json)
+}
+
+test "demo_pull_request provides PR #128, CI checks, threads, and primary issue PROJ-142" {
+    let (pr, issues) = glintdiff.github_pr.demo_pull_request()
+    assert pr.present
+    assert pr.number == 128u64
+    assert pr.host == "github.com"
+    assert pr.repo_path == "acme/checkout-totals"
+    assert pr.head_ref == "proj-142-totals"
+    assert pr.base_ref == "main"
+    assert pr.state == "open"
+    assert pr.checks.len() == 3u64
+    assert pr.threads.len() == 2u64
+    assert !pr.threads[0u64].is_resolved
+    assert pr.threads[1u64].is_resolved
+    assert pr.reviews.len() == 1u64
+    assert pr.conversation.len() == 1u64
+
+    assert issues.len() == 2u64
+    assert issues[0u64].key == "PROJ-142"
+    assert issues[0u64].is_primary
+    assert issues[1u64].key == "#37"
+    assert !issues[1u64].is_primary
+}
+
+// =============================================================================
+// Group 2: Review Queue (Tests 16-30)
+// =============================================================================
+
+test "builtin_views defines exact 6 Rust views in canonical order" {
+    let views = glintdiff.review_queue.builtin_views()
+    assert views.len() == 6u64
+
+    assert views[0u64].name == "Needs review"
+    assert views[0u64].query == "review-requested:@me"
+    assert views[1u64].name == "Re-review"
+    assert views[1u64].query == "re-review:yes"
+    assert views[2u64].name == "No open threads"
+    assert views[2u64].query == "review-requested:@me threads:resolved"
+    assert views[3u64].name == "Has local drafts"
+    assert views[3u64].query == "in:queue local:drafts"
+    assert views[4u64].name == "Mine"
+    assert views[4u64].query == "author:@me"
+    assert views[5u64].name == "Snoozed"
+    assert views[5u64].query == "is:snoozed"
+
+    for vw in views {
+        assert glintdiff.review_queue.parse_query(vw.query).ok
+    }
+
+    let empty_cfg = glintdiff.model.ReviewQueueConfig {}
+    assert glintdiff.review_queue.usable_views(empty_cfg).len() == 6u64
+
+    let home_cfg = glintdiff.model.ReviewQueueConfig { home_view: "re-review" }
+    assert glintdiff.review_queue.home_view_index(home_cfg) == 1u64
+}
+
+test "parse_query parses quoted text, negation, all qualifiers, and rejects bare - and -sort" {
+    let full = "\"volume discount\" -\"wip draft\" author:@me -is:bot repo:acme/app org:acme label:\"needs review\" base:main ci:passing threads:resolved re-review:yes size:10..200 files:<12 why:code-owner local:drafts in:queue sort:size-asc"
+    let q = glintdiff.review_queue.parse_query(full)
+    assert q.ok
+    assert q.error == ""
+    assert q.has_explicit_sort
+    assert q.sort_key == "size"
+    assert !q.sort_desc
+    assert !q.shows_snoozed
+    assert q.terms.len() == 16u64
+
+    assert !q.terms[0u64].negated && q.terms[0u64].qualifier == "" && q.terms[0u64].value == "volume discount"
+    assert q.terms[1u64].negated && q.terms[1u64].qualifier == "" && q.terms[1u64].value == "wip draft"
+    assert q.terms[3u64].negated && q.terms[3u64].qualifier == "is" && q.terms[3u64].value == "bot"
+    assert q.terms[6u64].qualifier == "label" && q.terms[6u64].value == "needs review"
+    assert q.terms[13u64].qualifier == "why" && q.terms[13u64].value == "codeowner"
+
+    let snz_pos = glintdiff.review_queue.parse_query("is:snoozed")
+    assert snz_pos.ok && snz_pos.shows_snoozed
+    let snz_neg = glintdiff.review_queue.parse_query("-is:snoozed")
+    assert snz_neg.ok && !snz_neg.shows_snoozed
+
+    // Rejections
+    assert !glintdiff.review_queue.parse_query("-").ok
+    assert !glintdiff.review_queue.parse_query("author:@me -").ok
+    assert !glintdiff.review_queue.parse_query("-sort:updated").ok
+    assert !glintdiff.review_queue.parse_query("sort:bogus").ok
+    assert !glintdiff.review_queue.parse_query("unknown:value").ok
+    assert !glintdiff.review_queue.parse_query("ci:bogus").ok
+    assert !glintdiff.review_queue.parse_query("size:200..10").ok
+    assert !glintdiff.review_queue.parse_query("\"unclosed quote").ok
+    assert !glintdiff.review_queue.parse_query("author:").ok
+}
+
+test "tri_not and tri_and satisfy Kleene 3-valued logic truth table" {
+    assert glintdiff.review_queue.tri_not(.Yes) is .No
+    assert glintdiff.review_queue.tri_not(.No) is .Yes
+    assert glintdiff.review_queue.tri_not(.Unknown) is .Unknown
+
+    // All 9 combinations of Kleene tri_and
+    assert glintdiff.review_queue.tri_and(.Yes, .Yes) is .Yes
+    assert glintdiff.review_queue.tri_and(.Yes, .No) is .No
+    assert glintdiff.review_queue.tri_and(.Yes, .Unknown) is .Unknown
+
+    assert glintdiff.review_queue.tri_and(.No, .Yes) is .No
+    assert glintdiff.review_queue.tri_and(.No, .No) is .No
+    assert glintdiff.review_queue.tri_and(.No, .Unknown) is .No
+
+    assert glintdiff.review_queue.tri_and(.Unknown, .Yes) is .Unknown
+    assert glintdiff.review_queue.tri_and(.Unknown, .No) is .No
+    assert glintdiff.review_queue.tri_and(.Unknown, .Unknown) is .Unknown
+}
+
+test "evaluate_query keeps rows with unknown CI/threads/size/local as Tri.Unknown" {
+    let row = make_queue_row("acme/checkout-totals", 101u64, "maya")
+    row.ci = .Unknown
+    row.threads_known = false
+    row.has_size = false
+    row.local = glintdiff.model.QueueLocalFacts { known: false }
+
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("ci:passing"), row, "alex", false) is .Unknown
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("-ci:passing"), row, "alex", false) is .Unknown
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("threads:resolved"), row, "alex", false) is .Unknown
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("size:<100"), row, "alex", false) is .Unknown
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("files:1..5"), row, "alex", false) is .Unknown
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:cloned"), row, "alex", false) is .Unknown
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:changed"), row, "alex", false) is .Unknown
+
+    // Yes & Unknown -> Unknown, whereas No & Unknown -> No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("author:maya ci:passing"), row, "alex", false) is .Unknown
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("author:other ci:passing"), row, "alex", false) is .No
+}
+
+test "evaluate_query filters repo:, org:, author:, is:draft, is:bot, ci:, threads:, why:" {
+    let row = make_queue_row("acme/checkout-totals", 128u64, "dependabot[bot]")
+    row.is_draft = true
+    row.is_bot = true
+    row.ci = .Failing
+    row.threads_known = true
+    row.unresolved_threads = 2u64
+    row.total_threads = 4u64
+    row.directly_requested = true
+    row.team_requested = "acme/payments-core"
+    row.code_owner = true
+
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("repo:ACME/checkout-totals"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("repo:acme/other"), row, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("org:acme"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("org:other"), row, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("author:app/dependabot"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("author:@me"), row, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("is:draft"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("is:ready"), row, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("is:bot"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("-is:bot"), row, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("ci:failing"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("ci:passing"), row, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("threads:unresolved"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("threads:resolved"), row, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("why:me"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("why:team"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("why:codeowner"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("team-review-requested:payments-core"), row, "alex", false) is .Yes
+}
+
+test "evaluate_query filters size:<N, size:>N, size:N..M and files: ranges accurately" {
+    let row = make_queue_row("acme/checkout-totals", 200u64, "maya")
+    row.has_size = true
+    row.additions = 70u64
+    row.deletions = 30u64
+    row.changed_files = 5u64
+
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("size:<100"), row, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("size:<=100"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("size:<101"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("size:>100"), row, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("size:>=100"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("size:>99"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("size:50..100"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("size:100..200"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("size:101..200"), row, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("size:100"), row, "alex", false) is .Yes
+
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("files:5"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("files:1..5"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("files:<5"), row, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("files:>=5"), row, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("files:6..10"), row, "alex", false) is .No
+}
+
+test "evaluate_query filters re-review:yes/no and local:cloned/started/drafts/changed" {
+    let r_changed = make_queue_row("acme/checkout-totals", 128u64, "maya")
+    r_changed.reviewed_by_me = true
+    r_changed.my_review_commit_oid = "aaaaaaa111111111111111111111111111111111"
+    r_changed.head_oid = "bbbbbbb222222222222222222222222222222222"
+    r_changed.local = glintdiff.model.QueueLocalFacts {
+        known: true
+        clone_path: "/workspace/acme/checkout-totals"
+        remote: "origin"
+        reviewed_files: 2u64
+        unpublished_comments: 3u64
+        last_opened_head: "aaaaaaa111111111111111111111111111111111"
+    }
+
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("re-review:yes"), r_changed, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("re-review:no"), r_changed, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:cloned"), r_changed, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:started"), r_changed, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:drafts"), r_changed, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:changed"), r_changed, "alex", false) is .Yes
+
+    let r_same = make_queue_row("acme/checkout-totals", 131u64, "priya")
+    r_same.reviewed_by_me = true
+    r_same.review_requested = false
+    r_same.my_review_commit_oid = "ccccccc333333333333333333333333333333333"
+    r_same.head_oid = "ccccccc333333333333333333333333333333333"
+    r_same.local = glintdiff.model.QueueLocalFacts {
+        known: true
+        clone_path: "/workspace/acme/checkout-totals"
+        last_opened_head: "ccccccc333333333333333333333333333333333"
+    }
+
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("re-review:yes"), r_same, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("re-review:no"), r_same, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:cloned"), r_same, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:started"), r_same, "alex", false) is .Yes
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:drafts"), r_same, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:changed"), r_same, "alex", false) is .No
+
+    let r_uncloned = make_queue_row("acme/ledger-service", 419u64, "devon")
+    r_uncloned.local = glintdiff.model.QueueLocalFacts { known: true, clone_path: "" }
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:cloned"), r_uncloned, "alex", false) is .No
+    assert glintdiff.review_queue.evaluate_query(glintdiff.review_queue.parse_query("local:started"), r_uncloned, "alex", false) is .No
+}
+
+test "filter_and_sort_rows hides snoozed rows except in Snoozed view or is:snoozed filter" {
+    let r0 = make_queue_row("acme/app", 10u64, "maya")
+    r0.review_requested = true
+    let r1 = make_queue_row("acme/app", 20u64, "devon")
+    r1.review_requested = true
+    r1.updated_at = "2026-04-15T08:00:00Z"
+
+    let rows: Vec<glintdiff.model.QueueRow> = [move r0, move r1]
+    let snoozes: Vec<glintdiff.model.SnoozeEntry> = [
+        glintdiff.model.SnoozeEntry {
+            host: "github.com"
+            repo_path: "acme/app"
+            number: 20u64
+            until_changed: true
+            updated_at: "2026-04-15T08:00:00Z"
+        },
+    ]
+
+    let v_default = glintdiff.review_queue.filter_and_sort_rows(
+        rows.view_of(), snoozes.view_of(), "review-requested:@me", "", "alex", 100i64
+    )
+    assert v_default.len() == 1u64
+    assert v_default[0u64].row_index == 0u64 && !v_default[0u64].snoozed
+
+    let v_snoozed_view = glintdiff.review_queue.filter_and_sort_rows(
+        rows.view_of(), snoozes.view_of(), "is:snoozed", "", "alex", 100i64
+    )
+    assert v_snoozed_view.len() == 1u64
+    assert v_snoozed_view[0u64].row_index == 1u64 && v_snoozed_view[0u64].snoozed
+
+    let v_adhoc_snoozed = glintdiff.review_queue.filter_and_sort_rows(
+        rows.view_of(), snoozes.view_of(), "review-requested:@me", "is:snoozed", "alex", 100i64
+    )
+    assert v_adhoc_snoozed.len() == 1u64
+    assert v_adhoc_snoozed[0u64].row_index == 1u64 && v_adhoc_snoozed[0u64].snoozed
+}
+
+test "filter_and_sort_rows marks uncertain rows and lets ad-hoc sort: override view sort:" {
+    let r_big = make_queue_row("acme/app", 1u64, "maya")
+    r_big.updated_at = "2026-04-15T12:00:00Z"
+    r_big.has_size = true
+    r_big.additions = 300u64
+    r_big.ci = .Passing
+
+    let r_small_unk = make_queue_row("acme/app", 2u64, "priya")
+    r_small_unk.updated_at = "2026-04-15T08:00:00Z"
+    r_small_unk.has_size = true
+    r_small_unk.additions = 40u64
+    r_small_unk.ci = .Unknown
+
+    let r_fail = make_queue_row("acme/app", 3u64, "devon")
+    r_fail.updated_at = "2026-04-15T15:00:00Z"
+    r_fail.has_size = true
+    r_fail.additions = 10u64
+    r_fail.ci = .Failing
+
+    let rows: Vec<glintdiff.model.QueueRow> = [move r_big, move r_small_unk, move r_fail]
+    let empty_snz: Vec<glintdiff.model.SnoozeEntry> = []
+
+    let vis = glintdiff.review_queue.filter_and_sort_rows(
+        rows.view_of(),
+        empty_snz.view_of(),
+        "in:queue sort:updated-desc",
+        "ci:passing sort:size-asc",
+        "alex",
+        0i64,
+    )
+    assert vis.len() == 2u64
+    // Ad-hoc sort:size-asc puts size 40 (row 1, uncertain) ahead of size 300 (row 0, certain)
+    assert vis[0u64].row_index == 1u64 && vis[0u64].uncertain
+    assert vis[1u64].row_index == 0u64 && !vis[1u64].uncertain
+}
+
+test "snooze holds until updated_at changes or until tomorrow epoch and expires accurately" {
+    let r_chg = make_queue_row("acme/app", 10u64, "maya")
+    r_chg.updated_at = "2026-04-15T09:00:00Z"
+
+    let r_tmr = make_queue_row("acme/app", 20u64, "devon")
+    r_tmr.updated_at = "2026-04-15T09:00:00Z"
+
+    let snz: Vec<glintdiff.model.SnoozeEntry> = [
+        glintdiff.model.SnoozeEntry {
+            host: "github.com"
+            repo_path: "acme/app"
+            number: 10u64
+            until_changed: true
+            updated_at: "2026-04-15T09:00:00Z"
+        },
+        glintdiff.model.SnoozeEntry {
+            host: "github.com"
+            repo_path: "acme/app"
+            number: 20u64
+            until_changed: false
+            until_epoch: 2_000i64
+        },
+        // Duplicate earlier entry for #10 to test dedup
+        glintdiff.model.SnoozeEntry {
+            host: "github.com"
+            repo_path: "acme/app"
+            number: 10u64
+            until_changed: true
+            updated_at: "2026-04-15T09:00:00Z"
+        },
+    ]
+
+    assert glintdiff.review_queue.is_row_snoozed(r_chg, snz.view_of(), 1_500i64)
+    assert glintdiff.review_queue.snooze_label(r_chg, snz.view_of(), 1_500i64) == "snoozed until it changes"
+    assert glintdiff.review_queue.is_row_snoozed(r_tmr, snz.view_of(), 1_500i64)
+    assert glintdiff.review_queue.snooze_label(r_tmr, snz.view_of(), 1_500i64) == "snoozed until tomorrow"
+    assert !glintdiff.review_queue.is_row_snoozed(r_tmr, snz.view_of(), 2_000i64)
+
+    // When updated_at advances, until_changed snooze stops holding and expire_snoozes drops both expired entries
+    let r_chg_new = r_chg.clone()
+    r_chg_new.updated_at = "2026-04-15T10:30:00Z"
+    assert !glintdiff.review_queue.is_row_snoozed(r_chg_new, snz.view_of(), 1_500i64)
+    assert glintdiff.review_queue.snooze_label(r_chg_new, snz.view_of(), 1_500i64) == ""
+
+    let rows_active: Vec<glintdiff.model.QueueRow> = [r_chg.clone(), r_tmr.clone()]
+    let kept_active = glintdiff.review_queue.expire_snoozes(snz.view_of(), rows_active.view_of(), 1_500i64)
+    assert kept_active.len() == 2u64
+
+    let rows_expired: Vec<glintdiff.model.QueueRow> = [move r_chg_new, move r_tmr]
+    let kept_none = glintdiff.review_queue.expire_snoozes(snz.view_of(), rows_expired.view_of(), 2_000i64)
+    assert kept_none.len() == 0u64
+}
+
+test "snooze JSON persistence roundtrips atomically in isolated TempDir env" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-snooze")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fake_home = std.path.normalize(tmp.path())
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", std.path.join(fake_home, ".config"))
+            std.sys.Env.Test.set("APPDATA", std.path.join(fake_home, "appdata"))
+            std.sys.Env.Test.set("USERPROFILE", fake_home)
+
+            let sp = glintdiff.review_queue.snooze_file_path()
+            assert sp.starts_with(fake_home)
+            assert sp.ends_with("review_queue_snoozed.json")
+            assert glintdiff.review_queue.load_snoozes().len() == 0u64
+
+            let entries: Vec<glintdiff.model.SnoozeEntry> = [
+                glintdiff.model.SnoozeEntry {
+                    host: "github.com"
+                    repo_path: "acme/design-system"
+                    number: 84u64
+                    until_changed: true
+                    updated_at: "2026-04-12T10:15:00Z"
+                    until_epoch: 0i64
+                },
+                glintdiff.model.SnoozeEntry {
+                    host: "ghe.corp.example"
+                    repo_path: "platform/core"
+                    number: 19u64
+                    until_changed: false
+                    updated_at: ""
+                    until_epoch: 1_800_000_000i64
+                },
+            ]
+            glintdiff.review_queue.save_snoozes(entries.view_of())
+            assert std.sys.Fs.exists(sp) ?? false
+
+            let loaded = glintdiff.review_queue.load_snoozes()
+            assert loaded.len() == 2u64
+            assert loaded[0u64].repo_path == "acme/design-system"
+            assert loaded[0u64].number == 84u64
+            assert loaded[0u64].until_changed
+            assert loaded[0u64].updated_at == "2026-04-12T10:15:00Z"
+            assert loaded[1u64].host == "ghe.corp.example"
+            assert loaded[1u64].repo_path == "platform/core"
+            assert loaded[1u64].number == 19u64
+            assert !loaded[1u64].until_changed
+            assert loaded[1u64].until_epoch == 1_800_000_000i64
+        }
+    }
+}
+
+test "row_why_text and row_local_line format changed-since-opened, progress, drafts, and not cloned" {
+    let row = make_queue_row("acme/checkout-totals", 128u64, "maya")
+    row.directly_requested = true
+    row.team_requested = "acme/payments"
+    row.code_owner = true
+    assert glintdiff.review_queue.row_why_text(row) == "you · team: acme/payments · code owner"
+
+    row.directly_requested = false
+    row.code_owner = false
+    assert glintdiff.review_queue.row_why_text(row) == "team: acme/payments"
+
+    row.team_requested = ""
+    row.review_requested = false
+    assert glintdiff.review_queue.row_why_text(row) == ""
+
+    // Local line formatting
+    row.local = glintdiff.model.QueueLocalFacts { known: false }
+    assert glintdiff.review_queue.row_local_line(row) == ""
+
+    row.local = glintdiff.model.QueueLocalFacts { known: true, clone_path: "" }
+    assert glintdiff.review_queue.row_local_line(row) == "not cloned"
+
+    row.local = glintdiff.model.QueueLocalFacts { known: true, clone_path: "/workspace/repo" }
+    assert glintdiff.review_queue.row_local_line(row) == "cloned locally"
+
+    row.has_size = true
+    row.changed_files = 10u64
+    row.head_oid = "bbbbbbb222222222222222222222222222222222"
+    row.local = glintdiff.model.QueueLocalFacts {
+        known: true
+        clone_path: "/workspace/repo"
+        reviewed_files: 2u64
+        flagged_files: 1u64
+        unpublished_comments: 3u64
+        last_opened_head: "aaaaaaa111111111111111111111111111111111"
+    }
+    let line = glintdiff.review_queue.row_local_line(row)
+    assert line.contains("changed since you opened it")
+    assert line.contains("2 of 10 files reviewed")
+    assert line.contains("1 flagged")
+    assert line.contains("3 local drafts")
+}
+
+test "home_summary_counts computes in_view, changed_since_opened, and reviews_under_way" {
+    let (viewer, rows, snoozes) = glintdiff.review_queue.demo_review_queue("/workspace/acme/checkout-totals")
+    let q = glintdiff.model.ReviewQueueState {
+        account_login: move viewer
+        rows: move rows
+        snoozes: move snoozes
+    }
+    let cfg = glintdiff.model.ReviewQueueConfig { enabled: true }
+    let recent: Vec<glintdiff.model.RecentRepo> = [
+        // Duplicate of PR #128 clone + branch -> must deduplicate
+        glintdiff.model.RecentRepo {
+            path: "/workspace/acme/checkout-totals"
+            branch: "feat/volume-discounts"
+            exists: true
+            has_review: true
+        },
+        // Distinct active local review -> increments reviews_under_way by 1
+        glintdiff.model.RecentRepo {
+            path: "/workspace/acme/other-service"
+            branch: "feat/auth"
+            exists: true
+            has_review: true
+        },
+        // Non-existent repo -> ignored
+        glintdiff.model.RecentRepo {
+            path: "/workspace/acme/deleted"
+            branch: "old"
+            exists: false
+            has_review: true
+        },
+    ]
+
+    let (in_view, changed, under_way) = glintdiff.review_queue.home_summary_counts(
+        q,
+        cfg,
+        recent.view_of(),
+        0i64,
+    )
+    assert in_view == 4u64
+    assert changed == 1u64
+    assert under_way == 3u64
+}
+
+test "next_cloned_row_after skips uncloned PRs and never wraps around" {
+    let r0 = make_queue_row("acme/app", 10u64, "maya")
+    r0.local = glintdiff.model.QueueLocalFacts { known: true, clone_path: "/repo/app" }
+    let r1 = make_queue_row("acme/app", 20u64, "devon")
+    r1.local = glintdiff.model.QueueLocalFacts { known: true, clone_path: "" }
+    let r2 = make_queue_row("acme/app", 30u64, "priya")
+    r2.local = glintdiff.model.QueueLocalFacts { known: true, clone_path: "/repo/app" }
+    let r3 = make_queue_row("acme/app", 40u64, "sam")
+    r3.local = glintdiff.model.QueueLocalFacts { known: true, clone_path: "" }
+
+    let rows: Vec<glintdiff.model.QueueRow> = [move r0, move r1, move r2, move r3]
+    let vis: Vec<glintdiff.review_queue.VisibleQueueRow> = [
+        glintdiff.review_queue.VisibleQueueRow { row_index: 0u64 },
+        glintdiff.review_queue.VisibleQueueRow { row_index: 1u64 },
+        glintdiff.review_queue.VisibleQueueRow { row_index: 2u64 },
+        glintdiff.review_queue.VisibleQueueRow { row_index: 3u64 },
+    ]
+
+    assert glintdiff.review_queue.next_cloned_row_after(rows.view_of(), vis.view_of(), "", 0u64) is .Some(0u64)
+    assert glintdiff.review_queue.next_cloned_row_after(rows.view_of(), vis.view_of(), "acme/app", 10u64) is .Some(2u64)
+    assert glintdiff.review_queue.next_cloned_row_after(rows.view_of(), vis.view_of(), "acme/app", 30u64) is .None
+    assert glintdiff.review_queue.next_cloned_row_after(rows.view_of(), vis.view_of(), "acme/app", 999u64) is .None
+}
+
+test "demo_review_queue populates 6 PRs with local clone progress and snoozed PR" {
+    let (viewer, rows, snoozes) = glintdiff.review_queue.demo_review_queue("/tmp/demo-checkout")
+    assert viewer == "alex"
+    assert rows.len() == 6u64
+    assert snoozes.len() == 1u64
+
+    assert rows[0u64].repo_path == "acme/checkout-totals"
+    assert rows[0u64].number == 128u64
+    assert rows[0u64].local.known
+    assert rows[0u64].local.clone_path == "/tmp/demo-checkout"
+    assert rows[0u64].local.reviewed_files == 2u64
+    assert rows[0u64].local.unpublished_comments == 3u64
+    assert glintdiff.review_queue.changed_since_opened(rows[0u64]) is .Some(true)
+
+    assert rows[5u64].repo_path == "acme/design-system"
+    assert rows[5u64].number == 84u64
+    assert glintdiff.review_queue.is_row_snoozed(rows[5u64], snoozes.view_of(), 0i64)
+}
+
+// =============================================================================
+// Group 3: Auto-Updater (Tests 31-42)
+// =============================================================================
+
+test "preferred_gui_targets maps macOS, Linux, and Windows architectures to exact target keys" {
+    let mac_arm = glintdiff.updates.preferred_gui_targets("macos", "aarch64")
+    assert mac_arm.len() == 1u64 && mac_arm[0u64] == "darwin-aarch64"
+
+    let darwin_arm64 = glintdiff.updates.preferred_gui_targets("Darwin", "arm64")
+    assert darwin_arm64.len() == 1u64 && darwin_arm64[0u64] == "darwin-aarch64"
+
+    let mac_x64 = glintdiff.updates.preferred_gui_targets("macos", "x86_64")
+    assert mac_x64.len() == 1u64 && mac_x64[0u64] == "darwin-x86_64"
+
+    let lin_x64 = glintdiff.updates.preferred_gui_targets("linux", "x86_64")
+    assert lin_x64.len() == 2u64
+    assert lin_x64[0u64] == "linux-x86_64-zst"
+    assert lin_x64[1u64] == "linux-x86_64"
+
+    let lin_arm = glintdiff.updates.preferred_gui_targets("linux", "aarch64")
+    assert lin_arm.len() == 2u64
+    assert lin_arm[0u64] == "linux-aarch64-zst"
+    assert lin_arm[1u64] == "linux-aarch64"
+
+    let win_x64 = glintdiff.updates.preferred_gui_targets("windows", "x86_64")
+    assert win_x64.len() == 1u64 && win_x64[0u64] == "windows-x86_64"
+
+    let win_arm = glintdiff.updates.preferred_gui_targets("win32", "arm64")
+    assert win_arm.len() == 1u64 && win_arm[0u64] == "windows-aarch64"
+
+    assert glintdiff.updates.preferred_gui_targets("freebsd", "riscv64").len() == 0u64
+}
+
+test "parse_semver and is_prerelease parse valid SemVer 2.0.0 and reject invalid versions" {
+    let v1 = glintdiff.updates.parse_semver("1.2.3")
+    assert v1 is .Some(_)
+    if v1 is .Some(sv) {
+        assert sv.major == 1u64 && sv.minor == 2u64 && sv.patch == 3u64 && sv.pre == ""
+    }
+    assert !glintdiff.updates.is_prerelease("1.2.3")
+
+    let v2 = glintdiff.updates.parse_semver("v0.10.2-alpha.1+build.42")
+    assert v2 is .Some(_)
+    if v2 is .Some(sv) {
+        assert sv.major == 0u64 && sv.minor == 10u64 && sv.patch == 2u64 && sv.pre == "alpha.1"
+    }
+    assert glintdiff.updates.is_prerelease("v0.10.2-alpha.1+build.42")
+
+    // Reject malformed SemVer strings
+    assert glintdiff.updates.parse_semver("") is .None
+    assert glintdiff.updates.parse_semver("v") is .None
+    assert glintdiff.updates.parse_semver("1.2") is .None
+    assert glintdiff.updates.parse_semver("1.2.3.4") is .None
+    assert glintdiff.updates.parse_semver("01.2.3") is .None
+    assert glintdiff.updates.parse_semver("1.02.3") is .None
+    assert glintdiff.updates.parse_semver("1.2.3-") is .None
+    assert glintdiff.updates.parse_semver("1.2.3+") is .None
+    assert glintdiff.updates.parse_semver("1.2.3-01") is .None
+    assert glintdiff.updates.parse_semver("1.2.3-alpha..1") is .None
+    assert glintdiff.updates.parse_semver("vv1.0.0") is .None
+    assert !glintdiff.updates.is_prerelease("not-semver")
+}
+
+test "compare_semver enforces SemVer 2.0.0 release > prerelease and numeric vs alpha rules" {
+    assert glintdiff.updates.compare_semver("1.0.0", "1.0.0-rc.1") is .Some(.Greater)
+    assert glintdiff.updates.compare_semver("1.0.0-alpha", "1.0.0-alpha.1") is .Some(.Less)
+    assert glintdiff.updates.compare_semver("1.0.0-alpha.1", "1.0.0-alpha.beta") is .Some(.Less)
+    assert glintdiff.updates.compare_semver("1.0.0-alpha.beta", "1.0.0-beta") is .Some(.Less)
+    assert glintdiff.updates.compare_semver("1.0.0-beta", "1.0.0-beta.2") is .Some(.Less)
+    assert glintdiff.updates.compare_semver("1.0.0-beta.2", "1.0.0-beta.11") is .Some(.Less)
+    assert glintdiff.updates.compare_semver("1.0.0-beta.11", "1.0.0-rc.1") is .Some(.Less)
+    assert glintdiff.updates.compare_semver("1.0.0-rc.1", "1.0.0") is .Some(.Less)
+
+    // Numeric identifiers always have lower precedence than non-numeric identifiers
+    assert glintdiff.updates.compare_semver("1.0.0-1", "1.0.0-alpha") is .Some(.Less)
+    assert glintdiff.updates.compare_semver("1.0.0-alpha", "1.0.0-1") is .Some(.Greater)
+
+    // Build metadata is ignored when determining precedence
+    assert glintdiff.updates.compare_semver("1.0.0+build.1", "v1.0.0+build.99") is .Some(.Equal)
+
+    // Invalid inputs return None
+    assert glintdiff.updates.compare_semver("bad", "1.0.0") is .None
+    assert glintdiff.updates.compare_semver("1.0.0", "bad") is .None
+}
+
+test "allowed_update_url rejects control chars, backslashes, userinfo, traversal, and HTTP downgrade" {
+    assert glintdiff.updates.allowed_update_url(
+        "https://github.com/niklasfp/glintdiff/releases/latest/download/latest.json",
+        false,
+    )
+    assert glintdiff.updates.allowed_update_url("http://127.0.0.1:8080/latest.json", true)
+    assert glintdiff.updates.allowed_update_url("http://localhost:9000/latest.json", true)
+    assert glintdiff.updates.allowed_update_url("http://[::1]:8080/latest.json", true)
+
+    // HTTP downgrade rejections
+    assert !glintdiff.updates.allowed_update_url("http://127.0.0.1:8080/latest.json", false)
+    assert !glintdiff.updates.allowed_update_url("http://github.com/niklasfp/glintdiff/latest.json", true)
+
+    // Control chars, whitespace, backslashes, userinfo, traversal & smuggling
+    assert !glintdiff.updates.allowed_update_url("https://github.com/a\nb", false)
+    assert !glintdiff.updates.allowed_update_url("https://github.com/a b", false)
+    assert !glintdiff.updates.allowed_update_url("https://github.com/a\\b", false)
+    assert !glintdiff.updates.allowed_update_url("https://user@github.com/a", false)
+    assert !glintdiff.updates.allowed_update_url("https://github.com/a/../b", false)
+    assert !glintdiff.updates.allowed_update_url("https://github.com/a//b", false)
+    assert !glintdiff.updates.allowed_update_url("https://github.com/%2e%2e/b", false)
+    assert !glintdiff.updates.allowed_update_url("https://github.com/a%2fb", false)
+    assert !glintdiff.updates.allowed_update_url("https://github.com/a%5cb", false)
+    assert !glintdiff.updates.allowed_update_url("https://github.com/a%00b", false)
+    assert !glintdiff.updates.allowed_update_url("https://github.com/a%252eb", false)
+}
+
+test "validate_release_download_url pins downloads to release tag prefix" {
+    let base = glintdiff.updates.DEFAULT_WEB_BASE
+    assert glintdiff.updates.validate_release_download_url(
+        "${base}/releases/download/v0.2.0/glintdiff-darwin-aarch64.tar.gz",
+        base,
+        "0.2.0",
+        false,
+    )
+    assert glintdiff.updates.validate_release_download_url(
+        "${base}/releases/download/0.2.0/glintdiff-windows-x86_64.zip",
+        base,
+        "v0.2.0",
+        false,
+    )
+
+    // Reject mismatched version tag, wrong host, nested path, query string, or empty filename
+    assert !glintdiff.updates.validate_release_download_url(
+        "${base}/releases/download/v0.1.9/glintdiff-darwin-aarch64.tar.gz",
+        base,
+        "0.2.0",
+        false,
+    )
+    assert !glintdiff.updates.validate_release_download_url(
+        "https://evil.example/niklasfp/glintdiff/releases/download/v0.2.0/glintdiff.tar.gz",
+        base,
+        "0.2.0",
+        false,
+    )
+    assert !glintdiff.updates.validate_release_download_url(
+        "${base}/releases/download/v0.2.0/sub/glintdiff.tar.gz",
+        base,
+        "0.2.0",
+        false,
+    )
+    assert !glintdiff.updates.validate_release_download_url(
+        "${base}/releases/download/v0.2.0/glintdiff.tar.gz?sig=1",
+        base,
+        "0.2.0",
+        false,
+    )
+    assert !glintdiff.updates.validate_release_download_url(
+        "${base}/releases/download/v0.2.0/",
+        base,
+        "0.2.0",
+        false,
+    )
+}
+
+test "parse_manifest validates schema v1, 256 KiB cap, rollout_percent, sha256, and target fields" {
+    let sha_upper = sample_sha256('A')
+    let sha_lower = sample_sha256('a')
+    let valid_json = """
+        {
+          "schema": 1,
+          "app": "glintdiff",
+          "artifact": "glintdiff",
+          "channel": "stable",
+          "sequence": 7,
+          "version": "0.2.0",
+          "rollout_percent": 100,
+          "required": false,
+          "notes": "Bug fixes",
+          "targets": {
+            "darwin-aarch64": {
+              "url": "https://github.com/niklasfp/glintdiff/releases/download/v0.2.0/glintdiff-darwin-aarch64.tar.gz",
+              "size": 1048576,
+              "sha256": "${sha_upper}",
+              "signature": "AAAA"
+            }
+          }
+        }
+        """
+    let valid_bytes = std.bytes.of_str(valid_json)
+    let parsed = glintdiff.updates.parse_manifest(valid_bytes.view_of())
+    assert parsed is .Ok(_)
+    if parsed is .Ok(m) {
+        assert m.schema == 1u64
+        assert m.sequence == 7u64
+        assert m.version == "0.2.0"
+        assert m.targets.len() == 1u64
+        assert m.targets[0u64].target_key == "darwin-aarch64"
+        assert m.targets[0u64].sha256 == sha_lower
+    }
+
+    // Empty and oversized (> 256 KiB) manifests rejected
+    let empty_bytes: Vec<u8> = []
+    assert glintdiff.updates.parse_manifest(empty_bytes.view_of()) is .Err(_)
+
+    let huge = Vec.filled<u8>(glintdiff.updates.MAX_MANIFEST_BYTES + 1u64, ' ')
+    assert glintdiff.updates.parse_manifest(huge.view_of()) is .Err(_)
+
+    // Schema != 1 rejected
+    let bad_schema = std.bytes.of_str(valid_json.replace("\"schema\": 1", "\"schema\": 2"))
+    assert glintdiff.updates.parse_manifest(bad_schema.view_of()) is .Err(_)
+
+    // rollout_percent > 100 rejected
+    let bad_rollout = std.bytes.of_str(valid_json.replace("\"rollout_percent\": 100", "\"rollout_percent\": 101"))
+    assert glintdiff.updates.parse_manifest(bad_rollout.view_of()) is .Err(_)
+
+    // Invalid sha256 rejected
+    let bad_sha = std.bytes.of_str(valid_json.replace(sha_upper, "deadbeef"))
+    assert glintdiff.updates.parse_manifest(bad_sha.view_of()) is .Err(_)
+
+    // size == 0 rejected
+    let bad_size = std.bytes.of_str(valid_json.replace("1048576", "0"))
+    assert glintdiff.updates.parse_manifest(bad_size.view_of()) is .Err(_)
+
+    // Unsafe target URL rejected
+    let bad_url = std.bytes.of_str(valid_json.replace("https://github.com/", "https://user@github.com/"))
+    assert glintdiff.updates.parse_manifest(bad_url.view_of()) is .Err(_)
+}
+
+test "target_signing_message builds exact 10-field NUL-delimited rune-update-v1 tuple and rejects control chars" {
+    let sha_upper = sample_sha256('F')
+    let sha_lower = sample_sha256('f')
+    let (m, t) = make_sample_manifest_and_target("stable", "0.2.0", 7u64, sha_upper)
+
+    let msg_res = glintdiff.updates.target_signing_message(m, t)
+    assert msg_res is .Ok(_)
+    if msg_res is .Ok(msg) {
+        let expected = std.bytes.Bytes.with_capacity(256u64)
+        expected.push_str("rune-update-v1")
+        expected.push_byte(0u8)
+        expected.push_str("target")
+        expected.push_byte(0u8)
+        expected.push_str("glintdiff")
+        expected.push_byte(0u8)
+        expected.push_str("glintdiff")
+        expected.push_byte(0u8)
+        expected.push_str("stable")
+        expected.push_byte(0u8)
+        expected.push_str("7")
+        expected.push_byte(0u8)
+        expected.push_str("0.2.0")
+        expected.push_byte(0u8)
+        expected.push_str("darwin-aarch64")
+        expected.push_byte(0u8)
+        expected.push_str("1048576")
+        expected.push_byte(0u8)
+        expected.push_str("sha256:${sha_lower}")
+        expected.push_byte(0u8)
+        let exp_vec = std.bytes.Bytes.into_vec(move expected)
+
+        assert msg == exp_vec
+        let nuls: u64 = 0u64
+        for b in msg {
+            if b == 0u8 { nuls += 1u64 }
+        }
+        assert nuls == 10u64
+    }
+
+    let bad_ver = m.clone()
+    bad_ver.version = "0.2.0\n"
+    assert glintdiff.updates.target_signing_message(bad_ver, t) is .Err(_)
+
+    let bad_key = t.clone()
+    bad_key.target_key = "darwin\tarm64"
+    assert glintdiff.updates.target_signing_message(m, bad_key) is .Err(_)
+
+    let zero_size = t.clone()
+    zero_size.size = 0u64
+    assert glintdiff.updates.target_signing_message(m, zero_size) is .Err(_)
+}
+
+test "verify_target_signature verifies real Ed25519 signature via std.crypto.ed25519_sign_bytes and fails closed" {
+    let sha = sample_sha256('b')
+    let (m, raw_t) = make_sample_manifest_and_target("stable", "0.2.0", 9u64, sha)
+    let seed = test_ed25519_seed(0x5au8)
+    let other_seed = test_ed25519_seed(0xa5u8)
+    let other_pk_b64 = b64_of_32(std.crypto.ed25519_public(other_seed))
+    let (signed_t, pk_b64) = sign_manifest_target(m, move raw_t, seed)
+
+    let single_key: Vec<str> = [pk_b64.clone()]
+    assert glintdiff.updates.verify_target_signature(m, signed_t, single_key.view_of()) is .Ok(())
+
+    // Key rotation: second key matches
+    let rotated_keys: Vec<str> = [other_pk_b64.clone(), pk_b64.clone()]
+    assert glintdiff.updates.verify_target_signature(m, signed_t, rotated_keys.view_of()) is .Ok(())
+
+    // Fail-closed checks
+    let no_keys: Vec<str> = []
+    assert glintdiff.updates.verify_target_signature(m, signed_t, no_keys.view_of()) is .Err(_)
+
+    let wrong_keys: Vec<str> = [other_pk_b64]
+    assert glintdiff.updates.verify_target_signature(m, signed_t, wrong_keys.view_of()) is .Err(_)
+
+    let tampered_seq = m.clone()
+    tampered_seq.sequence = 10u64
+    assert glintdiff.updates.verify_target_signature(tampered_seq, signed_t, single_key.view_of()) is .Err(_)
+
+    let empty_sig = signed_t.clone()
+    empty_sig.signature = ""
+    assert glintdiff.updates.verify_target_signature(m, empty_sig, single_key.view_of()) is .Err(_)
+
+    let bad_b64 = signed_t.clone()
+    bad_b64.signature = "!!!not-base64!!!"
+    assert glintdiff.updates.verify_target_signature(m, bad_b64, single_key.view_of()) is .Err(_)
+
+    let short_sig = signed_t.clone()
+    short_sig.signature = pk_b64
+    assert glintdiff.updates.verify_target_signature(m, short_sig, single_key.view_of()) is .Err(_)
+}
+
+test "check_monotonic_sequence accepts higher sequence, allows same digest, rejects downgrade and equivocation" {
+    let dig_a = sample_sha256('a')
+    let dig_a_upper = sample_sha256('A')
+    let dig_b = sample_sha256('b')
+
+    let r0 = glintdiff.updates.check_monotonic_sequence(.None, 5u64, dig_a)
+    assert r0 is .Ok(_)
+    if r0 is .Ok(rec0) {
+        assert rec0.last_sequence == 5u64
+        assert rec0.last_digest == dig_a
+
+        // Higher sequence accepted
+        let r_up = glintdiff.updates.check_monotonic_sequence(.Some(rec0.clone()), 6u64, dig_b)
+        assert r_up is .Ok(_)
+        if r_up is .Ok(rec_up) {
+            assert rec_up.last_sequence == 6u64 && rec_up.last_digest == dig_b
+        }
+
+        // Same sequence + same digest (case-insensitive) accepted
+        let r_same = glintdiff.updates.check_monotonic_sequence(.Some(rec0.clone()), 5u64, dig_a_upper)
+        assert r_same is .Ok(_)
+
+        // Downgrade rejected
+        assert glintdiff.updates.check_monotonic_sequence(.Some(rec0.clone()), 4u64, dig_b) is .Err(_)
+
+        // Equivocation (same sequence, different digest) rejected
+        assert glintdiff.updates.check_monotonic_sequence(.Some(rec0), 5u64, dig_b) is .Err(_)
+    }
+
+    // Invalid digest rejected
+    assert glintdiff.updates.check_monotonic_sequence(.None, 1u64, "short") is .Err(_)
+}
+
+test "state_file load/save roundtrips updates.json atomically and tolerates corrupt/missing files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-updates-state")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(tmp.path())
+        let st_path = std.path.join(std.path.join(root, "state"), "updates.json")
+
+        // Missing file -> fresh empty schema-1 state
+        let missing = glintdiff.updates.load_state_file(st_path)
+        assert missing.schema == 1u64
+        assert missing.sequences.len() == 0u64
+
+        // Save and reload roundtrip
+        let dig_a = sample_sha256('1')
+        let dig_b = sample_sha256('2')
+        let st = glintdiff.updates.UpdateStateFile {}
+        st.sequences.insert("stable", glintdiff.updates.SequenceRecord { last_sequence: 12u64, last_digest: dig_a.clone() })
+        st.sequences.insert("prerelease", glintdiff.updates.SequenceRecord { last_sequence: 19u64, last_digest: dig_b.clone() })
+        assert glintdiff.updates.save_state_file(st_path, st) is .Ok(())
+        assert std.sys.Fs.exists(st_path) ?? false
+
+        let loaded = glintdiff.updates.load_state_file(st_path)
+        assert loaded.schema == 1u64
+        assert loaded.sequences.len() == 2u64
+        if loaded.sequences.get_view("stable") is .Some(rec) {
+            assert rec.last_sequence == 12u64 && rec.last_digest == dig_a
+        } else {
+            assert false
+        }
+        if loaded.sequences.get_view("prerelease") is .Some(rec) {
+            assert rec.last_sequence == 19u64 && rec.last_digest == dig_b
+        } else {
+            assert false
+        }
+
+        // Corrupt JSON tolerated gracefully
+        std.sys.write_text(st_path, "{corrupt json")?
+        let recovered = glintdiff.updates.load_state_file(st_path)
+        assert recovered.schema == 1u64
+        assert recovered.sequences.len() == 0u64
+
+        // Verify state_file_path respects isolated env vars
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_STATE_HOME", root)
+            std.sys.Env.Test.set("HOME", root)
+            std.sys.Env.Test.set("LOCALAPPDATA", root)
+            let p = glintdiff.updates.state_file_path()
+            assert p.starts_with(root)
+            assert p.ends_with("updates.json")
+        }
+    }
+}
+
+test "should_auto_check enforces Auto mode and disables on headless, CI, and debug builds" {
+    assert glintdiff.updates.should_auto_check(glintdiff.updates.AutoCheckInputs {
+        mode: .Auto
+        headless: false
+        ci: false
+        debug_build: false
+    })
+    assert !glintdiff.updates.should_auto_check(glintdiff.updates.AutoCheckInputs {
+        mode: .Manual
+        headless: false
+        ci: false
+        debug_build: false
+    })
+    assert !glintdiff.updates.should_auto_check(glintdiff.updates.AutoCheckInputs {
+        mode: .Auto
+        headless: true
+        ci: false
+        debug_build: false
+    })
+    assert !glintdiff.updates.should_auto_check(glintdiff.updates.AutoCheckInputs {
+        mode: .Auto
+        headless: false
+        ci: true
+        debug_build: false
+    })
+    assert !glintdiff.updates.should_auto_check(glintdiff.updates.AutoCheckInputs {
+        mode: .Auto
+        headless: false
+        ci: false
+        debug_build: true
+    })
+
+    provide { std.sys.Env.Test } {
+        assert !glintdiff.updates.ci_environment_detected()
+        std.sys.Env.Test.set("CI", "false")
+        assert !glintdiff.updates.ci_environment_detected()
+        std.sys.Env.Test.set("CI", "true")
+        assert glintdiff.updates.ci_environment_detected()
+    }
+}
+
+test "evaluate_manifest_for_update rejects prerelease on Stable, accepts newer signed release, updates state" {
+    let seed = test_ed25519_seed(0x33u8)
+    let targets: Vec<str> = ["darwin-aarch64"]
+    let state_file = glintdiff.updates.UpdateStateFile {}
+
+    // 1. Rejects prerelease version on Stable channel
+    let (m_pre, t_pre_raw) = make_sample_manifest_and_target("stable", "0.2.0-rc.1", 10u64, sample_sha256('c'))
+    let (t_pre, pk_b64) = sign_manifest_target(m_pre, move t_pre_raw, seed)
+    m_pre.targets = [move t_pre]
+    let keys: Vec<str> = [pk_b64]
+
+    let res_pre = glintdiff.updates.evaluate_manifest_for_update(
+        m_pre,
+        "0.1.0",
+        .Stable,
+        targets.view_of(),
+        keys.view_of(),
+        mut state_file,
+        false,
+    )
+    assert res_pre is .Error { .. }
+    assert state_file.sequences.len() == 0u64
+
+    // 2. Accepts newer signed stable release and updates state_file
+    let dig_v2 = sample_sha256('d')
+    let (m_v2, t_v2_raw) = make_sample_manifest_and_target("stable", "0.2.0", 10u64, dig_v2)
+    let (t_v2, _) = sign_manifest_target(m_v2, move t_v2_raw, seed)
+    m_v2.targets = [move t_v2]
+
+    let res_ok = glintdiff.updates.evaluate_manifest_for_update(
+        m_v2,
+        "0.1.0",
+        .Stable,
+        targets.view_of(),
+        keys.view_of(),
+        mut state_file,
+        false,
+    )
+    assert res_ok is .Available { .. }
+    if res_ok is .Available { update } {
+        assert update.version == "0.2.0"
+        assert update.sequence == 10u64
+        assert update.target_key == "darwin-aarch64"
+        assert update.sha256 == dig_v2
+    }
+    if state_file.sequences.get_view("stable") is .Some(rec) {
+        assert rec.last_sequence == 10u64 && rec.last_digest == dig_v2
+    } else {
+        assert false
+    }
+
+    // 3. Same version reports UpToDate
+    let res_same = glintdiff.updates.evaluate_manifest_for_update(
+        m_v2,
+        "0.2.0",
+        .Stable,
+        targets.view_of(),
+        keys.view_of(),
+        mut state_file,
+        false,
+    )
+    assert res_same is .UpToDate { .. }
+
+    // 4. Rollback sequence (< 10) is rejected even with valid signature
+    let (m_old, t_old_raw) = make_sample_manifest_and_target("stable", "0.3.0", 9u64, sample_sha256('e'))
+    let (t_old, _) = sign_manifest_target(m_old, move t_old_raw, seed)
+    m_old.targets = [move t_old]
+    let res_rb = glintdiff.updates.evaluate_manifest_for_update(
+        m_old,
+        "0.1.0",
+        .Stable,
+        targets.view_of(),
+        keys.view_of(),
+        mut state_file,
+        false,
+    )
+    assert res_rb is .Error { .. }
+
+    // 5. Status/detail/privacy/diagnostics formatting helpers
+    assert glintdiff.updates.status_line(res_same, "0.2.0").contains("0.2.0")
+    assert glintdiff.updates.detail_line(res_same) != ""
+    assert glintdiff.updates.privacy_note(.Manual).contains("Manual")
+    assert glintdiff.updates.privacy_note(.Auto).contains("Automatic")
+    let diag = glintdiff.updates.diagnostics_value(
+        glintdiff.model.UpdatesConfig { check: .Manual, channel: .Stable },
+        .DownloadOnly,
+    )
+    assert diag.contains("Manual") && diag.contains("Stable")
+}
+
+// =============================================================================
+// Group 4: State Reducer & Headless GUI Rendering (Tests 43-45)
+// =============================================================================
+
+test "state reducer handles Review Queue enable/filter/save-view/snooze/next and Auto-Updater settings" {
+    let s = glintdiff.state.initial_state("/demo/checkout-totals")
+
+    // Enable Review Queue & toggle full-window page
+    assert !s.settings.review_queue.enabled
+    let _ = glintdiff.state.reduce(mut s, .EnableReviewQueue)
+    assert s.settings.review_queue.enabled
+
+    let _ = glintdiff.state.reduce(mut s, .ToggleReviewQueuePage)
+    assert s.review_queue.open
+    let _ = glintdiff.state.reduce(mut s, .ToggleQueueSidebar)
+    assert !s.review_queue.show_sidebar
+    let _ = glintdiff.state.reduce(mut s, .ToggleQueueSidebar)
+    assert s.review_queue.show_sidebar
+
+    // Load demo queue via ReviewQueueLoaded
+    let (viewer, rows, snoozes) = glintdiff.review_queue.demo_review_queue("/demo/checkout-totals")
+    let _ = glintdiff.state.reduce(mut s, .ReviewQueueLoaded {
+        account_login: move viewer
+        account_host: "github.com"
+        rows: move rows
+        snoozes: move snoozes
+        status_line: "6 PRs · @alex"
+        error: ""
+    })
+    assert s.review_queue.account_login == "alex"
+    assert s.review_queue.rows.len() == 6u64
+    assert !s.review_queue.refreshing
+
+    // Ad-hoc filter: valid query updates last_valid_filter; invalid sets filter_error
+    let _ = glintdiff.state.reduce(mut s, .SetQueueFilter { query: "ci:passing" })
+    assert s.review_queue.filter_text == "ci:passing"
+    assert s.review_queue.filter_error == ""
+    assert s.review_queue.last_valid_filter == "ci:passing"
+
+    let _ = glintdiff.state.reduce(mut s, .SetQueueFilter { query: "-sort:updated" })
+    assert s.review_queue.filter_error != ""
+    assert s.review_queue.last_valid_filter == "ci:passing"
+
+    // Save custom view from valid filter
+    let _ = glintdiff.state.reduce(mut s, .SetQueueFilter { query: "ci:failing" })
+    assert s.review_queue.filter_error == ""
+    let _ = glintdiff.state.reduce(mut s, .OpenSaveQueueView)
+    assert s.review_queue.save_view_open
+    let _ = glintdiff.state.reduce(mut s, .SaveQueueViewNameChanged { name: "Failing CI" })
+    assert s.review_queue.save_view_name == "Failing CI"
+    let _ = glintdiff.state.reduce(mut s, .CommitSaveQueueView)
+    assert !s.review_queue.save_view_open
+    let saved_views = glintdiff.review_queue.usable_views(s.settings.review_queue)
+    let found_saved = false
+    for vw in saved_views {
+        if vw.name == "Failing CI" {
+            found_saved = true
+            break
+        }
+    }
+    assert found_saved
+
+    // Clear filter and switch back to view 0 ("Needs review")
+    let _ = glintdiff.state.reduce(mut s, .SetQueueFilter { query: "" })
+    let _ = glintdiff.state.reduce(mut s, .SelectQueueView { idx: 0u64 })
+    assert s.review_queue.active_view_idx == 0u64
+
+    // Snooze prompt -> ConfirmSnooze -> UnsnoozeRow
+    let _ = glintdiff.state.reduce(mut s, .OpenSnoozePrompt {
+        host: "github.com"
+        repo_path: "acme/ledger-service"
+        number: 419u64
+        updated_at: "2026-04-15T08:50:00Z"
+    })
+    assert s.modal is .SnoozePrompt
+    let _ = glintdiff.state.reduce(mut s, .SetSnoozeChoice { choice: .Tomorrow })
+    assert s.snooze_choice is .Tomorrow
+    let snz_effs = glintdiff.state.reduce(mut s, .ConfirmSnooze)
+    assert s.modal is .None
+    assert snz_effs.len() >= 1u64
+    assert s.review_queue.snoozes.len() >= 2u64
+
+    let unsnz_effs = glintdiff.state.reduce(mut s, .UnsnoozeRow {
+        host: "github.com"
+        repo_path: "acme/ledger-service"
+        number: 419u64
+    })
+    assert unsnz_effs.len() >= 1u64
+    let still_419 = false
+    for se in s.review_queue.snoozes {
+        if se.repo_path == "acme/ledger-service" && se.number == 419u64 {
+            still_419 = true
+        }
+    }
+    assert !still_419
+
+    // NextInReviewQueue from PR #128 skips uncloned #419 and advances to cloned #131
+    s.review_queue.opened_from_repo = "acme/checkout-totals"
+    s.review_queue.opened_from_number = 128u64
+    let next_effs = glintdiff.state.reduce(mut s, .NextInReviewQueue)
+    assert next_effs.len() >= 1u64
+
+    // Queue config toggles + restore built-in views + disable
+    let before_home = s.settings.review_queue.home_suggestions
+    let _ = glintdiff.state.reduce(mut s, .ToggleQueueHomeSuggestions)
+    assert s.settings.review_queue.home_suggestions != before_home
+    let before_mins = s.settings.review_queue.refresh_after_minutes
+    let _ = glintdiff.state.reduce(mut s, .NudgeQueueRefreshMinutes { delta: 5i64 })
+    assert s.settings.review_queue.refresh_after_minutes != before_mins
+    let _ = glintdiff.state.reduce(mut s, .RestoreBuiltinQueueViews)
+    assert glintdiff.review_queue.usable_views(s.settings.review_queue).len() == 6u64
+    let _ = glintdiff.state.reduce(mut s, .DisableReviewQueue)
+    assert !s.settings.review_queue.enabled
+
+    // Auto-Updater settings & check lifecycle
+    let _ = glintdiff.state.reduce(mut s, .SetUpdateCheckMode { mode: .Auto })
+    assert s.settings.updates.check is .Auto
+    let _ = glintdiff.state.reduce(mut s, .SetUpdateChannel { channel: .Prerelease })
+    assert s.settings.updates.channel is .Prerelease
+    let chk_effs = glintdiff.state.reduce(mut s, .CheckForUpdates)
+    assert s.updates.status is .Checking
+    assert chk_effs.len() >= 1u64
+    let _ = glintdiff.state.reduce(mut s, .UpdateStatusChanged {
+        status: .UpToDate { current_version: "0.1.0" }
+    })
+    assert s.updates.status is .UpToDate { .. }
+}
+
+test "GUI renders Full-Window Review Queue Page and Start Page Suggested Reviews under ui.Scene" {
+    let s = build_pr_queue_gui_state()
+    let w = ui.Scene.open<glintdiff.model.Msg>(8192, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+
+    // 1. Full-Window Review Queue Page: populated dark glass + sidebar open
+    s.review_queue.open = true
+    s.review_queue.show_sidebar = true
+    s.review_queue.selected_idx = 0u64
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_queue_page_scene)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // Filter error banner, save-view inline bar, error banner, and Snoozed view
+    s.review_queue.filter_text = "-sort:updated"
+    s.review_queue.filter_error = "Cannot negate 'sort:' qualifier"
+    s.review_queue.save_view_open = true
+    s.review_queue.save_view_name = "My Queue"
+    s.review_queue.error_banner = "Showing cached rows"
+    s.review_queue.active_view_idx = 5u64
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_queue_page_scene)
+
+    // Sidebar collapsed + Light Glass theme + onboarding (disabled) state
+    s.review_queue.show_sidebar = false
+    s.review_queue.filter_error = ""
+    s.review_queue.save_view_open = false
+    s.review_queue.error_banner = ""
+    s.theme_mode = .Light
+    s.settings.review_queue.enabled = false
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_queue_page_scene)
+
+    // 2. Start Page Summary Hero + Suggested Reviews (disabled onboarding + enabled populated)
+    s.review_queue.open = false
+    s.show_start_page = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_start_suggestions_scene)
+
+    s.theme_mode = .Dark
+    s.settings.review_queue.enabled = true
+    s.settings.review_queue.home_suggestions = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_start_suggestions_scene)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    assert s.show_start_page
+    assert s.review_queue.rows.len() == 6u64
+}
+
+test "GUI renders PR & Issues Tab, GitHub Threads filter, OpenPullRequest, PublishReview, ThreadAction, and SnoozePrompt modals under ui.Scene" {
+    let s = build_pr_queue_gui_state()
+    let w = ui.Scene.open<glintdiff.model.Msg>(8192, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+
+    // 1. PR & Issues Side Panel Tab (populated PR #128 + issues, then empty PR prompt)
+    s.review_side_tab = .PrAndIssues
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_pr_tab_scene)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    let saved_pr = s.pull_request.clone()
+    s.pull_request = glintdiff.model.PullRequestInfo {}
+    s.issue_pin = .Cleared
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_pr_tab_scene)
+    s.pull_request = move saved_pr
+    s.issue_pin = .Auto
+
+    // 2. GitHub Threads segmented filter (All, Mine, GitHub) in Comments tab
+    s.review_side_tab = .Comments
+    let filters: [glintdiff.model.CommentFilter; 3] = [.All, .Mine, .GitHub]
+    for fi in 0u64..3u64 {
+        s.comment_filter = filters[fi]
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_gh_threads_scene)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+    }
+
+    // 3. OpenPullRequest modal
+    s.modal = .OpenPullRequest
+    s.pr_input_text = "acme/checkout-totals#128"
+    s.pr_error_text = "No matching remote found"
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_pr_modals_scene)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 4. PublishReview modal (Approve with blocking warning)
+    s.modal = .PublishReview
+    s.publish_draft = glintdiff.model.PublishReviewDraft {
+        verdict: .Approve
+        summary: "Looks good after saturation fix."
+        inline_count: 2u64
+        note_count: 1u64
+        blocking_count: 1u64
+    }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_pr_modals_scene)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 5. ThreadAction modal (Step 1: compose reply, Step 2: confirm)
+    s.modal = .ThreadAction
+    s.thread_action_draft = glintdiff.model.ThreadActionDraft {
+        thread_id: "PRRT_kwDOdemo_pricing_34"
+        location: "src/pricing.rs:34"
+        kind: .Reply
+        body: "Switched to saturating_add."
+        confirming: false
+    }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_pr_modals_scene)
+    s.thread_action_draft.confirming = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_pr_modals_scene)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 6. SnoozePrompt modal (Changed + Tomorrow)
+    s.modal = .SnoozePrompt
+    s.snooze_target_repo = "acme/checkout-totals"
+    s.snooze_target_number = 128u64
+    s.snooze_choice = .Changed
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_pr_modals_scene)
+    s.snooze_choice = .Tomorrow
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_pr_modals_scene)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, glintdiff.gui.draw)
+
+    // 7. Non-PR/Queue modal returns handled == false from draw_pr_queue_modals
+    s.modal = .None
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_pr_modals_scene)
+
+    assert s.pull_request.present
+    assert s.pull_request.number == 128u64
+}

@@ -1,0 +1,1685 @@
+namespace glintdiff.github_pr
+
+// =============================================================================
+// GitHub Pull Requests, Non-Checkout PR Fetching, Review Threads,
+// Publish Review & Issue Reference Extraction (Rust GlintDiff Parity)
+// =============================================================================
+
+const MAX_ISSUES: u64 = 50
+
+// =============================================================================
+// 1. PullRequestRef & GitHub Remote Matching
+// =============================================================================
+
+/// Parsed reference to a GitHub pull request (`123`, `#123`, `owner/repo#123`, or PR URL).
+@derive(Eq, Show)
+pub struct PullRequestRef {
+    pub host: str = ""
+    pub owner: str = ""
+    pub repo: str = ""
+    pub number: u64 = 0
+}
+
+/// Parsed GitHub Git remote descriptor.
+@derive(Eq, Show)
+pub struct GitHubRemote {
+    pub remote_name: str = "origin"
+    pub host: str = "github.com"
+    pub owner: str = ""
+    pub repo: str = ""
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            b.push_byte(c - 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_ascii_upper(c: u8) -> bool {
+    c >= 'A' && c <= 'Z'
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    is_ascii_alpha(c) || is_ascii_digit(c)
+}
+
+priv fn parse_positive_u64(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 19 { return .None }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return .None }
+    }
+    let val = std.num.parse_u64(s) ?? 0
+    if val == 0 { return .None }
+    .Some(val)
+}
+
+priv fn is_valid_gh_segment(seg: str) -> bool {
+    let n = seg.len()
+    if n == 0 || n > 100 { return false }
+    if seg == "." || seg == ".." { return false }
+    let has_alnum = false
+    for i in 0..n {
+        let c = seg.byte(i)
+        if is_ascii_alnum(c) {
+            has_alnum = true
+        } else if c != '-' && c != '_' && c != '.' {
+            return false
+        }
+    }
+    has_alnum
+}
+
+priv fn is_valid_host(host: str) -> bool {
+    let n = host.len()
+    if n == 0 || n > 253 { return false }
+    if host.byte(0) == '.' || host.byte(n - 1) == '.' { return false }
+    if host.byte(0) == '-' || host.byte(n - 1) == '-' { return false }
+    let has_dot = false
+    let prev_dot = false
+    for i in 0..n {
+        let c = host.byte(i)
+        if c == '.' {
+            if prev_dot { return false }
+            has_dot = true
+            prev_dot = true
+        } else if is_ascii_alnum(c) || c == '-' {
+            prev_dot = false
+        } else {
+            return false
+        }
+    }
+    has_dot
+}
+
+priv fn strip_query_and_fragment(s: str) -> str {
+    let end = for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '?' || c == '#' { break i }
+    } else {
+        s.len()
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+priv fn strip_http_scheme(s: str) -> (bool, str) {
+    if s.len() >= 8 {
+        let p8: view str = s[0..8]
+        if eq_ignore_ascii_case(p8.to_owned(), "https://") {
+            let rest: view str = s[8..s.len()]
+            return (true, rest.to_owned())
+        }
+    }
+    if s.len() >= 7 {
+        let p7: view str = s[0..7]
+        if eq_ignore_ascii_case(p7.to_owned(), "http://") {
+            let rest: view str = s[7..s.len()]
+            return (true, rest.to_owned())
+        }
+    }
+    (false, s.clone())
+}
+
+priv fn strip_remote_scheme(s: str) -> (bool, str) {
+    let (is_http, after_http) = strip_http_scheme(s)
+    if is_http { return (true, after_http) }
+    if s.len() >= 6 {
+        let p6: view str = s[0..6]
+        if eq_ignore_ascii_case(p6.to_owned(), "ssh://") {
+            let rest: view str = s[6..s.len()]
+            return (true, rest.to_owned())
+        }
+    }
+    (false, s.clone())
+}
+
+priv fn extract_host_from_authority(authority: str) -> Option<str> {
+    if authority == "" { return .None }
+    let host_start: u64 = 0
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' {
+            host_start = i + 1
+        }
+    }
+    if host_start >= authority.len() { return .None }
+    let host_part: view str = authority[host_start..authority.len()]
+    let hp = host_part.to_owned()
+
+    let colon_idx = for i in 0..hp.len() {
+        if hp.byte(i) == ':' { break i }
+    } else {
+        hp.len()
+    }
+    if colon_idx < hp.len() {
+        let port_view: view str = hp[(colon_idx + 1)..hp.len()]
+        if parse_positive_u64(port_view.to_owned()) is .None {
+            return .None
+        }
+    }
+    let raw_host: view str = hp[0..colon_idx]
+    let host = ascii_lower(raw_host.to_owned())
+    if !is_valid_host(host) { return .None }
+    .Some(move host)
+}
+
+/// Parses a pull request reference (`"123"`, `"#123"`, `"owner/repo#123"`,
+/// `"https://github.com/owner/repo/pull/123"`, `"github.com/owner/repo/pull/123/files"`).
+/// Rejects `0` and malformed owner, repo, or host names.
+pub fn parse_pr_ref(raw: str) -> Option<PullRequestRef> {
+    let s = raw.trim()
+    if s == "" { return .None }
+
+    let (had_scheme, after_scheme) = strip_http_scheme(s)
+    if had_scheme || after_scheme.contains("/pull/") {
+        let clean = strip_trailing_slashes(strip_query_and_fragment(after_scheme))
+        let parts = clean.split("/")
+        if parts.len() < 5 { return .None }
+        let host = extract_host_from_authority(parts[0])?
+        let owner = parts[1].clone()
+        let repo = parts[2].clone()
+        if parts[3] != "pull" { return .None }
+        if !is_valid_gh_segment(owner) || !is_valid_gh_segment(repo) { return .None }
+        let number = parse_positive_u64(parts[4])?
+        return .Some(PullRequestRef {
+            host: move host,
+            owner: move owner,
+            repo: move repo,
+            number,
+        })
+    }
+
+    // `#123`
+    if s.byte(0) == '#' {
+        let tail: view str = s[1..s.len()]
+        let number = parse_positive_u64(tail.to_owned())?
+        return .Some(PullRequestRef { number })
+    }
+
+    // `owner/repo#123`
+    if s.contains("#") {
+        let hash_idx = for i in 0..s.len() {
+            if s.byte(i) == '#' { break i }
+        } else {
+            s.len()
+        }
+        if hash_idx == 0 || hash_idx + 1 >= s.len() { return .None }
+        let lhs_view: view str = s[0..hash_idx]
+        let rhs_view: view str = s[(hash_idx + 1)..s.len()]
+        let number = parse_positive_u64(rhs_view.to_owned())?
+        let segs = lhs_view.to_owned().split("/")
+        if segs.len() != 2 { return .None }
+        let owner = segs[0].clone()
+        let repo = segs[1].clone()
+        if !is_valid_gh_segment(owner) || !is_valid_gh_segment(repo) { return .None }
+        return .Some(PullRequestRef {
+            owner: move owner,
+            repo: move repo,
+            number,
+        })
+    }
+
+    // Bare number `"123"`
+    let number = parse_positive_u64(s)?
+    .Some(PullRequestRef { number })
+}
+
+priv fn parse_owner_repo_path(raw_path: str) -> Option<(str, str)> {
+    let trimmed = strip_trailing_slashes(raw_path)
+    let start: u64 = 0
+    while start < trimmed.len() && trimmed.byte(start) == '/' {
+        start += 1
+    }
+    let sliced: view str = trimmed[start..trimmed.len()]
+    let path = sliced.to_owned()
+    if path.ends_with(".git") && path.len() > 4 {
+        let no_git: view str = path[0..(path.len() - 4)]
+        path = strip_trailing_slashes(no_git.to_owned())
+    }
+    let segs = path.split("/")
+    if segs.len() != 2 { return .None }
+    let owner = segs[0].clone()
+    let repo = segs[1].clone()
+    if !is_valid_gh_segment(owner) || !is_valid_gh_segment(repo) { return .None }
+    .Some((move owner, move repo))
+}
+
+/// Parses a GitHub remote URL (`https://`, `http://`, `ssh://`, or SCP `git@host:owner/repo.git`).
+/// Strips trailing `.git` and lowercases the host.
+pub fn parse_github_remote(url: str) -> Option<GitHubRemote> {
+    let s = url.trim()
+    if s == "" { return .None }
+
+    let (has_scheme, rest) = strip_remote_scheme(s)
+    if has_scheme {
+        let slash_idx = for i in 0..rest.len() {
+            if rest.byte(i) == '/' { break i }
+        } else {
+            rest.len()
+        }
+        if slash_idx == 0 || slash_idx + 1 >= rest.len() { return .None }
+        let auth_view: view str = rest[0..slash_idx]
+        let path_view: view str = rest[(slash_idx + 1)..rest.len()]
+        let host = extract_host_from_authority(auth_view.to_owned())?
+        let (owner, repo) = parse_owner_repo_path(path_view.to_owned())?
+        return .Some(GitHubRemote {
+            remote_name: "origin",
+            host: move host,
+            owner: move owner,
+            repo: move repo,
+        })
+    }
+
+    // Reject other unknown URL schemes (e.g. `file://`, `ftp://`)
+    if s.contains("://") { return .None }
+
+    // SCP syntax: `git@host:owner/repo.git`
+    let colon_idx = for i in 0..s.len() {
+        if s.byte(i) == ':' { break i }
+    } else {
+        s.len()
+    }
+    if colon_idx == 0 || colon_idx + 1 >= s.len() { return .None }
+    let left_view: view str = s[0..colon_idx]
+    let left = left_view.to_owned()
+    if left.contains("/") { return .None }
+    let at_idx = for i in 0..left.len() {
+        if left.byte(i) == '@' { break i }
+    } else {
+        left.len()
+    }
+    if at_idx == 0 || at_idx + 1 >= left.len() { return .None }
+    let host_view: view str = left[(at_idx + 1)..left.len()]
+    let host = ascii_lower(host_view.to_owned())
+    if !is_valid_host(host) { return .None }
+    let right_view: view str = s[(colon_idx + 1)..s.len()]
+    let (owner, repo) = parse_owner_repo_path(right_view.to_owned())?
+    .Some(GitHubRemote {
+        remote_name: "origin",
+        host: move host,
+        owner: move owner,
+        repo: move repo,
+    })
+}
+
+priv fn remote_rank(name: str) -> u64 {
+    if name == "origin" { return 0 }
+    if name == "upstream" { return 1 }
+    2
+}
+
+priv fn clone_remote(r: GitHubRemote) -> GitHubRemote {
+    GitHubRemote {
+        remote_name: r.remote_name.clone(),
+        host: r.host.clone(),
+        owner: r.owner.clone(),
+        repo: r.repo.clone(),
+    }
+}
+
+/// Matches a `PullRequestRef` against configured GitHub remotes, preferring `origin` then `upstream`.
+pub fn match_remote(pr_ref: PullRequestRef, remotes: [GitHubRemote]) -> Option<GitHubRemote> {
+    if remotes.len() == 0 { return .None }
+
+    let has_best = false
+    let best_idx: u64 = 0
+    let best_rank: u64 = 999
+
+    for i in 0..remotes.len() {
+        if pr_ref.host != "" && !eq_ignore_ascii_case(remotes[i].host, pr_ref.host) {
+            continue
+        }
+        if pr_ref.owner != "" && !eq_ignore_ascii_case(remotes[i].owner, pr_ref.owner) {
+            continue
+        }
+        if pr_ref.repo != "" && !eq_ignore_ascii_case(remotes[i].repo, pr_ref.repo) {
+            continue
+        }
+        let rank = remote_rank(remotes[i].remote_name)
+        if !has_best || rank < best_rank {
+            has_best = true
+            best_idx = i
+            best_rank = rank
+        }
+    }
+
+    if !has_best { return .None }
+    .Some(clone_remote(remotes[best_idx]))
+}
+
+/// Non-checkout local Git ref storing the fetched PR head commit.
+pub fn pr_head_ref(remote: str, number: u64) -> str {
+    "refs/glintdiff/pr/$remote/$number/head"
+}
+
+/// Non-checkout local Git ref storing the fetched PR base commit.
+pub fn pr_base_ref(remote: str, number: u64) -> str {
+    "refs/glintdiff/pr/$remote/$number/base"
+}
+
+/// Display name for a PR diff target (`PR #<number> (<remote>)`).
+pub fn pr_review_name(remote: str, number: u64) -> str {
+    "PR #$number ($remote)"
+}
+
+/// Builds a read-only `DiffTarget.Range` comparing the PR base and head refs without checkout.
+pub fn pr_range_target(remote: str, number: u64) -> glintdiff.model.DiffTarget {
+    glintdiff.model.DiffTarget.Range {
+        base: pr_base_ref(remote, number),
+        head: pr_head_ref(remote, number),
+        name: pr_review_name(remote, number),
+    }
+}
+
+// =============================================================================
+// 2. Issue Reference Extraction & Primary Pinning
+// =============================================================================
+
+priv struct IssueScanCtx {
+    source_label: str
+    gh_host: str
+    gh_repo: str
+    own_pr_number: u64
+    allow_lower_jira: bool
+}
+
+priv struct FoundIssue {
+    key: str
+    url: str
+    source_label: str
+}
+
+priv fn gh_issue_url(host: str, repo: str, num: u64) -> str {
+    if host == "" || repo == "" { return "" }
+    "https://$host/$repo/issues/$num"
+}
+
+priv fn push_issue_unique(
+    mut out: Vec<glintdiff.model.IssueReference>,
+    mut seen: Set<str>,
+    item: FoundIssue,
+) {
+    if out.len() >= MAX_ISSUES { return }
+    if item.key == "" || seen.contains(item.key) { return }
+    let _ = seen.insert(item.key.clone())
+    out.push(glintdiff.model.IssueReference {
+        key: item.key.clone(),
+        url: item.url.clone(),
+        source_label: item.source_label.clone(),
+    })
+}
+
+priv fn scan_text_for_issues(
+    text: str,
+    ctx: IssueScanCtx,
+    mut out: Vec<glintdiff.model.IssueReference>,
+    mut seen: Set<str>,
+) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n && out.len() < MAX_ISSUES {
+        let c = text.byte(i)
+
+        // 1. `#123` GitHub issue reference
+        if c == '#' {
+            let left_ok = if i == 0 {
+                true
+            } else {
+                let prev = text.byte(i - 1)
+                !is_ascii_alnum(prev) && prev != '&' && prev != '#'
+            }
+            if left_ok {
+                let d_start = i + 1
+                let d_end = d_start
+                while d_end < n && is_ascii_digit(text.byte(d_end)) {
+                    d_end += 1
+                }
+                let d_len = d_end - d_start
+                let right_ok = d_end == n || !is_ascii_alnum(text.byte(d_end))
+                if d_len >= 1 && d_len <= 8 && right_ok {
+                    let num_view: view str = text[d_start..d_end]
+                    if parse_positive_u64(num_view.to_owned()) is .Some(num) {
+                        if ctx.own_pr_number == 0 || num != ctx.own_pr_number {
+                            push_issue_unique(
+                                mut out,
+                                mut seen,
+                                FoundIssue {
+                                    key: "#$num",
+                                    url: gh_issue_url(ctx.gh_host, ctx.gh_repo, num),
+                                    source_label: ctx.source_label.clone(),
+                                },
+                            )
+                        }
+                    }
+                    i = d_end
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+
+        // 2. `GH-123` (normalized to `#123`) or Jira-shaped `[A-Z][A-Z0-9]{1,9}-[0-9]{1,8}`
+        let starts_key = if ctx.allow_lower_jira { is_ascii_alpha(c) } else { is_ascii_upper(c) }
+        if starts_key || c == 'g' || c == 'G' {
+            let left_ok = i == 0 || !is_ascii_alnum(text.byte(i - 1))
+            if left_ok {
+                // Check `GH-<digits>` (case-insensitive)
+                if i + 3 < n && (c == 'g' || c == 'G') && (text.byte(i + 1) == 'h' || text.byte(i + 1) == 'H') && text.byte(i + 2) == '-' {
+                    let d_start = i + 3
+                    let d_end = d_start
+                    while d_end < n && is_ascii_digit(text.byte(d_end)) {
+                        d_end += 1
+                    }
+                    let d_len = d_end - d_start
+                    let right_ok = d_end == n || !is_ascii_alnum(text.byte(d_end))
+                    if d_len >= 1 && d_len <= 8 && right_ok {
+                        let num_view: view str = text[d_start..d_end]
+                        if parse_positive_u64(num_view.to_owned()) is .Some(num) {
+                            if ctx.own_pr_number == 0 || num != ctx.own_pr_number {
+                                push_issue_unique(
+                                    mut out,
+                                    mut seen,
+                                    FoundIssue {
+                                        key: "#$num",
+                                        url: gh_issue_url(ctx.gh_host, ctx.gh_repo, num),
+                                        source_label: ctx.source_label.clone(),
+                                    },
+                                )
+                            }
+                        }
+                        i = d_end
+                        continue
+                    }
+                }
+
+                // Check Jira-shaped key: `[A-Z][A-Z0-9]{1,9}-[0-9]{1,8}` (branch names also allow lowercase)
+                if starts_key {
+                    let p_end = i + 1
+                    while p_end < n {
+                        let pc = text.byte(p_end)
+                        let ok = if ctx.allow_lower_jira {
+                            is_ascii_alnum(pc)
+                        } else {
+                            is_ascii_upper(pc) || is_ascii_digit(pc)
+                        }
+                        if ok {
+                            p_end += 1
+                        } else {
+                            break
+                        }
+                    }
+                    let p_len = p_end - i
+                    if p_len >= 2 && p_len <= 10 && p_end < n && text.byte(p_end) == '-' {
+                        let d_start = p_end + 1
+                        let d_end = d_start
+                        while d_end < n && is_ascii_digit(text.byte(d_end)) {
+                            d_end += 1
+                        }
+                        let d_len = d_end - d_start
+                        let right_ok = d_end == n || !is_ascii_alnum(text.byte(d_end))
+                        if d_len >= 1 && d_len <= 8 && right_ok {
+                            let num_view: view str = text[d_start..d_end]
+                            if parse_positive_u64(num_view.to_owned()) is .Some(_) {
+                                let key_view: view str = text[i..d_end]
+                                push_issue_unique(
+                                    mut out,
+                                    mut seen,
+                                    FoundIssue {
+                                        key: ascii_upper(key_view.to_owned()),
+                                        url: "",
+                                        source_label: ctx.source_label.clone(),
+                                    },
+                                )
+                            }
+                            i = d_end
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
+        i += 1
+    }
+}
+
+priv fn scan_leading_branch_number(
+    branch_name: str,
+    ctx: IssueScanCtx,
+    mut out: Vec<glintdiff.model.IssueReference>,
+    mut seen: Set<str>,
+) {
+    if out.len() >= MAX_ISSUES || branch_name == "" { return }
+    let seg_start: u64 = 0
+    for i in 0..branch_name.len() {
+        if branch_name.byte(i) == '/' {
+            seg_start = i + 1
+        }
+    }
+    let n = branch_name.len()
+    let d_end = seg_start
+    while d_end < n && is_ascii_digit(branch_name.byte(d_end)) {
+        d_end += 1
+    }
+    let d_len = d_end - seg_start
+    if d_len < 1 || d_len > 8 { return }
+    if d_end < n {
+        let sep = branch_name.byte(d_end)
+        if sep != '-' && sep != '_' { return }
+    }
+    let num_view: view str = branch_name[seg_start..d_end]
+    if parse_positive_u64(num_view.to_owned()) is .Some(num) {
+        if ctx.own_pr_number == 0 || num != ctx.own_pr_number {
+            push_issue_unique(
+                mut out,
+                mut seen,
+                FoundIssue {
+                    key: "#$num",
+                    url: gh_issue_url(ctx.gh_host, ctx.gh_repo, num),
+                    source_label: ctx.source_label.clone(),
+                },
+            )
+        }
+    }
+}
+
+/// Extracts Jira-shaped (`PROJ-142`), GitHub (`#123`, `GH-123`), and leading branch
+/// number (`142-slug`) issue references in priority order:
+/// branch -> PR title -> PR body -> commit subjects. Deduplicated and capped at 50.
+pub fn extract_issues(
+    branch_name: str,
+    pr: glintdiff.model.PullRequestInfo,
+    commit_subjects: [str],
+    gh_host: str,
+    gh_repo: str,
+) -> Vec<glintdiff.model.IssueReference> {
+    let eff_host = if gh_host != "" {
+        gh_host.clone()
+    } else if pr.host != "" {
+        pr.host.clone()
+    } else {
+        "github.com"
+    }
+    let eff_repo = if gh_repo != "" { gh_repo.clone() } else { pr.repo_path.clone() }
+    let own_pr = pr.number
+
+    let out: Vec<glintdiff.model.IssueReference> = []
+    let seen: Set<str> = Set.new()
+
+    // 1. Branch name (leading branch number + Jira + GitHub refs)
+    let branch_ctx = IssueScanCtx {
+        source_label: "branch",
+        gh_host: eff_host.clone(),
+        gh_repo: eff_repo.clone(),
+        own_pr_number: own_pr,
+        allow_lower_jira: true,
+    }
+    scan_leading_branch_number(branch_name, branch_ctx, mut out, mut seen)
+    scan_text_for_issues(branch_name, branch_ctx, mut out, mut seen)
+
+    // 2. PR title
+    if pr.title != "" {
+        let title_ctx = IssueScanCtx {
+            source_label: "PR title",
+            gh_host: eff_host.clone(),
+            gh_repo: eff_repo.clone(),
+            own_pr_number: own_pr,
+            allow_lower_jira: false,
+        }
+        scan_text_for_issues(pr.title, title_ctx, mut out, mut seen)
+    }
+
+    // 3. PR body
+    if pr.body != "" {
+        let body_ctx = IssueScanCtx {
+            source_label: "PR body",
+            gh_host: eff_host.clone(),
+            gh_repo: eff_repo.clone(),
+            own_pr_number: own_pr,
+            allow_lower_jira: false,
+        }
+        scan_text_for_issues(pr.body, body_ctx, mut out, mut seen)
+    }
+
+    // 4. Commit subjects
+    let commit_ctx = IssueScanCtx {
+        source_label: "commit",
+        gh_host: eff_host,
+        gh_repo: eff_repo,
+        own_pr_number: own_pr,
+        allow_lower_jira: false,
+    }
+    for subj in commit_subjects {
+        if out.len() >= MAX_ISSUES { break }
+        scan_text_for_issues(subj, commit_ctx, mut out, mut seen)
+    }
+
+    if out.len() > 0 {
+        out[0].is_primary = true
+    }
+    out
+}
+
+/// Applies primary issue pinning (`.Auto`, `.Pinned { key }`, or `.Cleared`) to extracted issues.
+pub fn apply_issue_pin(
+    issues: [glintdiff.model.IssueReference],
+    pin: glintdiff.model.IssuePin,
+) -> Vec<glintdiff.model.IssueReference> {
+    let out: Vec<glintdiff.model.IssueReference> = Vec.with_capacity(issues.len())
+    for item in issues {
+        out.push(glintdiff.model.IssueReference {
+            key: item.key.clone(),
+            url: item.url.clone(),
+            title: item.title.clone(),
+            state: item.state.clone(),
+            source_label: item.source_label.clone(),
+            is_primary: false,
+            is_pinned: false,
+        })
+    }
+    if out.len() == 0 { return out }
+
+    match pin {
+        .Cleared => {}
+        .Auto => {
+            out[0].is_primary = true
+        }
+        .Pinned { key } => {
+            let matched = for i in 0..out.len() {
+                if eq_ignore_ascii_case(out[i].key, key) {
+                    out[i].is_primary = true
+                    out[i].is_pinned = true
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                out[0].is_primary = true
+            }
+        }
+    }
+    out
+}
+
+// =============================================================================
+// 3. Review Thread Placement, Folding & Actions
+// =============================================================================
+
+/// Exact anchor placement result for a GitHub PR review thread within a computed `FileDiff`.
+@derive(Copy, Eq, Show)
+pub enum ThreadPlacement {
+    Line { side: glintdiff.model.DiffSide, line: u64 }
+    File
+    UnplacedOutdated
+    UnplacedNotInDiff
+    UnplacedChanged
+}
+
+priv fn strip_trailing_cr(s: str) -> str {
+    if s.len() > 0 && s.byte(s.len() - 1) == '\r' {
+        let v: view str = s[0..(s.len() - 1)]
+        return v.to_owned()
+    }
+    s.clone()
+}
+
+priv fn extract_hunk_body_lines(diff_hunk: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = diff_hunk.lines()
+    for raw in lines {
+        let line = strip_trailing_cr(raw)
+        if line.len() == 0 { continue }
+        let b0 = line.byte(0)
+        if b0 == ' ' || b0 == '+' || b0 == '-' {
+            let body: view str = line[1..line.len()]
+            out.push(body.to_owned())
+        }
+    }
+    out
+}
+
+priv fn find_line_in_diff(
+    fd: glintdiff.model.FileDiff,
+    side: glintdiff.model.DiffSide,
+    target_line: u64,
+) -> Option<(u64, u64)> {
+    for hi in 0..fd.hunks.len() {
+        for li in 0..fd.hunks[hi].lines.len() {
+            let matches = match side {
+                .Old => fd.hunks[hi].lines[li].old_line == target_line
+                .New => fd.hunks[hi].lines[li].new_line == target_line
+            }
+            if matches {
+                return .Some((hi, li))
+            }
+        }
+    }
+    .None
+}
+
+/// Places a GitHub review thread in `fd` by verifying the target line and trailing lines
+/// of `t.diff_hunk`. Never guesses on outdated or locally changed lines.
+pub fn place_thread_in_diff(
+    t: glintdiff.model.PrReviewThread,
+    fd: glintdiff.model.FileDiff,
+) -> ThreadPlacement {
+    if t.is_outdated { return .UnplacedOutdated }
+    if fd.path != "" && t.path != "" && t.path != fd.path {
+        return .UnplacedNotInDiff
+    }
+    if t.line == 0 {
+        if t.original_line > 0 { return .UnplacedOutdated }
+        return .File
+    }
+
+    let .Some((hi, li)) = find_line_in_diff(fd, t.side, t.line) else {
+        return .UnplacedNotInDiff
+    }
+
+    if t.diff_hunk != "" {
+        let hunk_lines = extract_hunk_body_lines(t.diff_hunk)
+        if hunk_lines.len() > 0 {
+            let max_check: u64 = 3
+            let avail_hunk = hunk_lines.len()
+            let avail_diff = li + 1
+            let check_count = std.num.min(max_check, std.num.min(avail_hunk, avail_diff))
+            for offset in 0..check_count {
+                let actual = strip_trailing_cr(fd.hunks[hi].lines[li - offset].content)
+                if actual != hunk_lines[avail_hunk - 1 - offset] {
+                    return .UnplacedChanged
+                }
+            }
+        }
+    }
+
+    .Line { side: t.side, line: t.line }
+}
+
+/// Human-readable location label for a GitHub review thread.
+pub fn thread_location_label(t: glintdiff.model.PrReviewThread) -> str {
+    if t.path == "" { return "PR" }
+    let side_suffix = if t.side is .Old { " (old)" } else { "" }
+    if t.line > 0 {
+        return "${t.path}:${t.line}$side_suffix"
+    }
+    if t.original_line > 0 {
+        if t.side is .Old {
+            return "${t.path}:${t.original_line} (old, outdated)"
+        }
+        return "${t.path}:${t.original_line} (outdated)"
+    }
+    "${t.path} (file)"
+}
+
+/// Returns `true` when a review thread starts folded by default (resolved or outdated).
+pub fn thread_folded_by_default(t: glintdiff.model.PrReviewThread) -> bool {
+    t.is_resolved || t.is_outdated
+}
+
+/// Returns effective folded state for `t` given the user's toggled thread IDs.
+pub fn is_thread_folded(t: glintdiff.model.PrReviewThread, folded_ids: [str]) -> bool {
+    let default_folded = thread_folded_by_default(t)
+    let toggled = for id in folded_ids {
+        if id == t.id { break true }
+    } else {
+        false
+    }
+    if toggled { !default_folded } else { default_folded }
+}
+
+/// Validates a thread reply, resolve, or reopen action before mutating GitHub.
+/// Returns `.Some(reason)` if refused, or `.None` if valid.
+pub fn validate_thread_action(
+    t: glintdiff.model.PrReviewThread,
+    kind: glintdiff.model.ThreadActionKind,
+    body: str,
+) -> Option<str> {
+    if t.id.trim() == "" {
+        return .Some("Review thread is missing a GitHub ID.")
+    }
+    match kind {
+        .Reply => {
+            if body.trim() == "" {
+                .Some("Reply text cannot be empty.")
+            } else {
+                .None
+            }
+        }
+        .Resolve => {
+            if t.is_resolved {
+                .Some("Review thread is already resolved.")
+            } else if !t.viewer_can_resolve {
+                .Some("You do not have permission to resolve this thread.")
+            } else {
+                .None
+            }
+        }
+        .Reopen => {
+            if !t.is_resolved {
+                .Some("Review thread is already open.")
+            } else if !t.viewer_can_unresolve {
+                .Some("You do not have permission to reopen this thread.")
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Formats the confirmation sentence displayed before executing a GitHub thread action.
+pub fn thread_confirm_sentence(draft: glintdiff.model.ThreadActionDraft) -> str {
+    let loc = if draft.location != "" { draft.location.clone() } else { draft.thread_id.clone() }
+    match draft.kind {
+        .Reply => "Post reply to GitHub review thread on $loc?"
+        .Resolve => "Resolve GitHub review thread on $loc?"
+        .Reopen => "Reopen GitHub review thread on $loc?"
+    }
+}
+
+// =============================================================================
+// 4. Publish Review Defaults & Payload Builder
+// =============================================================================
+
+priv fn is_inline_publishable(c: glintdiff.model.ReviewComment) -> bool {
+    if !(c.state is .Open) { return false }
+    if c.path == "" || c.start_line == 0 { return false }
+    match c.anchor_kind {
+        .Line | .Range | .Hunk => true
+        .File | .Branch => false
+    }
+}
+
+/// Builds a `PublishReviewDraft` summarizing unpublished open inline comments, file/branch
+/// notes, and blocking items. Defaults verdict to `.RequestChanges` when `blocking_count > 0`.
+pub fn build_publish_draft(
+    comments: [glintdiff.model.ReviewComment],
+) -> glintdiff.model.PublishReviewDraft {
+    let inline_count: u64 = 0
+    let note_count: u64 = 0
+    let blocking_count: u64 = 0
+
+    for c in comments {
+        if !(c.state is .Open) { continue }
+        if is_inline_publishable(c) {
+            inline_count += 1
+        } else {
+            note_count += 1
+        }
+        if c.blocking {
+            blocking_count += 1
+        }
+    }
+
+    let verdict: glintdiff.model.ReviewVerdict = if blocking_count > 0 {
+        .RequestChanges
+    } else {
+        .Comment
+    }
+
+    glintdiff.model.PublishReviewDraft {
+        verdict,
+        summary: "",
+        inline_count,
+        note_count,
+        blocking_count,
+    }
+}
+
+/// Returns a warning string when approving a PR with open blocking comments, else `""`.
+pub fn publish_warning(draft: glintdiff.model.PublishReviewDraft) -> str {
+    if draft.verdict is .Approve && draft.blocking_count > 0 {
+        let noun = if draft.blocking_count == 1 { "comment" } else { "comments" }
+        return "Warning: approving PR while ${draft.blocking_count} blocking $noun remain open."
+    }
+    ""
+}
+
+priv fn github_diff_side(s: glintdiff.model.DiffSide) -> str {
+    match s {
+        .Old => "LEFT"
+        .New => "RIGHT"
+    }
+}
+
+/// Builds the GitHub REST API `POST /pulls/{n}/reviews` JSON payload via `std.json.Writer`.
+pub fn build_publish_json(
+    draft: glintdiff.model.PublishReviewDraft,
+    comments: [glintdiff.model.ReviewComment],
+    commit_id: str,
+    custom_labels: [glintdiff.model.CommentLabelDef],
+) -> str {
+    let body_buf = std.bytes.Bytes.with_capacity(512)
+    let trimmed_summary = draft.summary.trim()
+    if trimmed_summary != "" {
+        body_buf.push_str(trimmed_summary)
+    }
+
+    let notes_added: u64 = 0
+    for c in comments {
+        if !(c.state is .Open) || is_inline_publishable(c) { continue }
+        let written = glintdiff.store.format_written_comment(c.label, c.blocking, c.body, custom_labels)
+        if notes_added == 0 {
+            if body_buf.len() > 0 {
+                body_buf.push_str("\n\n")
+            }
+        } else {
+            body_buf.push_byte('\n')
+        }
+        if c.anchor_kind is .File && c.path != "" {
+            body_buf.push_str("- `")
+            body_buf.push_str(c.path)
+            body_buf.push_str("`: ")
+            body_buf.push_str(written)
+        } else {
+            body_buf.push_str("- ")
+            body_buf.push_str(written)
+        }
+        notes_added += 1
+    }
+    let full_body = body_buf.to_str() ?? ""
+
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    if commit_id != "" {
+        w.field_str("commit_id", commit_id)
+    }
+    w.field_str("event", draft.verdict.api_event())
+    w.field_str("body", full_body)
+
+    w.key("comments")
+    w.begin_array()
+    for c in comments {
+        if !is_inline_publishable(c) { continue }
+        let written = glintdiff.store.format_written_comment(c.label, c.blocking, c.body, custom_labels)
+        let side_str = github_diff_side(c.side)
+        w.begin_object()
+        w.field_str("path", c.path)
+        w.field_str("side", side_str)
+        if c.anchor_kind is .Range && c.end_line > c.start_line {
+            w.field_u64("start_line", c.start_line)
+            w.field_str("start_side", side_str)
+            w.field_u64("line", c.end_line)
+        } else {
+            w.field_u64("line", c.start_line)
+        }
+        w.field_str("body", written)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+
+    std.json.Writer.finish(move w)
+}
+
+// =============================================================================
+// 5. Live GitHub CLI / Non-Checkout Git Operations
+// =============================================================================
+
+priv fn is_not_found_io_label(kind_text: str) -> bool {
+    let low = ascii_lower(kind_text)
+    low.contains("notfound") || low.contains("not_found") || low.contains("enoent")
+}
+
+priv fn classify_gh_error(stderr: str, stdout: str) -> str {
+    let raw = if stderr.trim() != "" { stderr.trim() } else { stdout.trim() }
+    let low = ascii_lower(raw)
+    if low.contains("not logged into") || low.contains("gh auth login") || low.contains("bad credentials") || low.contains("authentication") || low.contains("401") {
+        return "GitHub CLI is not authenticated. Run `gh auth login`."
+    }
+    if low.contains("no pull requests found") || low.contains("no open pull requests") || low.contains("could not resolve to a pullrequest") {
+        return "No GitHub pull request found for this branch."
+    }
+    if low.contains("dial tcp") || low.contains("no such host") || low.contains("connection refused") || low.contains("timed out") || low.contains("network is unreachable") || low.contains("offline") {
+        return "Unable to reach GitHub (offline or network error)."
+    }
+    if raw != "" { raw } else { "GitHub CLI command failed." }
+}
+
+priv fn run_gh(repo_root: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("gh")
+    if repo_root != "" {
+        cmd.cwd = repo_root.clone()
+    }
+    cmd.args = args.clone()
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let kt = "${kind}"
+            if is_not_found_io_label(kt) {
+                return .Err("GitHub CLI (`gh`) is not installed or not on PATH.")
+            }
+            return .Err("Failed to run GitHub CLI (`gh`): $kt")
+        }
+        std.sys.Nonzero { output } => {
+            return .Err(classify_gh_error(output.stderr, output.stdout))
+        }
+    }
+    .Ok(out.stdout)
+}
+
+/// Fetches a GitHub PR's head and base refs into `refs/glintdiff/pr/<remote>/<number>/head`
+/// and `.../base` without touching `HEAD`, the index, or the working tree.
+pub fn fetch_pr_refs_no_checkout(
+    repo_root: str,
+    remote: str,
+    number: u64,
+    base_sha: str,
+    base_branch: str,
+) -> Result<str, str> needs { std.sys.Process } {
+    if repo_root.trim() == "" { return .Err("Repository path is empty.") }
+    if remote.trim() == "" { return .Err("Git remote name is empty.") }
+    if number == 0 { return .Err("Pull request number must be greater than 0.") }
+
+    let head_local = pr_head_ref(remote, number)
+    let base_local = pr_base_ref(remote, number)
+
+    let args: Vec<str> = [
+        "-c",
+        "core.askPass=",
+        "fetch",
+        "--refmap=",
+        "--no-prune",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-maintenance",
+        "--no-recurse-submodules",
+        "--quiet",
+        "--",
+        remote.clone(),
+        "+refs/pull/$number/head:$head_local",
+    ]
+    if base_branch != "" {
+        args.push("+refs/heads/$base_branch:$base_local")
+    } else if base_sha != "" {
+        args.push("+$base_sha:$base_local")
+    }
+
+    let cmd = std.sys.command("git")
+    cmd.cwd = repo_root.clone()
+    cmd.args = move args
+    let run_res: Result<str, str> = try {
+        let out = std.sys.Process.run(cmd)?
+        .Ok(out.stdout)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("Failed to run git fetch (${kind}).")
+        std.sys.Nonzero { output } => {
+            let err = output.stderr.trim()
+            let detail = if err != "" { err } else { "git fetch failed for PR #$number." }
+            .Err(detail)
+        }
+    }
+    match run_res {
+        .Ok(_) => .Ok(move head_local)
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+priv fn json_opt_str(cur: std.json.Cursor, key: str) -> str {
+    let opt: Option<std.json.Cursor> = cur.get_field(key) ?? .None
+    let .Some(fc) = opt else { return "" }
+    fc.as_str() ?? ""
+}
+
+priv fn json_opt_u64(cur: std.json.Cursor, key: str) -> u64 {
+    let opt: Option<std.json.Cursor> = cur.get_field(key) ?? .None
+    let .Some(fc) = opt else { return 0 }
+    fc.as_u64() ?? 0
+}
+
+priv fn json_opt_bool(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let opt: Option<std.json.Cursor> = cur.get_field(key) ?? .None
+    let .Some(fc) = opt else { return fallback }
+    fc.as_bool() ?? fallback
+}
+
+priv fn json_author_login(cur: std.json.Cursor) -> str {
+    let opt: Option<std.json.Cursor> = cur.get_field("author") ?? .None
+    let .Some(ac) = opt else { return "" }
+    json_opt_str(ac, "login")
+}
+
+priv fn parse_pr_view_inner(bytes: [u8]) -> glintdiff.model.PullRequestInfo fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) {
+        return glintdiff.model.PullRequestInfo {}
+    }
+
+    let number = json_opt_u64(cur, "number")
+    let url = json_opt_str(cur, "url")
+    let host = "github.com"
+    let repo_path = ""
+    if parse_pr_ref(url) is .Some(parsed) {
+        if parsed.host != "" { host = parsed.host.clone() }
+        if parsed.owner != "" && parsed.repo != "" {
+            repo_path = "${parsed.owner}/${parsed.repo}"
+        }
+    }
+
+    let checks: Vec<glintdiff.model.CiCheck> = []
+    if cur.get_field("statusCheckRollup")? is .Some(arr_c) {
+        if arr_c.kind()? is .Array {
+            let arr = arr_c
+            while arr.next_elem()? is .Some(item) {
+                if !(item.kind()? is .Object) { continue }
+                let name_primary = json_opt_str(item, "name")
+                let name = if name_primary != "" { name_primary } else { json_opt_str(item, "context") }
+                let status = ascii_lower(json_opt_str(item, "status"))
+                let conclusion_raw = json_opt_str(item, "conclusion")
+                let conclusion = if conclusion_raw != "" {
+                    ascii_lower(conclusion_raw)
+                } else {
+                    ascii_lower(json_opt_str(item, "state"))
+                }
+                let durl = json_opt_str(item, "detailsUrl")
+                let details_url = if durl != "" { durl } else { json_opt_str(item, "targetUrl") }
+                if name != "" {
+                    checks.push(glintdiff.model.CiCheck {
+                        name: move name,
+                        status: move status,
+                        conclusion: move conclusion,
+                        details_url: move details_url,
+                    })
+                }
+            }
+        }
+    }
+
+    let reviews: Vec<glintdiff.model.PrReviewSummary> = []
+    if cur.get_field("reviews")? is .Some(rev_c) {
+        if rev_c.kind()? is .Array {
+            let arr = rev_c
+            while arr.next_elem()? is .Some(item) {
+                if !(item.kind()? is .Object) { continue }
+                reviews.push(glintdiff.model.PrReviewSummary {
+                    id: json_opt_str(item, "id"),
+                    author: json_author_login(item),
+                    state: json_opt_str(item, "state"),
+                    body: json_opt_str(item, "body"),
+                    submitted_at: json_opt_str(item, "submittedAt"),
+                    url: json_opt_str(item, "url"),
+                })
+            }
+        }
+    }
+
+    let conversation: Vec<glintdiff.model.PrThreadComment> = []
+    if cur.get_field("comments")? is .Some(conv_c) {
+        if conv_c.kind()? is .Array {
+            let arr = conv_c
+            while arr.next_elem()? is .Some(item) {
+                if !(item.kind()? is .Object) { continue }
+                conversation.push(glintdiff.model.PrThreadComment {
+                    id: json_opt_str(item, "id"),
+                    author: json_author_login(item),
+                    body: json_opt_str(item, "body"),
+                    created_at: json_opt_str(item, "createdAt"),
+                    url: json_opt_str(item, "url"),
+                })
+            }
+        }
+    }
+
+    glintdiff.model.PullRequestInfo {
+        present: number > 0,
+        number,
+        host: move host,
+        repo_path: move repo_path,
+        url: move url,
+        title: json_opt_str(cur, "title"),
+        body: json_opt_str(cur, "body"),
+        author: json_author_login(cur),
+        base_ref: json_opt_str(cur, "baseRefName"),
+        head_ref: json_opt_str(cur, "headRefName"),
+        head_sha: json_opt_str(cur, "headRefOid"),
+        state: ascii_lower(json_opt_str(cur, "state")),
+        checks: move checks,
+        reviews: move reviews,
+        conversation: move conversation,
+    }
+}
+
+priv fn parse_pr_view_json(raw: str) -> Result<glintdiff.model.PullRequestInfo, str> {
+    let bytes = std.bytes.of_str(raw)
+    try {
+        let pr = parse_pr_view_inner(bytes.view_of())?
+        if !pr.present {
+            .Err("Unexpected JSON response from `gh pr view`.")
+        } else {
+            .Ok(move pr)
+        }
+    } catch {
+        std.json.Bad { .. } => .Err("Failed to parse JSON response from `gh pr view`.")
+    }
+}
+
+priv fn parse_review_threads_inner(bytes: [u8]) -> Vec<glintdiff.model.PrReviewThread> fails { std.json.Bad } {
+    let out: Vec<glintdiff.model.PrReviewThread> = []
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { return out }
+    let .Some(data_c) = cur.get_field("data")? else { return out }
+    if !(data_c.kind()? is .Object) { return out }
+    let .Some(repo_c) = data_c.get_field("repository")? else { return out }
+    if !(repo_c.kind()? is .Object) { return out }
+    let .Some(pr_c) = repo_c.get_field("pullRequest")? else { return out }
+    if !(pr_c.kind()? is .Object) { return out }
+    let .Some(rt_c) = pr_c.get_field("reviewThreads")? else { return out }
+    if !(rt_c.kind()? is .Object) { return out }
+    let .Some(nodes_c) = rt_c.get_field("nodes")? else { return out }
+    if !(nodes_c.kind()? is .Array) { return out }
+
+    let nodes = nodes_c
+    while nodes.next_elem()? is .Some(tn) {
+        if !(tn.kind()? is .Object) { continue }
+        let side_str = json_opt_str(tn, "diffSide")
+        let side: glintdiff.model.DiffSide = if side_str == "LEFT" { .Old } else { .New }
+        let t_comments: Vec<glintdiff.model.PrThreadComment> = []
+        let diff_hunk = ""
+        if tn.get_field("comments")? is .Some(cc) {
+            if cc.kind()? is .Object {
+                if cc.get_field("nodes")? is .Some(cnodes_c) {
+                    if cnodes_c.kind()? is .Array {
+                        let cnodes = cnodes_c
+                        while cnodes.next_elem()? is .Some(cm) {
+                            if !(cm.kind()? is .Object) { continue }
+                            if diff_hunk == "" {
+                                diff_hunk = json_opt_str(cm, "diffHunk")
+                            }
+                            t_comments.push(glintdiff.model.PrThreadComment {
+                                id: json_opt_str(cm, "id"),
+                                author: json_author_login(cm),
+                                body: json_opt_str(cm, "body"),
+                                created_at: json_opt_str(cm, "createdAt"),
+                                url: json_opt_str(cm, "url"),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        out.push(glintdiff.model.PrReviewThread {
+            id: json_opt_str(tn, "id"),
+            path: json_opt_str(tn, "path"),
+            line: json_opt_u64(tn, "line"),
+            original_line: json_opt_u64(tn, "originalLine"),
+            side,
+            is_resolved: json_opt_bool(tn, "isResolved", false),
+            is_outdated: json_opt_bool(tn, "isOutdated", false),
+            viewer_can_resolve: json_opt_bool(tn, "viewerCanResolve", true),
+            viewer_can_unresolve: json_opt_bool(tn, "viewerCanUnresolve", true),
+            diff_hunk: move diff_hunk,
+            comments: move t_comments,
+        })
+    }
+    out
+}
+
+priv fn parse_review_threads_json(raw: str) -> Vec<glintdiff.model.PrReviewThread> {
+    let bytes = std.bytes.of_str(raw)
+    parse_review_threads_inner(bytes.view_of()) ?? []
+}
+
+priv fn fetch_review_threads_live(
+    repo_root: str,
+    pr: glintdiff.model.PullRequestInfo,
+) -> Vec<glintdiff.model.PrReviewThread> needs { std.sys.Process } {
+    if pr.repo_path == "" || pr.number == 0 { return [] }
+    let segs = pr.repo_path.split("/")
+    if segs.len() != 2 { return [] }
+
+    let query = r"query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:50){nodes{id path line originalLine diffSide isResolved isOutdated viewerCanResolve viewerCanUnresolve comments(first:30){nodes{id body createdAt url diffHunk author{login}}}}}}}}"
+    let args: Vec<str> = ["api", "graphql"]
+    if pr.host != "" && pr.host != "github.com" {
+        args.push("--hostname")
+        args.push(pr.host.clone())
+    }
+    args.push("-f")
+    args.push("query=$query")
+    args.push("-f")
+    args.push("owner=${segs[0]}")
+    args.push("-f")
+    args.push("repo=${segs[1]}")
+    args.push("-F")
+    args.push("number=${pr.number}")
+
+    match run_gh(repo_root, args) {
+        .Ok(stdout) => parse_review_threads_json(stdout)
+        .Err(_) => []
+    }
+}
+
+/// Syncs PR metadata, CI checks, reviews, conversation, and review threads via `gh pr view`.
+/// Fails cleanly with classified errors when `gh` is missing, unauthenticated, or offline.
+pub fn sync_pr_for_branch(
+    repo_root: str,
+    branch_name: str,
+    pr_number: u64,
+) -> Result<glintdiff.model.PullRequestInfo, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["pr", "view"]
+    if pr_number > 0 {
+        args.push("$pr_number")
+    } else if branch_name != "" {
+        args.push(branch_name.clone())
+    }
+    args.push("--json")
+    args.push("number,url,title,body,author,baseRefName,headRefName,headRefOid,state,statusCheckRollup,reviews,comments")
+
+    let stdout = run_gh(repo_root, args)?
+    let pr = parse_pr_view_json(stdout)?
+    pr.threads = fetch_review_threads_live(repo_root, pr)
+    .Ok(move pr)
+}
+
+/// Executes a reply, resolve, or reopen mutation on a GitHub PR review thread via `gh api graphql`.
+pub fn execute_thread_action_live(
+    repo_root: str,
+    pr: glintdiff.model.PullRequestInfo,
+    draft: glintdiff.model.ThreadActionDraft,
+) -> Result<str, str> needs { std.sys.Process } {
+    if !pr.present || pr.number == 0 {
+        return .Err("No active GitHub pull request loaded.")
+    }
+    if draft.thread_id.trim() == "" {
+        return .Err("Missing GitHub review thread ID.")
+    }
+    if draft.kind is .Reply && draft.body.trim() == "" {
+        return .Err("Reply text cannot be empty.")
+    }
+
+    let args: Vec<str> = ["api", "graphql"]
+    if pr.host != "" && pr.host != "github.com" {
+        args.push("--hostname")
+        args.push(pr.host.clone())
+    }
+
+    let ok_msg = match draft.kind {
+        .Reply => {
+            let q = r"mutation($threadId:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$threadId,body:$body}){comment{id url}}}"
+            args.push("-f")
+            args.push("query=$q")
+            args.push("-f")
+            args.push("threadId=${draft.thread_id}")
+            args.push("-f")
+            args.push("body=${draft.body}")
+            "Posted reply to review thread."
+        }
+        .Resolve => {
+            let q = r"mutation($threadId:ID!){resolveReviewThread(input:{threadId:$threadId}){thread{id isResolved}}}"
+            args.push("-f")
+            args.push("query=$q")
+            args.push("-f")
+            args.push("threadId=${draft.thread_id}")
+            "Resolved review thread."
+        }
+        .Reopen => {
+            let q = r"mutation($threadId:ID!){unresolveReviewThread(input:{threadId:$threadId}){thread{id isResolved}}}"
+            args.push("-f")
+            args.push("query=$q")
+            args.push("-f")
+            args.push("threadId=${draft.thread_id}")
+            "Reopened review thread."
+        }
+    }
+
+    let _ = run_gh(repo_root, args)?
+    .Ok(ok_msg)
+}
+
+/// Publishes a batched GitHub pull request review via `gh api POST /repos/{repo}/pulls/{n}/reviews`.
+pub fn publish_review_live(
+    repo_root: str,
+    pr: glintdiff.model.PullRequestInfo,
+    draft: glintdiff.model.PublishReviewDraft,
+    comments: [glintdiff.model.ReviewComment],
+    custom_labels: [glintdiff.model.CommentLabelDef],
+) -> Result<str, str> needs { std.sys.Process } {
+    if !pr.present || pr.number == 0 || pr.repo_path == "" {
+        return .Err("No active GitHub pull request loaded.")
+    }
+    if draft.verdict is .RequestChanges && draft.summary.trim() == "" && draft.inline_count == 0 && draft.note_count == 0 {
+        return .Err("Requesting changes requires a summary or at least one open comment.")
+    }
+
+    // Verify `gh` availability and authentication before piping review JSON.
+    let auth_args: Vec<str> = ["auth", "status"]
+    if pr.host != "" && pr.host != "github.com" {
+        auth_args.push("--hostname")
+        auth_args.push(pr.host.clone())
+    }
+    let _ = run_gh(repo_root, auth_args)?
+
+    let payload = build_publish_json(draft, comments, pr.head_sha, custom_labels)
+
+    let args: Vec<str> = ["api", "--method", "POST"]
+    if pr.host != "" && pr.host != "github.com" {
+        args.push("--hostname")
+        args.push(pr.host.clone())
+    }
+    args.push("repos/${pr.repo_path}/pulls/${pr.number}/reviews")
+    args.push("--input")
+    args.push("-")
+
+    let cmd = std.sys.command("gh")
+    if repo_root != "" {
+        cmd.cwd = repo_root.clone()
+    }
+    cmd.args = move args
+
+    let child = try {
+        std.sys.spawn_stdin(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let kt = "${kind}"
+            if is_not_found_io_label(kt) {
+                return .Err("GitHub CLI (`gh`) is not installed or not on PATH.")
+            }
+            return .Err("Failed to start GitHub CLI (`gh`): $kt")
+        }
+    }
+
+    let payload_bytes = std.bytes.of_str(payload)
+    let write_res: Result<(), str> = try {
+        child.write_all(payload_bytes.view_of())?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err("Failed writing review JSON to `gh`: ${kind}")
+    }
+    child.close_stdin()
+    let close_res = try child.close()
+
+    if write_res is .Err(msg) {
+        return .Err(msg.clone())
+    }
+    match close_res {
+        .Ok(_) => .Ok("Published ${draft.verdict.label()} review to PR #${pr.number}.")
+        .Err(_) => .Err("GitHub CLI failed while publishing review to PR #${pr.number}.")
+    }
+}
+
+// =============================================================================
+// 6. Rich Demo PR & Issues Seeder (Headless GPU Screenshots & Interactive Demo)
+// =============================================================================
+
+/// Returns a realistic demo `PullRequestInfo` (#128) and linked `IssueReference` list
+/// aligned with the built-in `proj-142-totals` demo repository.
+pub fn demo_pull_request() -> (glintdiff.model.PullRequestInfo, Vec<glintdiff.model.IssueReference>) {
+    let pr = glintdiff.model.PullRequestInfo {
+        present: true,
+        number: 128,
+        host: "github.com",
+        repo_path: "acme/checkout-totals",
+        url: "https://github.com/acme/checkout-totals/pull/128",
+        title: "PROJ-142: Clamp discounts and saturate order totals",
+        body: "## Summary\n\nClamps **negative subtotal inputs** before applying *tiered volume discounts* and saturates order totals to prevent overflow on enterprise refunds.\n\n> [!IMPORTANT]\n> Verify rounding invariants before merging:\n> - Keep `round_half_up` deterministic for negative values\n> - See https://github.com/acme/checkout-totals/wiki/rounding\n\n### Checklist\n- [x] Clamp **negative** subtotals in `compute_volume_discount`\n- [x] Add 15% enterprise tier (>= 50 units) and negative-safe `round_half_up`\n- [x] Update `web/cart.ts` preview and `tests/pricing_test.rs`\n- [ ] Confirm tax-exempt enterprise cap behavior with billing team\n\nSee [discount spec](https://github.com/acme/checkout-totals/wiki/discounts) · ~~legacy cap~~\n\nFixes PROJ-142\nRelated: #37",
+        author: "niklas",
+        base_ref: "main",
+        head_ref: "proj-142-totals",
+        head_sha: "9f3e7b1c4d2a80e5f6123456789abcdef0123456",
+        base_sha: "4a8c19e2f0b731d5a9e6c4b2d8f013579ace2468",
+        state: "open",
+        fetched_at: "2026-04-12T10:15:00Z",
+        checks: [
+            glintdiff.model.CiCheck {
+                name: "cargo test",
+                status: "completed",
+                conclusion: "success",
+                details_url: "https://github.com/acme/checkout-totals/actions/runs/90124/job/1",
+            },
+            glintdiff.model.CiCheck {
+                name: "cargo clippy",
+                status: "completed",
+                conclusion: "success",
+                details_url: "https://github.com/acme/checkout-totals/actions/runs/90124/job/2",
+            },
+            glintdiff.model.CiCheck {
+                name: "web lint",
+                status: "in_progress",
+                conclusion: "",
+                details_url: "https://github.com/acme/checkout-totals/actions/runs/90124/job/3",
+            },
+        ],
+        threads: [
+            glintdiff.model.PrReviewThread {
+                id: "PRRT_kwDOdemo_pricing_34",
+                path: "src/pricing.rs",
+                line: 34,
+                original_line: 34,
+                side: .New,
+                is_resolved: false,
+                is_outdated: false,
+                viewer_can_resolve: true,
+                viewer_can_unresolve: true,
+                diff_hunk: "@@ -32,7 +32,7 @@ pub fn sum_subtotals(items: &[LineItem]) -> i64 {\n pub fn sum_subtotals(items: &[LineItem]) -> i64 {\n     let mut total = 0;\n     for item in items {",
+                comments: [
+                    glintdiff.model.PrThreadComment {
+                        id: "PRRC_kwDOdemo_1",
+                        author: "mira",
+                        body: "Should `sum_subtotals` use `saturating_add` here so bulk orders with large quantities cannot overflow `i64`?",
+                        created_at: "2026-04-12T09:42:00Z",
+                        url: "https://github.com/acme/checkout-totals/pull/128#discussion_r1001",
+                    },
+                ],
+            },
+            glintdiff.model.PrReviewThread {
+                id: "PRRT_kwDOdemo_cart_17",
+                path: "web/cart.ts",
+                line: 17,
+                original_line: 17,
+                side: .New,
+                is_resolved: true,
+                is_outdated: false,
+                viewer_can_resolve: true,
+                viewer_can_unresolve: true,
+                diff_hunk: "@@ -15,3 +15,4 @@ export function formatTotal(cents: number): string {\n export function formatTotal(cents: number): string {\n+  const sign = cents < 0 ? \"-\" : \"\";\n+  return `$${sign}$$$${(Math.abs(cents) / 100).toFixed(2)}`;",
+                comments: [
+                    glintdiff.model.PrThreadComment {
+                        id: "PRRC_kwDOdemo_2",
+                        author: "devon",
+                        body: "Nice catch handling negative cent totals cleanly with a leading minus sign.",
+                        created_at: "2026-04-12T09:18:00Z",
+                        url: "https://github.com/acme/checkout-totals/pull/128#discussion_r1002",
+                    },
+                    glintdiff.model.PrThreadComment {
+                        id: "PRRC_kwDOdemo_3",
+                        author: "niklas",
+                        body: "Thanks! Added a negative refund regression test so Rust and TS formatting stay aligned.",
+                        created_at: "2026-04-12T09:25:00Z",
+                        url: "https://github.com/acme/checkout-totals/pull/128#discussion_r1003",
+                    },
+                ],
+            },
+        ],
+        reviews: [
+            glintdiff.model.PrReviewSummary {
+                id: "PRR_kwDOdemo_1",
+                author: "mira",
+                state: "COMMENTED",
+                body: "Looks very close — left one saturation question on `sum_subtotals` in `src/pricing.rs`.",
+                submitted_at: "2026-04-12T09:45:00Z",
+                url: "https://github.com/acme/checkout-totals/pull/128#pullrequestreview-501",
+            },
+        ],
+        conversation: [
+            glintdiff.model.PrThreadComment {
+                id: "IC_kwDOdemo_1",
+                author: "ci-bot",
+                body: "Preview build ready; pricing benchmarks within +0.3% of `main`.",
+                created_at: "2026-04-12T10:02:00Z",
+                url: "https://github.com/acme/checkout-totals/pull/128#issuecomment-801",
+            },
+        ],
+    }
+
+    let issues: Vec<glintdiff.model.IssueReference> = [
+        glintdiff.model.IssueReference {
+            key: "PROJ-142",
+            url: "https://jira.acme.example/browse/PROJ-142",
+            title: "Clamp discounts and saturate order totals",
+            state: "In Progress",
+            source_label: "branch",
+            is_primary: true,
+            is_pinned: false,
+        },
+        glintdiff.model.IssueReference {
+            key: "#37",
+            url: "https://github.com/acme/checkout-totals/issues/37",
+            title: "Negative refund line items produce inverted discount totals",
+            state: "open",
+            source_label: "PR body",
+            is_primary: false,
+            is_pinned: false,
+        },
+    ]
+
+    (move pr, move issues)
+}

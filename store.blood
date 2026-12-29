@@ -1,0 +1,1341 @@
+namespace glintdiff.store
+
+// =============================================================================
+// Comment Labels Engine (Exact Rust GlintDiff Parity)
+// =============================================================================
+
+/// Result of parsing a strict `<label> [(blocking)|(non-blocking)]: <rest>` prefix.
+@derive(Eq, Show)
+pub struct ParsedPrefix {
+    pub matched: bool = false
+    pub label: str = ""
+    pub has_blocking_override: bool = false
+    pub blocking: bool = false
+    pub rest: str = ""
+}
+
+/// Returns the 5 built-in system comment labels in canonical display order.
+pub fn system_labels() -> Vec<glintdiff.model.CommentLabelDef> {
+    [
+        glintdiff.model.CommentLabelDef {
+            name: "blocker"
+            display: "Blocker"
+            blocks_default: true
+            icon: .Stop
+            is_system: true
+        }
+        glintdiff.model.CommentLabelDef {
+            name: "change"
+            display: "Change"
+            blocks_default: false
+            icon: .Pencil
+            is_system: true
+        }
+        glintdiff.model.CommentLabelDef {
+            name: "question"
+            display: "Question"
+            blocks_default: false
+            icon: .Question
+            is_system: true
+        }
+        glintdiff.model.CommentLabelDef {
+            name: "nit"
+            display: "Nit"
+            blocks_default: false
+            icon: .Dot
+            is_system: true
+        }
+        glintdiff.model.CommentLabelDef {
+            name: "comment"
+            display: "Comment"
+            blocks_default: false
+            icon: .Comment
+            is_system: true
+        }
+    ]
+}
+
+/// Returns all active comment labels: the 5 built-in system labels followed by
+/// valid, non-colliding custom labels.
+pub fn all_labels(custom: [glintdiff.model.CommentLabelDef]) -> Vec<glintdiff.model.CommentLabelDef> {
+    let out = system_labels()
+    let seen: Set<str> = Set.new()
+    for s in out {
+        let _ = seen.insert(s.name.clone())
+    }
+    for c in custom {
+        if !is_valid_label_name(c.name) { continue }
+        if seen.contains(c.name) { continue }
+        let _ = seen.insert(c.name.clone())
+        out.push(glintdiff.model.CommentLabelDef {
+            name: c.name.clone()
+            display: if c.display != "" { c.display.clone() } else { c.name.clone() }
+            blocks_default: c.blocks_default
+            icon: c.icon
+            is_system: false
+        })
+    }
+    out
+}
+
+/// Validates a comment label name: `[a-z][a-z0-9-]*`, length 1..=24, and not `"custom"`.
+pub fn is_valid_label_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 24 { return false }
+    if name == "custom" { return false }
+    let first = name.byte(0)
+    if !(first >= 'a' && first <= 'z') { return false }
+    for i in 1..n {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Canonical sort priority rank for a comment label (`blocker` -> 0 .. custom -> 5).
+pub fn label_rank(name: str) -> u64 {
+    if name == "blocker" { return 0 }
+    if name == "change" { return 1 }
+    if name == "question" { return 2 }
+    if name == "nit" { return 3 }
+    if name == "comment" { return 4 }
+    5
+}
+
+/// Returns the default blocking flag for a given label name.
+pub fn default_blocking_for(label: str, custom: [glintdiff.model.CommentLabelDef]) -> bool {
+    if label == "blocker" { return true }
+    if label == "change" || label == "question" || label == "nit" || label == "comment" {
+        return false
+    }
+    for c in custom {
+        if is_valid_label_name(c.name) && c.name == label {
+            return c.blocks_default
+        }
+    }
+    false
+}
+
+priv fn is_known_label(name: str, custom: [glintdiff.model.CommentLabelDef]) -> bool {
+    if !is_valid_label_name(name) { return false }
+    if name == "blocker" || name == "change" || name == "question" || name == "nit" || name == "comment" {
+        return true
+    }
+    for c in custom {
+        if c.name == name { return true }
+    }
+    false
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn starts_with_at(s: str, offset: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if offset + nlen > s.len() { return false }
+    for i in 0..nlen {
+        if s.byte(offset + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+/// Strictly parses `<label> [(blocking)|(non-blocking)]: <rest>` at the start of `input`.
+/// Requires a known lowercase valid label name, an optional `(blocking)` or `(non-blocking)`
+/// modifier, a literal `:`, and at least one ASCII whitespace character after `:`.
+pub fn parse_label_prefix(input: str, custom: [glintdiff.model.CommentLabelDef]) -> ParsedPrefix {
+    let n = input.len()
+    if n < 3 { return ParsedPrefix {} }
+
+    let first = input.byte(0)
+    if !(first >= 'a' && first <= 'z') { return ParsedPrefix {} }
+
+    let pos: u64 = 1
+    while pos < n {
+        let c = input.byte(pos)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+
+    if pos > 24 || pos >= n { return ParsedPrefix {} }
+    let label_view: view str = input[0..pos]
+    let label = label_view.to_owned()
+    if !is_known_label(label, custom) { return ParsedPrefix {} }
+
+    let has_override = false
+    let blocking = default_blocking_for(label, custom)
+
+    if input.byte(pos) == ':' {
+        pos += 1
+    } else if input.byte(pos) == ' ' || input.byte(pos) == '\t' {
+        while pos < n && (input.byte(pos) == ' ' || input.byte(pos) == '\t') {
+            pos += 1
+        }
+        if starts_with_at(input, pos, "(blocking):") {
+            has_override = true
+            blocking = true
+            pos += 11
+        } else if starts_with_at(input, pos, "(non-blocking):") {
+            has_override = true
+            blocking = false
+            pos += 15
+        } else {
+            return ParsedPrefix {}
+        }
+    } else {
+        return ParsedPrefix {}
+    }
+
+    // Must have at least one whitespace character after ':'.
+    if pos >= n || !is_ascii_ws(input.byte(pos)) {
+        return ParsedPrefix {}
+    }
+    while pos < n && is_ascii_ws(input.byte(pos)) {
+        pos += 1
+    }
+
+    let rest_view: view str = input[pos..n]
+    ParsedPrefix {
+        matched: true
+        label: move label
+        has_blocking_override: has_override
+        blocking
+        rest: rest_view.to_owned()
+    }
+}
+
+/// Formats a comment using GlintDiff's canonical `LabelSet::written` representation:
+/// - `"comment"` non-blocking -> `body`
+/// - matching default blocking -> `"{label}: {body}"`
+/// - overridden blocking -> `"{label} (blocking): {body}"` or `"{label} (non-blocking): {body}"`
+pub fn format_written_comment(
+    label: str,
+    blocking: bool,
+    body: str,
+    custom: [glintdiff.model.CommentLabelDef],
+) -> str {
+    if label == "comment" && !blocking {
+        return body.clone()
+    }
+    let def_blocking = default_blocking_for(label, custom)
+    if blocking == def_blocking {
+        return "$label: $body"
+    }
+    if blocking {
+        "$label (blocking): $body"
+    } else {
+        "$label (non-blocking): $body"
+    }
+}
+
+// =============================================================================
+// Pure Status Derivation & Comment Folding (Exact Rust Parity)
+// =============================================================================
+
+/// Derives the effective file review status from a saved review record and the
+/// current net diff hash. Only previously `.Reviewed` files transition to `.Stale`.
+pub fn derive_file_status(
+    has_saved: bool,
+    saved_status: glintdiff.model.ReviewStatus,
+    saved_hash: str,
+    current_hash: str,
+) -> glintdiff.model.DerivedStatus {
+    if !has_saved { return .Unreviewed }
+    match saved_status {
+        .Unreviewed => .Unreviewed
+        .Flagged => .Flagged
+        .Question => .Question
+        .Reviewed => if saved_hash == current_hash { .Reviewed } else { .Stale }
+    }
+}
+
+/// Derives per-hunk effective statuses and aggregate `FileHunkProgress` from saved
+/// hunk hashes and current hunk content hashes.
+pub fn derive_hunk_statuses(
+    file_was_reviewed: bool,
+    saved_hunks: Map<str, glintdiff.model.ReviewStatus>,
+    current_hashes: [str],
+) -> (Vec<glintdiff.model.DerivedStatus>, glintdiff.model.FileHunkProgress) {
+    let statuses: Vec<glintdiff.model.DerivedStatus> = Vec.with_capacity(current_hashes.len())
+    let reviewed_hunks: u64 = 0
+    let stale_hunks: u64 = 0
+    let flagged_hunks: u64 = 0
+    let question_hunks: u64 = 0
+
+    for h in current_hashes {
+        let derived: glintdiff.model.DerivedStatus = match saved_hunks.lookup(h) {
+            .Some(.Reviewed) => {
+                reviewed_hunks += 1
+                .Reviewed
+            }
+            .Some(.Flagged) => {
+                flagged_hunks += 1
+                .Flagged
+            }
+            .Some(.Question) => {
+                question_hunks += 1
+                .Question
+            }
+            .Some(.Unreviewed) => .Unreviewed
+            .None => {
+                if file_was_reviewed {
+                    stale_hunks += 1
+                    .Stale
+                } else {
+                    .Unreviewed
+                }
+            }
+        }
+        statuses.push(derived)
+    }
+
+    let progress = glintdiff.model.FileHunkProgress {
+        total_hunks: current_hashes.len()
+        reviewed_hunks
+        stale_hunks
+        flagged_hunks
+        question_hunks
+    }
+    (move statuses, progress)
+}
+
+/// Returns whether a comment card should render folded.
+/// `collapsed == 1` forces folded, `collapsed == 0` forces expanded, and any other
+/// value follows the default for `state` (`.Resolved` / `.Addressed` folded, `.Open` open).
+pub fn is_comment_folded(c: glintdiff.model.ReviewComment) -> bool {
+    if c.collapsed == 1 { return true }
+    if c.collapsed == 0 { return false }
+    c.state is .Resolved || c.state is .Addressed
+}
+
+priv fn str_lex_gt(a: str, b: str) -> bool {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb { return ca > cb }
+    }
+    al > bl
+}
+
+priv fn has_reply_after(replies: [glintdiff.model.CommentReply], baseline: str) -> bool {
+    for r in replies {
+        if r.author_kind is .Human { continue }
+        if baseline == "" { return true }
+        if str_lex_gt(r.created_at, baseline) { return true }
+    }
+    false
+}
+
+/// Returns true when the comment has at least one reply created after its last
+/// state transition (or after its last update/creation if never transitioned).
+pub fn has_new_reply(c: glintdiff.model.ReviewComment) -> bool {
+    if c.replies.len() == 0 { return false }
+    if c.state_changed_at != "" {
+        return has_reply_after(c.replies, c.state_changed_at)
+    }
+    if c.updated_at != "" {
+        return has_reply_after(c.replies, c.updated_at)
+    }
+    has_reply_after(c.replies, c.created_at)
+}
+
+// =============================================================================
+// SQLite 3 Persistence Layer (`<git_common_dir>/glintdiff.db`)
+// =============================================================================
+
+/// Returns `<git_common_dir>/glintdiff.db`.
+pub fn db_path_for(git_common_dir: str) -> str {
+    std.path.join(git_common_dir, "glintdiff.db")
+}
+
+priv fn text_val(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn copy_bytes_vec(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(v) => match v {
+            .Text(bytes) => std.text.from_utf8_lossy(bytes)
+            .Blob(bytes) => std.text.from_utf8_lossy(bytes)
+            .Int(n) => "$n"
+            .Real(f) => "$f"
+            .Null => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64, fallback: i64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(v) => match v {
+            .Int(n) => n
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn cell_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let n = cell_i64(rs, row, col, 0)
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+priv fn cell_opt_blob(rs: bsqlite.RowSet, row: u64, col: u64) -> (bool, Vec<u8>) {
+    match rs.cell(row, col) {
+        .Some(v) => match v {
+            .Blob(bytes) => (true, copy_bytes_vec(bytes))
+            .Text(bytes) => (true, copy_bytes_vec(bytes))
+            _ => (false, [])
+        }
+        .None => (false, [])
+    }
+}
+
+priv fn author_kind_from_str(s: str) -> glintdiff.model.AuthorKind {
+    if s == "agent" { return .Agent }
+    .Human
+}
+
+priv fn ensure_schema_on(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA foreign_keys = ON;")?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS review_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            branch_name TEXT NOT NULL UNIQUE,
+            base_ref TEXT NOT NULL,
+            merge_base_oid TEXT NOT NULL,
+            last_opened_head TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS file_reviews (
+            session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            path TEXT NOT NULL,
+            status TEXT NOT NULL,
+            net_diff_hash TEXT NOT NULL,
+            last_reviewed_blob_oid TEXT NOT NULL DEFAULT '',
+            last_reviewed_snapshot BLOB,
+            reviewed_at TEXT NOT NULL,
+            PRIMARY KEY (session_id, path)
+        );
+        """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS hunk_reviews (
+            session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            path TEXT NOT NULL,
+            hunk_hash TEXT NOT NULL,
+            status TEXT NOT NULL,
+            reviewed_at TEXT NOT NULL,
+            PRIMARY KEY (session_id, path, hunk_hash)
+        );
+        """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS review_comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            path TEXT NOT NULL,
+            anchor_kind TEXT NOT NULL,
+            side TEXT NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            hunk_hash TEXT NOT NULL DEFAULT '',
+            label TEXT NOT NULL DEFAULT 'comment',
+            blocking INTEGER NOT NULL DEFAULT 0,
+            state TEXT NOT NULL DEFAULT 'open',
+            body TEXT NOT NULL,
+            snippet TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            edited_at TEXT NOT NULL DEFAULT '',
+            collapsed INTEGER,
+            state_changed_at TEXT NOT NULL DEFAULT ''
+        );
+        """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS comment_replies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            comment_id INTEGER NOT NULL REFERENCES review_comments(id) ON DELETE CASCADE,
+            author_kind TEXT NOT NULL DEFAULT 'human',
+            author_name TEXT NOT NULL DEFAULT 'reviewer',
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """)?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_file_reviews_session ON file_reviews(session_id);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_hunk_reviews_session_path ON hunk_reviews(session_id, path);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_review_comments_session ON review_comments(session_id);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_review_comments_session_path ON review_comments(session_id, path);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_comment_replies_comment ON comment_replies(comment_id);")?
+
+    let ver_params: Vec<bsqlite.OwnedVal> = [
+        text_val("schema_version")
+        text_val(glintdiff.model.SCHEMA_VERSION)
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        ver_params.view_of(),
+    )?
+}
+
+priv fn ensure_schema_inner(db_path: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema_on(mut db)?
+    true
+}
+
+/// Ensures the SQLite database at `db_path` has the complete GlintDiff schema (v6).
+pub fn ensure_schema(db_path: str) -> bool needs { std.sys.Fs } {
+    ensure_schema_inner(db_path) ?? false
+}
+
+pub struct SessionParams {
+    pub branch_name: str
+    pub base_ref: str
+    pub merge_base_oid: str
+    pub head_oid: str
+    pub now_iso: str
+}
+
+priv fn get_or_create_session_inner(
+    db_path: str,
+    params: SessionParams,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema_on(mut db)?
+
+    let sel_params: Vec<bsqlite.OwnedVal> = [text_val(params.branch_name)]
+    let existing = db.query_params(
+        "SELECT id FROM review_sessions WHERE branch_name = ?",
+        sel_params.view_of(),
+    )?
+    if existing.len() > 0 {
+        let sid = cell_i64(existing, 0, 0, 0)
+        if sid > 0 {
+            let upd_params: Vec<bsqlite.OwnedVal> = [
+                text_val(params.base_ref)
+                text_val(params.merge_base_oid)
+                text_val(params.head_oid)
+                text_val(params.now_iso)
+                .Int(sid)
+            ]
+            let _ = db.exec_params(
+                "UPDATE review_sessions SET base_ref = ?, merge_base_oid = ?, last_opened_head = ?, updated_at = ? WHERE id = ?",
+                upd_params.view_of(),
+            )?
+            return sid
+        }
+    }
+
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        text_val(params.branch_name)
+        text_val(params.base_ref)
+        text_val(params.merge_base_oid)
+        text_val(params.head_oid)
+        text_val(params.now_iso)
+        text_val(params.now_iso)
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO review_sessions(branch_name, base_ref, merge_base_oid, last_opened_head, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ins_params.view_of(),
+    )?
+    db.last_insert_rowid()
+}
+
+/// Fetches or creates the review session for `params.branch_name`, updating its latest base/HEAD metadata.
+pub fn get_or_create_session(
+    db_path: str,
+    params: SessionParams,
+) -> i64 needs { std.sys.Fs } {
+    get_or_create_session_inner(db_path, params) ?? 0
+}
+
+priv fn load_file_reviews_inner(
+    db_path: str,
+    session_id: i64,
+) -> Map<str, glintdiff.model.FileReviewRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<str, glintdiff.model.FileReviewRecord> = Map.new()
+    if session_id <= 0 { return out }
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let params: Vec<bsqlite.OwnedVal> = [.Int(session_id)]
+    let rs = db.query_params(
+        "SELECT path, status, net_diff_hash, last_reviewed_blob_oid, last_reviewed_snapshot, reviewed_at FROM file_reviews WHERE session_id = ?",
+        params.view_of(),
+    )?
+    for i in 0..rs.len() {
+        let p = cell_str(rs, i, 0)
+        let st = glintdiff.model.review_status_from_str(cell_str(rs, i, 1))
+        let h = cell_str(rs, i, 2)
+        let blob_oid = cell_str(rs, i, 3)
+        let (has_snap, snap) = cell_opt_blob(rs, i, 4)
+        let rev_at = cell_str(rs, i, 5)
+        let key = p.clone()
+        out.insert(move key, glintdiff.model.FileReviewRecord {
+            path: move p
+            status: st
+            net_diff_hash: move h
+            last_reviewed_blob_oid: move blob_oid
+            has_snapshot: has_snap
+            last_reviewed_snapshot: move snap
+            reviewed_at: move rev_at
+        })
+    }
+    out
+}
+
+/// Loads all saved file review records for `session_id`.
+pub fn load_file_reviews(
+    db_path: str,
+    session_id: i64,
+) -> Map<str, glintdiff.model.FileReviewRecord> needs { std.sys.Fs } {
+    if session_id <= 0 || !(std.sys.Fs.exists(db_path) ?? false) {
+        return Map.new()
+    }
+    load_file_reviews_inner(db_path, session_id) ?? Map.new()
+}
+
+priv fn load_hunk_reviews_inner(
+    db_path: str,
+    session_id: i64,
+    path: str,
+) -> Map<str, glintdiff.model.ReviewStatus> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    if session_id <= 0 { return out }
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let params: Vec<bsqlite.OwnedVal> = [.Int(session_id), text_val(path)]
+    let rs = db.query_params(
+        "SELECT hunk_hash, status FROM hunk_reviews WHERE session_id = ? AND path = ?",
+        params.view_of(),
+    )?
+    for i in 0..rs.len() {
+        let hh = cell_str(rs, i, 0)
+        let st = glintdiff.model.review_status_from_str(cell_str(rs, i, 1))
+        out.insert(move hh, st)
+    }
+    out
+}
+
+/// Loads saved hunk review statuses for a single file in `session_id`.
+pub fn load_hunk_reviews(
+    db_path: str,
+    session_id: i64,
+    path: str,
+) -> Map<str, glintdiff.model.ReviewStatus> needs { std.sys.Fs } {
+    if session_id <= 0 || !(std.sys.Fs.exists(db_path) ?? false) {
+        return Map.new()
+    }
+    load_hunk_reviews_inner(db_path, session_id, path) ?? Map.new()
+}
+
+priv fn load_all_hunk_reviews_inner(
+    db_path: str,
+    session_id: i64,
+) -> Map<str, Map<str, glintdiff.model.ReviewStatus>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<str, Map<str, glintdiff.model.ReviewStatus>> = Map.new()
+    if session_id <= 0 { return out }
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let params: Vec<bsqlite.OwnedVal> = [.Int(session_id)]
+    let rs = db.query_params(
+        "SELECT path, hunk_hash, status FROM hunk_reviews WHERE session_id = ? ORDER BY path ASC",
+        params.view_of(),
+    )?
+    let has_cur = false
+    let cur_path = ""
+    let cur_map: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    for i in 0..rs.len() {
+        let p = cell_str(rs, i, 0)
+        let hh = cell_str(rs, i, 1)
+        let st = glintdiff.model.review_status_from_str(cell_str(rs, i, 2))
+        if has_cur && p != cur_path {
+            out.insert(move cur_path, move cur_map)
+            cur_path = p.clone()
+            cur_map = Map.new()
+        } else if !has_cur {
+            cur_path = p.clone()
+            has_cur = true
+        }
+        cur_map.insert(move hh, st)
+    }
+    if has_cur {
+        out.insert(move cur_path, move cur_map)
+    }
+    out
+}
+
+/// Loads all saved hunk review statuses across all files in `session_id`.
+pub fn load_all_hunk_reviews(
+    db_path: str,
+    session_id: i64,
+) -> Map<str, Map<str, glintdiff.model.ReviewStatus>> needs { std.sys.Fs } {
+    if session_id <= 0 || !(std.sys.Fs.exists(db_path) ?? false) {
+        return Map.new()
+    }
+    load_all_hunk_reviews_inner(db_path, session_id) ?? Map.new()
+}
+
+priv fn upsert_file_review_row(
+    mut db: bsqlite.Database,
+    session_id: i64,
+    path: str,
+    status: glintdiff.model.ReviewStatus,
+    net_diff_hash: str,
+    snapshot_bytes: [u8],
+    store_snapshot: bool,
+    now_iso: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if store_snapshot {
+        let snap = copy_bytes_vec(snapshot_bytes)
+        let params: Vec<bsqlite.OwnedVal> = [
+            .Int(session_id)
+            text_val(path)
+            text_val(status.db_str())
+            text_val(net_diff_hash)
+            .Blob(move snap)
+            text_val(now_iso)
+        ]
+        let _ = db.exec_params(
+            """
+            INSERT INTO file_reviews(session_id, path, status, net_diff_hash, last_reviewed_blob_oid, last_reviewed_snapshot, reviewed_at)
+            VALUES (?, ?, ?, ?, '', ?, ?)
+            ON CONFLICT(session_id, path) DO UPDATE SET
+                status = excluded.status,
+                net_diff_hash = excluded.net_diff_hash,
+                last_reviewed_snapshot = excluded.last_reviewed_snapshot,
+                reviewed_at = excluded.reviewed_at
+            """,
+            params.view_of(),
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [
+            .Int(session_id)
+            text_val(path)
+            text_val(status.db_str())
+            text_val(net_diff_hash)
+            text_val(now_iso)
+        ]
+        let _ = db.exec_params(
+            """
+            INSERT INTO file_reviews(session_id, path, status, net_diff_hash, last_reviewed_blob_oid, last_reviewed_snapshot, reviewed_at)
+            VALUES (?, ?, ?, ?, '', NULL, ?)
+            ON CONFLICT(session_id, path) DO UPDATE SET
+                status = excluded.status,
+                net_diff_hash = excluded.net_diff_hash,
+                reviewed_at = excluded.reviewed_at
+            """,
+            params.view_of(),
+        )?
+    }
+}
+
+priv fn save_file_review_inner(
+    db_path: str,
+    session_id: i64,
+    path: str,
+    status: glintdiff.model.ReviewStatus,
+    net_diff_hash: str,
+    snapshot_bytes: [u8],
+    store_snapshot: bool,
+    hunk_hashes: [str],
+    now_iso: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if session_id <= 0 { return false }
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA foreign_keys = ON;")?
+    let _ = db.exec("BEGIN TRANSACTION;")?
+
+    upsert_file_review_row(
+        mut db,
+        session_id,
+        path,
+        status,
+        net_diff_hash,
+        snapshot_bytes,
+        store_snapshot,
+        now_iso,
+    )?
+
+    let st_str = status.db_str()
+    for hh in hunk_hashes {
+        let hp: Vec<bsqlite.OwnedVal> = [
+            .Int(session_id)
+            text_val(path)
+            text_val(hh)
+            text_val(st_str)
+            text_val(now_iso)
+        ]
+        let _ = db.exec_params(
+            """
+            INSERT INTO hunk_reviews(session_id, path, hunk_hash, status, reviewed_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(session_id, path, hunk_hash) DO UPDATE SET
+                status = excluded.status,
+                reviewed_at = excluded.reviewed_at
+            """,
+            hp.view_of(),
+        )?
+    }
+
+    let _ = db.exec("COMMIT;")?
+    true
+}
+
+/// Upserts `file_reviews` (preserving prior snapshot when `!store_snapshot`) and
+/// updates all provided `hunk_hashes` in `hunk_reviews`.
+pub fn save_file_review(
+    db_path: str,
+    session_id: i64,
+    path: str,
+    status: glintdiff.model.ReviewStatus,
+    net_diff_hash: str,
+    snapshot_bytes: [u8],
+    store_snapshot: bool,
+    hunk_hashes: [str],
+    now_iso: str,
+) -> bool needs { std.sys.Fs } {
+    save_file_review_inner(
+        db_path,
+        session_id,
+        path,
+        status,
+        net_diff_hash,
+        snapshot_bytes,
+        store_snapshot,
+        hunk_hashes,
+        now_iso,
+    ) ?? false
+}
+
+priv fn save_hunk_review_inner(
+    db_path: str,
+    session_id: i64,
+    path: str,
+    hunk_hash: str,
+    status: glintdiff.model.ReviewStatus,
+    all_hunk_hashes: [str],
+    net_diff_hash: str,
+    snapshot_bytes: [u8],
+    now_iso: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if session_id <= 0 { return false }
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA foreign_keys = ON;")?
+    let _ = db.exec("BEGIN TRANSACTION;")?
+
+    let hp: Vec<bsqlite.OwnedVal> = [
+        .Int(session_id)
+        text_val(path)
+        text_val(hunk_hash)
+        text_val(status.db_str())
+        text_val(now_iso)
+    ]
+    let _ = db.exec_params(
+        """
+        INSERT INTO hunk_reviews(session_id, path, hunk_hash, status, reviewed_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(session_id, path, hunk_hash) DO UPDATE SET
+            status = excluded.status,
+            reviewed_at = excluded.reviewed_at
+        """,
+        hp.view_of(),
+    )?
+
+    if status is .Flagged {
+        upsert_file_review_row(
+            mut db,
+            session_id,
+            path,
+            .Flagged,
+            net_diff_hash,
+            snapshot_bytes,
+            false,
+            now_iso,
+        )?
+    } else if status is .Question {
+        upsert_file_review_row(
+            mut db,
+            session_id,
+            path,
+            .Question,
+            net_diff_hash,
+            snapshot_bytes,
+            false,
+            now_iso,
+        )?
+    } else {
+        let qp: Vec<bsqlite.OwnedVal> = [.Int(session_id), text_val(path)]
+        let rs = db.query_params(
+            "SELECT hunk_hash, status FROM hunk_reviews WHERE session_id = ? AND path = ?",
+            qp.view_of(),
+        )?
+        let saved: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+        for i in 0..rs.len() {
+            let hh = cell_str(rs, i, 0)
+            let st = glintdiff.model.review_status_from_str(cell_str(rs, i, 1))
+            saved.insert(move hh, st)
+        }
+
+        let all_reviewed = all_hunk_hashes.len() > 0
+        for hh in all_hunk_hashes {
+            let is_rev = match saved.lookup(hh) {
+                .Some(.Reviewed) => true
+                _ => false
+            }
+            if !is_rev {
+                all_reviewed = false
+                break
+            }
+        }
+
+        if all_reviewed {
+            upsert_file_review_row(
+                mut db,
+                session_id,
+                path,
+                .Reviewed,
+                net_diff_hash,
+                snapshot_bytes,
+                true,
+                now_iso,
+            )?
+        } else if status is .Unreviewed {
+            let fp: Vec<bsqlite.OwnedVal> = [.Int(session_id), text_val(path)]
+            let frs = db.query_params(
+                "SELECT status FROM file_reviews WHERE session_id = ? AND path = ?",
+                fp.view_of(),
+            )?
+            if frs.len() > 0 && cell_str(frs, 0, 0) == "reviewed" {
+                let up: Vec<bsqlite.OwnedVal> = [
+                    text_val("unreviewed")
+                    text_val(now_iso)
+                    .Int(session_id)
+                    text_val(path)
+                ]
+                let _ = db.exec_params(
+                    "UPDATE file_reviews SET status = ?, reviewed_at = ? WHERE session_id = ? AND path = ?",
+                    up.view_of(),
+                )?
+            }
+        }
+    }
+
+    let _ = db.exec("COMMIT;")?
+    true
+}
+
+/// Saves a hunk review decision. Auto-promotes `file_reviews` to `.Reviewed` (with snapshot)
+/// when all hunks in `all_hunk_hashes` are now `.Reviewed`; sets `file_reviews` to `.Flagged`
+/// (preserving snapshot) when flagged.
+pub fn save_hunk_review(
+    db_path: str,
+    session_id: i64,
+    path: str,
+    hunk_hash: str,
+    status: glintdiff.model.ReviewStatus,
+    all_hunk_hashes: [str],
+    net_diff_hash: str,
+    snapshot_bytes: [u8],
+    now_iso: str,
+) -> bool needs { std.sys.Fs } {
+    save_hunk_review_inner(
+        db_path,
+        session_id,
+        path,
+        hunk_hash,
+        status,
+        all_hunk_hashes,
+        net_diff_hash,
+        snapshot_bytes,
+        now_iso,
+    ) ?? false
+}
+
+priv fn load_comments_inner(
+    db_path: str,
+    session_id: i64,
+) -> Vec<glintdiff.model.ReviewComment> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let comments: Vec<glintdiff.model.ReviewComment> = []
+    if session_id <= 0 { return comments }
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let params: Vec<bsqlite.OwnedVal> = [.Int(session_id)]
+    let rs = db.query_params(
+        """
+        SELECT id, session_id, path, anchor_kind, side, start_line, end_line,
+               hunk_hash, label, blocking, state, body, snippet,
+               created_at, updated_at, edited_at, collapsed, state_changed_at
+        FROM review_comments
+        WHERE session_id = ?
+        ORDER BY id ASC
+        """,
+        params.view_of(),
+    )?
+
+    let id_to_idx: Map<i64, u64> = Map.new()
+    for i in 0..rs.len() {
+        let cid = cell_i64(rs, i, 0, 0)
+        let sid = cell_i64(rs, i, 1, session_id)
+        let p = cell_str(rs, i, 2)
+        let ak = glintdiff.model.anchor_kind_from_str(cell_str(rs, i, 3))
+        let side = glintdiff.model.diff_side_from_str(cell_str(rs, i, 4))
+        let sline = cell_u64(rs, i, 5)
+        let eline = cell_u64(rs, i, 6)
+        let hhash = cell_str(rs, i, 7)
+        let lbl = cell_str(rs, i, 8)
+        let blk = cell_i64(rs, i, 9, 0) != 0
+        let st = glintdiff.model.comment_state_from_str(cell_str(rs, i, 10))
+        let body = cell_str(rs, i, 11)
+        let snip = cell_str(rs, i, 12)
+        let created = cell_str(rs, i, 13)
+        let updated = cell_str(rs, i, 14)
+        let edited = cell_str(rs, i, 15)
+        let collapsed = cell_i64(rs, i, 16, -1)
+        let st_changed = cell_str(rs, i, 17)
+
+        let idx = comments.len()
+        id_to_idx.insert(cid, idx)
+        comments.push(glintdiff.model.ReviewComment {
+            id: cid
+            session_id: sid
+            path: move p
+            anchor_kind: ak
+            side
+            start_line: sline
+            end_line: eline
+            hunk_hash: move hhash
+            label: if lbl != "" { move lbl } else { "comment" }
+            blocking: blk
+            state: st
+            body: move body
+            snippet: move snip
+            created_at: move created
+            updated_at: move updated
+            edited_at: move edited
+            collapsed
+            state_changed_at: move st_changed
+            replies: []
+        })
+    }
+
+    let rparams: Vec<bsqlite.OwnedVal> = [.Int(session_id)]
+    let rrs = db.query_params(
+        """
+        SELECT r.id, r.comment_id, r.author_kind, r.author_name, r.body, r.created_at
+        FROM comment_replies r
+        JOIN review_comments c ON c.id = r.comment_id
+        WHERE c.session_id = ?
+        ORDER BY r.id ASC
+        """,
+        rparams.view_of(),
+    )?
+    for i in 0..rrs.len() {
+        let rid = cell_i64(rrs, i, 0, 0)
+        let cid = cell_i64(rrs, i, 1, 0)
+        let ak = author_kind_from_str(cell_str(rrs, i, 2))
+        let aname = cell_str(rrs, i, 3)
+        let rbody = cell_str(rrs, i, 4)
+        let rcreated = cell_str(rrs, i, 5)
+        if id_to_idx.lookup(cid) is .Some(idx) {
+            comments[idx].replies.push(glintdiff.model.CommentReply {
+                id: rid
+                comment_id: cid
+                author_kind: ak
+                author_name: move aname
+                body: move rbody
+                created_at: move rcreated
+            })
+        }
+    }
+
+    comments
+}
+
+/// Loads all review comments and their threaded replies for `session_id`, ordered by id.
+pub fn load_comments(db_path: str, session_id: i64) -> Vec<glintdiff.model.ReviewComment> needs { std.sys.Fs } {
+    if session_id <= 0 || !(std.sys.Fs.exists(db_path) ?? false) {
+        return []
+    }
+    load_comments_inner(db_path, session_id) ?? []
+}
+
+priv fn save_comment_inner(
+    db_path: str,
+    session_id: i64,
+    draft: glintdiff.model.CommentDraft,
+    now_iso: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if session_id <= 0 { return 0 }
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA foreign_keys = ON;")?
+
+    let blk: i64 = if draft.blocking { 1 } else { 0 }
+    let lbl = if draft.label != "" { draft.label.clone() } else { "comment" }
+
+    if draft.editing_id > 0 {
+        let params: Vec<bsqlite.OwnedVal> = [
+            text_val(lbl)
+            .Int(blk)
+            text_val(draft.body)
+            text_val(now_iso)
+            text_val(now_iso)
+            .Int(draft.editing_id)
+            .Int(session_id)
+        ]
+        let _ = db.exec_params(
+            "UPDATE review_comments SET label = ?, blocking = ?, body = ?, updated_at = ?, edited_at = ? WHERE id = ? AND session_id = ?",
+            params.view_of(),
+        )?
+        return draft.editing_id
+    }
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        .Int(session_id)
+        text_val(draft.path)
+        text_val(draft.anchor_kind.db_str())
+        text_val(draft.side.db_str())
+        .Int(draft.start_line.to_i64())
+        .Int(draft.end_line.to_i64())
+        text_val(draft.hunk_hash)
+        text_val(lbl)
+        .Int(blk)
+        text_val(draft.body)
+        text_val(draft.snippet)
+        text_val(now_iso)
+        text_val(now_iso)
+    ]
+    let _ = db.exec_params(
+        """
+        INSERT INTO review_comments(
+            session_id, path, anchor_kind, side, start_line, end_line,
+            hunk_hash, label, blocking, state, body, snippet,
+            created_at, updated_at, edited_at, collapsed, state_changed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, '', NULL, '')
+        """,
+        params.view_of(),
+    )?
+    db.last_insert_rowid()
+}
+
+/// Inserts a new review comment, or updates an existing comment when `draft.editing_id > 0`.
+pub fn save_comment(
+    db_path: str,
+    session_id: i64,
+    draft: glintdiff.model.CommentDraft,
+    now_iso: str,
+) -> i64 needs { std.sys.Fs } {
+    save_comment_inner(db_path, session_id, draft, now_iso) ?? 0
+}
+
+priv fn add_comment_reply_inner(
+    db_path: str,
+    comment_id: i64,
+    author_kind: glintdiff.model.AuthorKind,
+    author_name: str,
+    body: str,
+    now_iso: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if comment_id <= 0 { return 0 }
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA foreign_keys = ON;")?
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        .Int(comment_id)
+        text_val(author_kind.db_str())
+        text_val(author_name)
+        text_val(body)
+        text_val(now_iso)
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO comment_replies(comment_id, author_kind, author_name, body, created_at) VALUES (?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+    db.last_insert_rowid()
+}
+
+/// Appends a reply to `comment_id` and returns the new reply id.
+pub fn add_comment_reply(
+    db_path: str,
+    comment_id: i64,
+    author_kind: glintdiff.model.AuthorKind,
+    author_name: str,
+    body: str,
+    now_iso: str,
+) -> i64 needs { std.sys.Fs } {
+    add_comment_reply_inner(db_path, comment_id, author_kind, author_name, body, now_iso) ?? 0
+}
+
+priv fn set_comment_state_inner(
+    db_path: str,
+    comment_id: i64,
+    state: glintdiff.model.CommentState,
+    now_iso: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if comment_id <= 0 { return false }
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA foreign_keys = ON;")?
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        text_val(state.db_str())
+        text_val(now_iso)
+        text_val(now_iso)
+        .Int(comment_id)
+    ]
+    let _ = db.exec_params(
+        "UPDATE review_comments SET state = ?, updated_at = ?, state_changed_at = ?, collapsed = NULL WHERE id = ?",
+        params.view_of(),
+    )?
+    true
+}
+
+/// Updates a comment's lifecycle `state` and `state_changed_at`, resetting `collapsed = NULL`.
+pub fn set_comment_state(
+    db_path: str,
+    comment_id: i64,
+    state: glintdiff.model.CommentState,
+    now_iso: str,
+) -> bool needs { std.sys.Fs } {
+    set_comment_state_inner(db_path, comment_id, state, now_iso) ?? false
+}
+
+priv fn set_comment_fold_inner(
+    db_path: str,
+    comment_id: i64,
+    collapsed: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if comment_id <= 0 { return false }
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA foreign_keys = ON;")?
+
+    let col_val: bsqlite.OwnedVal = if collapsed < 0 {
+        .Null
+    } else if collapsed == 0 {
+        .Int(0)
+    } else {
+        .Int(1)
+    }
+    let params: Vec<bsqlite.OwnedVal> = [move col_val, .Int(comment_id)]
+    let _ = db.exec_params(
+        "UPDATE review_comments SET collapsed = ? WHERE id = ?",
+        params.view_of(),
+    )?
+    true
+}
+
+/// Sets a manual fold override (`0` = expanded, `1` = folded, `< 0` = reset to default NULL).
+pub fn set_comment_fold(db_path: str, comment_id: i64, collapsed: i64) -> bool needs { std.sys.Fs } {
+    set_comment_fold_inner(db_path, comment_id, collapsed) ?? false
+}
+
+priv fn delete_comment_inner(db_path: str, comment_id: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if comment_id <= 0 { return false }
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA foreign_keys = ON;")?
+
+    let params: Vec<bsqlite.OwnedVal> = [.Int(comment_id)]
+    let _ = db.exec_params("DELETE FROM review_comments WHERE id = ?", params.view_of())?
+    true
+}
+
+/// Deletes a comment and cascades to its replies.
+pub fn delete_comment(db_path: str, comment_id: i64) -> bool needs { std.sys.Fs } {
+    delete_comment_inner(db_path, comment_id) ?? false
+}
+
+priv fn read_review_glance_inner(
+    db_path: str,
+    branch_name: str,
+) -> Option<glintdiff.model.ReviewGlance> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let sp: Vec<bsqlite.OwnedVal> = [text_val(branch_name)]
+    let srs = db.query_params(
+        "SELECT id, last_opened_head FROM review_sessions WHERE branch_name = ?",
+        sp.view_of(),
+    )?
+    if srs.len() == 0 { return .None }
+    let sid = cell_i64(srs, 0, 0, 0)
+    if sid <= 0 { return .None }
+    let last_head = cell_str(srs, 0, 1)
+
+    let reviewed_files: u64 = 0
+    let flagged_files: u64 = 0
+    let fp: Vec<bsqlite.OwnedVal> = [.Int(sid)]
+    let frs = db.query_params(
+        "SELECT status, COUNT(*) FROM file_reviews WHERE session_id = ? GROUP BY status",
+        fp.view_of(),
+    )?
+    for i in 0..frs.len() {
+        let st = cell_str(frs, i, 0)
+        let cnt = cell_u64(frs, i, 1)
+        if st == "reviewed" {
+            reviewed_files = cnt
+        } else if st == "flagged" {
+            flagged_files = cnt
+        }
+    }
+
+    let cp: Vec<bsqlite.OwnedVal> = [.Int(sid)]
+    let crs = db.query_params(
+        "SELECT COUNT(*) FROM review_comments WHERE session_id = ? AND state = 'open'",
+        cp.view_of(),
+    )?
+    let open_comments: u64 = if crs.len() > 0 { cell_u64(crs, 0, 0) } else { 0 }
+
+    .Some(glintdiff.model.ReviewGlance {
+        reviewed_files
+        flagged_files
+        open_comments
+        last_opened_head: move last_head
+    })
+}
+
+/// Strictly read-only review glance for recent repos & worktrees.
+/// Returns `.None` if `db_path` does not exist and never creates or modifies the file.
+pub fn read_review_glance(
+    db_path: str,
+    branch_name: str,
+) -> Option<glintdiff.model.ReviewGlance> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return .None
+    }
+    match try read_review_glance_inner(db_path, branch_name) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}

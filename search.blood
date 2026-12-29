@@ -1,0 +1,826 @@
+namespace glintdiff.search
+
+// =============================================================================
+// Low-level Character & String Helpers
+// =============================================================================
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_upper(b) || is_ascii_lower(b) || is_ascii_digit(b) || b == '_'
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn fold_byte(b: u8, case_sensitive: bool) -> u8 {
+    if !case_sensitive && is_ascii_upper(b) { b + 32u8 } else { b }
+}
+
+priv fn safe_slice(s: str, from: u64, to: u64) -> str {
+    let n = s.len()
+    let a = if from > n { n } else { s.floor_char_boundary(from) }
+    let b = if to > n { n } else { s.floor_char_boundary(to) }
+    if b <= a {
+        return ""
+    }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+priv fn clip_line_display(s: str) -> str {
+    let cap: u64 = 240
+    if s.len() <= cap {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(cap)
+    let v: view str = s[0..cut]
+    "${v.to_owned()}…"
+}
+
+// =============================================================================
+// Bounded Regex / Wildcard Engine (Safe, Zero-Panic, No ReDoS)
+// =============================================================================
+
+@derive(Copy, Eq)
+priv enum AtomKind {
+    Literal
+    Any
+    Digit
+    NonDigit
+    Word
+    NonWord
+    Space
+    NonSpace
+    CharClass
+    WordBoundary
+    NonWordBoundary
+}
+
+@derive(Copy, Eq)
+priv enum Quantifier {
+    Once
+    ZeroOrMore
+    OneOrMore
+    ZeroOrOne
+}
+
+priv struct RegexAtom {
+    kind: AtomKind = .Literal
+    lit: u8 = 0
+    negated: bool = false
+    class_spec: str = ""
+    quant: Quantifier = .Once
+    lazy: bool = false
+}
+
+priv struct RegexBranch {
+    anchor_start: bool = false
+    anchor_end: bool = false
+    atoms: Vec<RegexAtom> = []
+}
+
+priv struct CompiledPattern {
+    branches: Vec<RegexBranch> = []
+}
+
+@derive(Copy)
+priv struct MatchSpan {
+    start: u64 = 0
+    end: u64 = 0
+}
+
+priv fn split_top_level_branches(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = pattern.len()
+    let start: u64 = 0
+    let in_class = false
+    let escaped = false
+    for i in 0u64..n {
+        let b = pattern.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == '\\' {
+            escaped = true
+            continue
+        }
+        if b == '[' && !in_class {
+            in_class = true
+            continue
+        }
+        if b == ']' && in_class {
+            in_class = false
+            continue
+        }
+        if b == '|' && !in_class {
+            out.push(safe_slice(pattern, start, i))
+            start = i + 1
+        }
+    }
+    out.push(safe_slice(pattern, start, n))
+    move out
+}
+
+priv fn compile_branch(raw: str) -> RegexBranch {
+    let n = raw.len()
+    let anchor_start = false
+    let anchor_end = false
+    let start: u64 = 0
+    let end = n
+    if start < end && raw.byte(start) == '^' {
+        anchor_start = true
+        start += 1
+    }
+    if end > start && raw.byte(end - 1) == '$' {
+        let bs: u64 = 0
+        let k = end - 1
+        while k > start && raw.byte(k - 1) == '\\' {
+            bs += 1
+            k -= 1
+        }
+        if bs % 2 == 0 {
+            anchor_end = true
+            end -= 1
+        }
+    }
+
+    let atoms: Vec<RegexAtom> = []
+    let i = start
+    while i < end {
+        let b = raw.byte(i)
+        let atom = RegexAtom {}
+        if b == '\\' && i + 1 < end {
+            let nb = raw.byte(i + 1)
+            i += 2
+            if nb == 'd' {
+                atom.kind = .Digit
+            } else if nb == 'D' {
+                atom.kind = .NonDigit
+            } else if nb == 'w' {
+                atom.kind = .Word
+            } else if nb == 'W' {
+                atom.kind = .NonWord
+            } else if nb == 's' {
+                atom.kind = .Space
+            } else if nb == 'S' {
+                atom.kind = .NonSpace
+            } else if nb == 'b' {
+                atom.kind = .WordBoundary
+            } else if nb == 'B' {
+                atom.kind = .NonWordBoundary
+            } else if nb == 't' {
+                atom.kind = .Literal
+                atom.lit = '\t'
+            } else if nb == 'n' {
+                atom.kind = .Literal
+                atom.lit = '\n'
+            } else if nb == 'r' {
+                atom.kind = .Literal
+                atom.lit = '\r'
+            } else {
+                atom.kind = .Literal
+                atom.lit = nb
+            }
+        } else if b == '.' {
+            atom.kind = .Any
+            i += 1
+        } else if b == '[' {
+            let j = i + 1
+            let neg = false
+            if j < end && raw.byte(j) == '^' {
+                neg = true
+                j += 1
+            }
+            let spec_start = j
+            if j < end && raw.byte(j) == ']' {
+                j += 1
+            }
+            let closed = false
+            while j < end {
+                let cb = raw.byte(j)
+                if cb == '\\' && j + 1 < end {
+                    j += 2
+                    continue
+                }
+                if cb == ']' {
+                    closed = true
+                    break
+                }
+                j += 1
+            }
+            if closed {
+                atom.kind = .CharClass
+                atom.negated = neg
+                atom.class_spec = safe_slice(raw, spec_start, j)
+                i = j + 1
+            } else {
+                atom.kind = .Literal
+                atom.lit = '['
+                i += 1
+            }
+        } else {
+            atom.kind = .Literal
+            atom.lit = b
+            i += 1
+        }
+
+        if !(atom.kind is .WordBoundary) && !(atom.kind is .NonWordBoundary) && i < end {
+            let qb = raw.byte(i)
+            if qb == '*' {
+                atom.quant = .ZeroOrMore
+                i += 1
+            } else if qb == '+' {
+                atom.quant = .OneOrMore
+                i += 1
+            } else if qb == '?' {
+                atom.quant = .ZeroOrOne
+                i += 1
+            }
+            if !(atom.quant is .Once) && i < end && raw.byte(i) == '?' {
+                atom.lazy = true
+                i += 1
+            }
+        }
+        atoms.push(move atom)
+    }
+
+    RegexBranch {
+        anchor_start
+        anchor_end
+        atoms: move atoms
+    }
+}
+
+priv fn compile_regex(pattern: str) -> CompiledPattern {
+    let parts = split_top_level_branches(pattern)
+    let branches: Vec<RegexBranch> = Vec.with_capacity(parts.len())
+    for p in parts {
+        branches.push(compile_branch(p))
+    }
+    CompiledPattern { branches: move branches }
+}
+
+priv fn class_matches(spec: str, negated: bool, b: u8, case_sensitive: bool) -> bool {
+    let fb = fold_byte(b, case_sensitive)
+    let n = spec.len()
+    let matched = false
+    let i: u64 = 0
+    while i < n {
+        let ch: u8 = spec.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let esc = spec.byte(i + 1)
+            i += 2
+            if esc == 'd' {
+                if is_ascii_digit(b) {
+                    matched = true
+                    break
+                }
+                continue
+            }
+            if esc == 'w' {
+                if is_word_byte(b) {
+                    matched = true
+                    break
+                }
+                continue
+            }
+            if esc == 's' {
+                if is_space_byte(b) {
+                    matched = true
+                    break
+                }
+                continue
+            }
+            ch = if esc == 't' { '\t' } else if esc == 'n' { '\n' } else if esc == 'r' { '\r' } else { esc }
+        } else {
+            i += 1
+        }
+        if i + 1 < n && spec.byte(i) == '-' {
+            let hi = spec.byte(i + 1)
+            let next_i = i + 2
+            if hi == '\\' && i + 2 < n {
+                hi = spec.byte(i + 2)
+                next_i = i + 3
+            }
+            let lo_f = fold_byte(ch, case_sensitive)
+            let hi_f = fold_byte(hi, case_sensitive)
+            if lo_f <= hi_f && fb >= lo_f && fb <= hi_f {
+                matched = true
+                break
+            }
+            i = next_i
+            continue
+        }
+        if fold_byte(ch, case_sensitive) == fb {
+            matched = true
+            break
+        }
+    }
+    if negated { !matched } else { matched }
+}
+
+priv fn atom_matches_byte(atom: RegexAtom, b: u8, case_sensitive: bool) -> bool {
+    match atom.kind {
+        .Literal => fold_byte(b, case_sensitive) == fold_byte(atom.lit, case_sensitive)
+        .Any => b != '\n' && b != '\r'
+        .Digit => is_ascii_digit(b)
+        .NonDigit => !is_ascii_digit(b)
+        .Word => is_word_byte(b)
+        .NonWord => !is_word_byte(b)
+        .Space => is_space_byte(b)
+        .NonSpace => !is_space_byte(b)
+        .CharClass => class_matches(atom.class_spec, atom.negated, b, case_sensitive)
+        .WordBoundary | .NonWordBoundary => false
+    }
+}
+
+priv fn is_at_word_boundary(line: str, pos: u64) -> bool {
+    let left_word = pos > 0 && is_word_byte(line.byte(pos - 1))
+    let right_word = pos < line.len() && is_word_byte(line.byte(pos))
+    left_word != right_word
+}
+
+priv fn match_branch_rec(
+    branch: RegexBranch,
+    ai: u64,
+    line: str,
+    pos: u64,
+    case_sensitive: bool,
+    mut steps: u64,
+) -> Option<u64> {
+    if steps >= 8_192 {
+        return .None
+    }
+    steps += 1
+
+    let alen = branch.atoms.len()
+    if ai >= alen {
+        if branch.anchor_end {
+            if pos == line.len() { return .Some(pos) }
+            return .None
+        }
+        return .Some(pos)
+    }
+
+    let akind = branch.atoms[ai].kind
+    let aquant = branch.atoms[ai].quant
+    let alazy = branch.atoms[ai].lazy
+
+    if akind is .WordBoundary {
+        if is_at_word_boundary(line, pos) {
+            return match_branch_rec(branch, ai + 1, line, pos, case_sensitive, mut steps)
+        }
+        return .None
+    }
+    if akind is .NonWordBoundary {
+        if !is_at_word_boundary(line, pos) {
+            return match_branch_rec(branch, ai + 1, line, pos, case_sensitive, mut steps)
+        }
+        return .None
+    }
+
+    match aquant {
+        .Once => {
+            if pos < line.len() && atom_matches_byte(branch.atoms[ai], line.byte(pos), case_sensitive) {
+                return match_branch_rec(branch, ai + 1, line, pos + 1, case_sensitive, mut steps)
+            }
+            .None
+        }
+        .ZeroOrOne => {
+            if alazy {
+                if match_branch_rec(branch, ai + 1, line, pos, case_sensitive, mut steps) is .Some(e) {
+                    return .Some(e)
+                }
+                if pos < line.len() && atom_matches_byte(branch.atoms[ai], line.byte(pos), case_sensitive) {
+                    return match_branch_rec(branch, ai + 1, line, pos + 1, case_sensitive, mut steps)
+                }
+                .None
+            } else {
+                if pos < line.len() && atom_matches_byte(branch.atoms[ai], line.byte(pos), case_sensitive) {
+                    if match_branch_rec(branch, ai + 1, line, pos + 1, case_sensitive, mut steps) is .Some(e) {
+                        return .Some(e)
+                    }
+                }
+                match_branch_rec(branch, ai + 1, line, pos, case_sensitive, mut steps)
+            }
+        }
+        .ZeroOrMore | .OneOrMore => {
+            let min_c: u64 = if aquant is .OneOrMore { 1u64 } else { 0u64 }
+            let max_end = pos
+            while max_end < line.len() && atom_matches_byte(branch.atoms[ai], line.byte(max_end), case_sensitive) {
+                max_end += 1
+            }
+            if max_end < pos + min_c {
+                return .None
+            }
+            if alazy {
+                let cur = pos + min_c
+                while cur <= max_end {
+                    if match_branch_rec(branch, ai + 1, line, cur, case_sensitive, mut steps) is .Some(e) {
+                        return .Some(e)
+                    }
+                    cur += 1
+                }
+                .None
+            } else {
+                let cur = max_end
+                let floor = pos + min_c
+                loop {
+                    if match_branch_rec(branch, ai + 1, line, cur, case_sensitive, mut steps) is .Some(e) {
+                        return .Some(e)
+                    }
+                    if cur <= floor {
+                        break
+                    }
+                    cur -= 1
+                }
+                .None
+            }
+        }
+    }
+}
+
+priv fn match_pattern_at(pat: CompiledPattern, line: str, pos: u64, case_sensitive: bool) -> Option<u64> {
+    for br in pat.branches {
+        if br.anchor_start && pos != 0 {
+            continue
+        }
+        let steps: u64 = 0
+        if match_branch_rec(br, 0, line, pos, case_sensitive, mut steps) is .Some(end_pos) {
+            return .Some(end_pos)
+        }
+    }
+    .None
+}
+
+priv fn find_literal_at(line: str, query: str, from: u64, case_sensitive: bool) -> Option<u64> {
+    let qlen = query.len()
+    let llen = line.len()
+    if qlen == 0 || from + qlen > llen {
+        return .None
+    }
+    let limit = llen - qlen + 1
+    let first_q = fold_byte(query.byte(0), case_sensitive)
+    for start in from..limit {
+        if fold_byte(line.byte(start), case_sensitive) != first_q {
+            continue
+        }
+        let ok = for j in 1u64..qlen {
+            if fold_byte(line.byte(start + j), case_sensitive) != fold_byte(query.byte(j), case_sensitive) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(start)
+        }
+    }
+    .None
+}
+
+// =============================================================================
+// 1. In-File Search (Capped at MAX_IN_FILE_MATCHES = 2_000)
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SearchOpts {
+    pub is_regex: bool = false
+    pub case_sensitive: bool = false
+}
+
+/// Searches `lines` for literal or regex matches, capped at `MAX_IN_FILE_MATCHES`.
+pub fn search_in_file(
+    lines: [glintdiff.model.SourceLine],
+    query: str,
+    opts: SearchOpts,
+) -> Vec<glintdiff.model.InFileMatch> {
+    if query.is_empty() {
+        return []
+    }
+    let out: Vec<glintdiff.model.InFileMatch> = []
+    let compiled = if opts.is_regex { compile_regex(query) } else { CompiledPattern {} }
+
+    for ln in lines {
+        if out.len() >= glintdiff.model.MAX_IN_FILE_MATCHES {
+            break
+        }
+        let llen = ln.content.len()
+        if opts.is_regex {
+            let pos: u64 = 0
+            while pos <= llen && out.len() < glintdiff.model.MAX_IN_FILE_MATCHES {
+                if match_pattern_at(compiled, ln.content, pos, opts.case_sensitive) is .Some(end_pos) {
+                    if end_pos > pos {
+                        out.push(glintdiff.model.InFileMatch {
+                            line: ln.line_no
+                            col_start: pos
+                            col_end: end_pos
+                        })
+                        pos = end_pos
+                    } else {
+                        if pos < llen {
+                            out.push(glintdiff.model.InFileMatch {
+                                line: ln.line_no
+                                col_start: pos
+                                col_end: pos
+                            })
+                        }
+                        pos += 1
+                    }
+                } else {
+                    pos += 1
+                }
+            }
+        } else {
+            let pos: u64 = 0
+            let qlen = query.len()
+            while pos + qlen <= llen && out.len() < glintdiff.model.MAX_IN_FILE_MATCHES {
+                if find_literal_at(ln.content, query, pos, opts.case_sensitive) is .Some(hit) {
+                    out.push(glintdiff.model.InFileMatch {
+                        line: ln.line_no
+                        col_start: hit
+                        col_end: hit + qlen
+                    })
+                    pos = hit + qlen
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    move out
+}
+
+// =============================================================================
+// Bounded File Reader Helper (Skips Binary & > 2 MiB Files)
+// =============================================================================
+
+priv enum ReadSkip {
+    Ok { text: str }
+    TooLarge
+    Binary
+    IoErr
+}
+
+priv fn read_searchable_text(full_path: str) -> ReadSkip needs { std.sys.Fs } {
+    let size_opt: Option<u64> = try {
+        let st = std.sys.Fs.stat(full_path)?
+        .Some(st.len)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(sz) = size_opt else { return .IoErr }
+    if sz > glintdiff.model.MAX_FILE_BYTES {
+        return .TooLarge
+    }
+    let raw_opt: Option<Vec<u8>> = try {
+        let raw = std.sys.Fs.read(full_path)?
+        .Some(move raw)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(raw) = raw_opt else { return .IoErr }
+    let probe = if raw.len() < 8192 { raw.len() } else { 8192u64 }
+    for i in 0u64..probe {
+        if raw[i] == 0u8 {
+            return .Binary
+        }
+    }
+    try {
+        let txt = std.text.from_utf8_slice(raw.view_of())?
+        .Ok { text: move txt }
+    } catch {
+        std.Malformed { .. } => .Binary
+    }
+}
+
+// =============================================================================
+// 2. Bounded Repository Search (Max 20/file, Max 500 total)
+// =============================================================================
+
+/// Searches repository files with strict binary/size/match caps and returns matches + status summary.
+pub fn search_repository(
+    repo_root: str,
+    repo_files: [glintdiff.model.RepoFileEntry],
+    query: str,
+    opts: SearchOpts,
+) -> (Vec<glintdiff.model.SearchMatch>, str) needs { std.sys.Fs } {
+    if query.is_empty() {
+        return ([], "Enter a search query")
+    }
+
+    let results: Vec<glintdiff.model.SearchMatch> = []
+    let compiled = if opts.is_regex { compile_regex(query) } else { CompiledPattern {} }
+    let scanned_files: u64 = 0
+    let matched_files: u64 = 0
+    let skipped_files: u64 = 0
+
+    let capped = for entry in repo_files {
+        if results.len() >= glintdiff.model.MAX_SEARCH_MATCHES {
+            break true
+        }
+        if entry.path.is_empty() {
+            continue
+        }
+        let full = std.path.join(repo_root, entry.path)
+        let txt = match read_searchable_text(full) {
+            .Ok { text } => text.clone()
+            .TooLarge | .Binary => {
+                skipped_files += 1
+                continue
+            }
+            .IoErr => continue
+        }
+        scanned_files += 1
+
+        if !opts.is_regex && opts.case_sensitive && !txt.contains(query) {
+            continue
+        }
+
+        let lines = txt.lines()
+        let file_hits: u64 = 0
+        let line_no: u64 = 0
+        for ln in lines {
+            line_no += 1
+            if file_hits >= glintdiff.model.MAX_MATCHES_PER_FILE || results.len() >= glintdiff.model.MAX_SEARCH_MATCHES {
+                break
+            }
+            let hit_span: Option<MatchSpan> = if opts.is_regex {
+                let found: Option<MatchSpan> = .None
+                let pos: u64 = 0
+                while pos <= ln.len() {
+                    if match_pattern_at(compiled, ln, pos, opts.case_sensitive) is .Some(end_pos) {
+                        if end_pos > pos {
+                            found = .Some(MatchSpan { start: pos, end: end_pos })
+                            break
+                        }
+                    }
+                    pos += 1
+                }
+                found
+            } else {
+                if find_literal_at(ln, query, 0, opts.case_sensitive) is .Some(st) {
+                    .Some(MatchSpan { start: st, end: st + query.len() })
+                } else {
+                    .None
+                }
+            }
+            if hit_span is .Some(sp) {
+                results.push(glintdiff.model.SearchMatch {
+                    path: entry.path.clone()
+                    line: line_no
+                    col_start: sp.start
+                    col_end: sp.end
+                    text: clip_line_display(ln.trim())
+                    is_def: false
+                })
+                file_hits += 1
+            }
+        }
+        if file_hits > 0 {
+            matched_files += 1
+        }
+        if results.len() >= glintdiff.model.MAX_SEARCH_MATCHES {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let status = "${results.len()} matches in ${matched_files} files (${scanned_files} scanned"
+    if skipped_files > 0 {
+        status.push(", ${skipped_files} skipped")
+    }
+    if capped {
+        status.push(", capped at ${glintdiff.model.MAX_SEARCH_MATCHES}")
+    }
+    status.push(")")
+    (move results, move status)
+}
+
+// =============================================================================
+// 3. Textual References Finder (Whole-Identifier, Same Language Family, Capped at 100)
+// =============================================================================
+
+priv fn find_whole_identifier_in_line(line: str, sym: str, from: u64) -> Option<u64> {
+    let slen = sym.len()
+    let llen = line.len()
+    if slen == 0 || from + slen > llen {
+        return .None
+    }
+    let pos = from
+    while pos + slen <= llen {
+        let .Some(hit) = find_literal_at(line, sym, pos, true) else { return .None }
+        let left_ok = hit == 0 || !is_word_byte(line.byte(hit - 1))
+        let right_ok = hit + slen >= llen || !is_word_byte(line.byte(hit + slen))
+        if left_ok && right_ok {
+            return .Some(hit)
+        }
+        pos = hit + 1
+    }
+    .None
+}
+
+priv fn scan_references_in_file(
+    repo_root: str,
+    rel_path: str,
+    symbol_name: str,
+    mut results: Vec<glintdiff.model.SearchMatch>,
+) needs { std.sys.Fs } {
+    if results.len() >= glintdiff.model.MAX_REFERENCE_MATCHES {
+        return
+    }
+    let full = std.path.join(repo_root, rel_path)
+    let txt = match read_searchable_text(full) {
+        .Ok { text } => text.clone()
+        _ => return
+    }
+    if !txt.contains(symbol_name) {
+        return
+    }
+    let def_lines: Set<u64> = Set.new()
+    let syms = glintdiff.ast.extract_symbols(rel_path, txt)
+    for sym in syms {
+        if sym.name == symbol_name {
+            let _ = def_lines.insert(sym.start_line)
+        }
+    }
+
+    let lines = txt.lines()
+    let slen = symbol_name.len()
+    let line_no: u64 = 0
+    for ln in lines {
+        line_no += 1
+        if results.len() >= glintdiff.model.MAX_REFERENCE_MATCHES {
+            break
+        }
+        let pos: u64 = 0
+        while pos + slen <= ln.len() && results.len() < glintdiff.model.MAX_REFERENCE_MATCHES {
+            if find_whole_identifier_in_line(ln, symbol_name, pos) is .Some(hit) {
+                results.push(glintdiff.model.SearchMatch {
+                    path: rel_path.clone()
+                    line: line_no
+                    col_start: hit
+                    col_end: hit + slen
+                    text: clip_line_display(ln.trim())
+                    is_def: def_lines.contains(line_no)
+                })
+                pos = hit + slen
+            } else {
+                break
+            }
+        }
+    }
+}
+
+/// Finds whole-identifier textual references in the same language family, focused file first, capped at 100.
+pub fn find_textual_references(
+    repo_root: str,
+    focus_path: str,
+    repo_files: [glintdiff.model.RepoFileEntry],
+    symbol_name: str,
+) -> (Vec<glintdiff.model.SearchMatch>, str) needs { std.sys.Fs } {
+    let target = symbol_name.trim()
+    let status = "Textual references (same language family, capped)"
+    if target.is_empty() {
+        return ([], move status)
+    }
+
+    let focus_family = glintdiff.ast.language_family(focus_path)
+    let results: Vec<glintdiff.model.SearchMatch> = []
+    let seen: Set<str> = Set.new()
+
+    if !focus_path.is_empty() {
+        let _ = seen.insert(focus_path.clone())
+        scan_references_in_file(repo_root, focus_path, target, mut results)
+    }
+
+    for entry in repo_files {
+        if results.len() >= glintdiff.model.MAX_REFERENCE_MATCHES {
+            break
+        }
+        if entry.path.is_empty() || seen.contains(entry.path) {
+            continue
+        }
+        if glintdiff.ast.language_family(entry.path) != focus_family {
+            continue
+        }
+        let _ = seen.insert(entry.path.clone())
+        scan_references_in_file(repo_root, entry.path, target, mut results)
+    }
+
+    (move results, move status)
+}

@@ -1,0 +1,531 @@
+namespace glintdiff.recent
+
+// =============================================================================
+// Config Directory & Recent Repositories Store (`<config_dir>/recent.json`)
+// =============================================================================
+
+priv fn config_dir_path() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .Windows => {
+            let appdata = std.sys.Env.var("APPDATA") ?? ""
+            if appdata != "" {
+                return std.path.join(appdata, "glintdiff")
+            }
+            let profile = std.sys.Env.var("USERPROFILE") ?? ""
+            if profile != "" {
+                let cfg = std.path.join(profile, ".config")
+                return std.path.join(cfg, "glintdiff")
+            }
+        }
+        .Linux => {
+            let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+            if xdg != "" {
+                return std.path.join(xdg, "glintdiff")
+            }
+        }
+        _ => {}
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home != "" {
+        let cfg = std.path.join(home, ".config")
+        return std.path.join(cfg, "glintdiff")
+    }
+    ".config/glintdiff"
+}
+
+/// Returns the platform-appropriate recent repositories path:
+/// - macOS: `$HOME/.config/glintdiff/recent.json`
+/// - Linux: `$XDG_CONFIG_HOME/glintdiff/recent.json` (fallback `$HOME/.config/glintdiff/recent.json`)
+/// - Windows: `%APPDATA%\glintdiff\recent.json` (fallback `%USERPROFILE%\.config\glintdiff\recent.json`)
+pub fn recent_file_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir_path(), "recent.json")
+}
+
+/// Returns the platform-appropriate application settings path (`<config_dir>/settings.json`).
+pub fn settings_file_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir_path(), "settings.json")
+}
+
+priv fn normalize_repo_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed == "" { return "" }
+    let norm = std.path.normalize(trimmed)
+    let n = norm.len()
+    if n > 1 && (norm.byte(n - 1) == '/' || norm.byte(n - 1) == '\\') {
+        if !(n == 3 && norm.byte(1) == ':') {
+            let v: view str = norm[0..n - 1]
+            return v.to_owned()
+        }
+    }
+    norm
+}
+
+priv fn parse_recent_json(bytes: [u8]) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    let cur = std.json.Cursor.new(bytes)
+    let arr: std.json.Cursor = match cur.kind()? {
+        .Object => {
+            match cur.get_field("repositories")? {
+                .Some(ac) => ac
+                .None => {
+                    match cur.get_field("recent")? {
+                        .Some(ac2) => ac2
+                        .None => return out
+                    }
+                }
+            }
+        }
+        .Array => cur
+        _ => return out
+    }
+
+    while arr.next_elem()? is .Some(item) {
+        if out.len() >= glintdiff.model.MAX_RECENT_REPOSITORIES { break }
+        if !(item.kind()? is .Object) { continue }
+        let p_opt = item.get_field("path")?
+        let .Some(pc) = p_opt else { continue }
+        let raw_path = pc.as_str()?
+        let norm = normalize_repo_path(raw_path)
+        if norm == "" || seen.contains(norm) { continue }
+
+        let opened_at = match item.get_field("opened_at")? {
+            .Some(oc) => oc.as_str() ?? ""
+            .None => ""
+        }
+        let _ = seen.insert(norm.clone())
+        out.push((move norm, move opened_at))
+    }
+    out
+}
+
+priv fn write_recent_file(file_path: str, entries: [(str, str)]) needs { std.sys.Fs } {
+    let parent = std.path.parent(file_path) ?? ""
+    if parent != "" {
+        let _ = (try std.sys.Fs.make_dir_all(parent)).ok()
+    }
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("repositories")
+    w.begin_array()
+    for e in entries {
+        w.begin_object()
+        w.field_str("path", e.0)
+        w.field_str("opened_at", e.1)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+
+    let compact = std.json.Writer.finish(move w)
+    let pretty = std.json.format_pretty(compact) ?? compact
+    let _ = (try std.sys.Fs.write_atomic(file_path, pretty)).ok()
+}
+
+/// Loads recent `(path, opened_at)` entries from `$HOME/.config/glintdiff/recent.json`,
+/// deduplicated and capped at `MAX_RECENT_REPOSITORIES` (12).
+pub fn load_recent_paths() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let file_path = recent_file_path()
+    if !(std.sys.Fs.exists(file_path) ?? false) {
+        return []
+    }
+    let bytes = std.sys.Fs.read(file_path) ?? []
+    if bytes.len() == 0 { return [] }
+    parse_recent_json(bytes) ?? []
+}
+
+/// Records `path` as the most recently opened repository, deduplicating and capping at 12 entries.
+pub fn record_recent_repo(path: str, now_iso: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let norm = normalize_repo_path(path)
+    let existing = load_recent_paths()
+    if norm == "" { return existing }
+
+    let updated: Vec<(str, str)> = Vec.with_capacity(glintdiff.model.MAX_RECENT_REPOSITORIES)
+    updated.push((norm.clone(), now_iso.clone()))
+    for e in existing {
+        if updated.len() >= glintdiff.model.MAX_RECENT_REPOSITORIES { break }
+        if e.0 != norm {
+            updated.push((e.0.clone(), e.1.clone()))
+        }
+    }
+
+    let file_path = recent_file_path()
+    write_recent_file(file_path, updated)
+    updated
+}
+
+/// Removes `path` from the recent repositories list and persists the updated list.
+pub fn remove_recent_repo(path: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let norm = normalize_repo_path(path)
+    let existing = load_recent_paths()
+    let updated: Vec<(str, str)> = []
+    for e in existing {
+        if e.0 != norm && e.0 != path {
+            updated.push((e.0.clone(), e.1.clone()))
+        }
+    }
+
+    let file_path = recent_file_path()
+    write_recent_file(file_path, updated)
+    updated
+}
+
+/// Clears all persisted recent repository entries.
+pub fn clear_recent_repos() needs { std.sys.Env, std.sys.Fs } {
+    let file_path = recent_file_path()
+    if std.sys.Fs.exists(file_path) ?? false {
+        let _ = (try std.sys.Fs.remove(file_path)).ok()
+    }
+}
+
+// =============================================================================
+// Application Settings Persistence (`<config_dir>/settings.json`)
+// =============================================================================
+
+priv fn theme_mode_key(m: glintdiff.model.ThemeMode) -> str {
+    match m {
+        .Dark => "dark"
+        .CrystalDark => "crystal_dark"
+        .Midnight => "midnight"
+        .Light => "light"
+        .CrystalLight => "crystal_light"
+        .Paper => "paper"
+        .GlintDark => "glint_dark"
+        .GlintLight => "glint_light"
+        .Black => "black"
+        .HighContrastDark => "high_contrast_dark"
+        .HighContrastLight => "high_contrast_light"
+        .ColorblindDark => "colorblind_dark"
+        .ColorblindLight => "colorblind_light"
+        .CatppuccinMocha => "catppuccin_mocha"
+        .CatppuccinLatte => "catppuccin_latte"
+        .TokyoNight => "tokyo_night"
+        .Nord => "nord"
+        .GruvboxDark => "gruvbox_dark"
+        .Dracula => "dracula"
+        .SolarizedDark => "solarized_dark"
+        .SolarizedLight => "solarized_light"
+    }
+}
+
+priv fn theme_mode_from_key(s: str) -> glintdiff.model.ThemeMode {
+    let k = s.trim()
+    if k == "crystal_dark" || k == "CrystalDark" { return .CrystalDark }
+    if k == "midnight" || k == "Midnight" { return .Midnight }
+    if k == "light" || k == "Light" { return .Light }
+    if k == "crystal_light" || k == "CrystalLight" { return .CrystalLight }
+    if k == "paper" || k == "Paper" { return .Paper }
+    if k == "glint_dark" { return .GlintDark }
+    if k == "glint_light" { return .GlintLight }
+    if k == "black" { return .Black }
+    if k == "high_contrast_dark" { return .HighContrastDark }
+    if k == "high_contrast_light" { return .HighContrastLight }
+    if k == "colorblind_dark" { return .ColorblindDark }
+    if k == "colorblind_light" { return .ColorblindLight }
+    if k == "catppuccin_mocha" { return .CatppuccinMocha }
+    if k == "catppuccin_latte" { return .CatppuccinLatte }
+    if k == "tokyo_night" { return .TokyoNight }
+    if k == "nord" { return .Nord }
+    if k == "gruvbox_dark" { return .GruvboxDark }
+    if k == "dracula" { return .Dracula }
+    if k == "solarized_dark" { return .SolarizedDark }
+    if k == "solarized_light" { return .SolarizedLight }
+    .Dark
+}
+
+priv fn accent_key(a: glintdiff.model.AccentPreset) -> str {
+    match a {
+        .Indigo => "indigo"
+        .Blue => "blue"
+        .Emerald => "emerald"
+        .Crimson => "crimson"
+        .Amber => "amber"
+        .Cyan => "cyan"
+        .Rose => "rose"
+        .Violet => "violet"
+    }
+}
+
+priv fn accent_from_key(s: str) -> glintdiff.model.AccentPreset {
+    let k = s.trim()
+    if k == "blue" || k == "Blue" { return .Blue }
+    if k == "emerald" || k == "Emerald" { return .Emerald }
+    if k == "crimson" || k == "Crimson" { return .Crimson }
+    if k == "amber" || k == "Amber" { return .Amber }
+    if k == "cyan" || k == "Cyan" { return .Cyan }
+    if k == "rose" || k == "Rose" { return .Rose }
+    if k == "violet" || k == "Violet" { return .Violet }
+    .Indigo
+}
+
+priv fn anim_mode_key(m: glintdiff.model.AnimationMode) -> str {
+    match m {
+        .Auto => "auto"
+        .On => "on"
+        .Off => "off"
+    }
+}
+
+priv fn anim_mode_from_key(s: str) -> glintdiff.model.AnimationMode {
+    let k = s.trim()
+    if k == "on" || k == "On" { return .On }
+    if k == "off" || k == "Off" { return .Off }
+    .Auto
+}
+
+priv fn label_icon_key(ic: glintdiff.model.LabelIcon) -> str {
+    match ic {
+        .Stop => "stop"
+        .Pencil => "pencil"
+        .Question => "question"
+        .Dot => "dot"
+        .Comment => "comment"
+        .Star => "star"
+        .Lightbulb => "lightbulb"
+        .Note => "note"
+        .Check => "check"
+        .Bookmark => "bookmark"
+        .Flag => "flag"
+        .Neutral => "neutral"
+    }
+}
+
+priv fn label_icon_from_key(s: str) -> glintdiff.model.LabelIcon {
+    let k = s.trim()
+    if k == "stop" { return .Stop }
+    if k == "pencil" { return .Pencil }
+    if k == "question" { return .Question }
+    if k == "dot" { return .Dot }
+    if k == "star" { return .Star }
+    if k == "lightbulb" { return .Lightbulb }
+    if k == "note" { return .Note }
+    if k == "check" { return .Check }
+    if k == "bookmark" { return .Bookmark }
+    if k == "flag" { return .Flag }
+    if k == "neutral" { return .Neutral }
+    .Comment
+}
+
+priv fn update_check_key(m: glintdiff.model.UpdateCheckMode) -> str {
+    match m {
+        .Manual => "manual"
+        .Auto => "auto"
+    }
+}
+
+priv fn update_check_from_key(s: str) -> glintdiff.model.UpdateCheckMode {
+    let k = s.trim()
+    if k == "auto" || k == "Auto" { return .Auto }
+    .Manual
+}
+
+priv fn update_channel_from_key(s: str) -> glintdiff.model.UpdateChannel {
+    let k = s.trim()
+    if k == "prerelease" || k == "Prerelease" { return .Prerelease }
+    .Stable
+}
+
+priv fn parse_settings_json(
+    bytes: [u8],
+) -> Option<(glintdiff.model.AppSettings, glintdiff.model.ThemeMode, glintdiff.model.AccentPreset)> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) {
+        return .None
+    }
+
+    let settings = glintdiff.model.AppSettings {}
+    let theme_mode: glintdiff.model.ThemeMode = theme_mode_from_key(cur.str_or("theme_mode", "dark")?)
+    let accent: glintdiff.model.AccentPreset = accent_from_key(cur.str_or("accent", "indigo")?)
+
+    settings.remember_recent = cur.bool_or("remember_recent", settings.remember_recent)?
+    settings.open_side_panel_default = cur.bool_or("open_side_panel_default", settings.open_side_panel_default)?
+
+    let ctx = cur.u64_or("context_lines", settings.context_lines)?
+    settings.context_lines = if ctx > 20u64 { 20u64 } else { ctx }
+
+    settings.ignore_whitespace = cur.bool_or("ignore_whitespace", settings.ignore_whitespace)?
+    settings.overview_rail = cur.bool_or("overview_rail", settings.overview_rail)?
+
+    let raw_font = cur.f64_or("code_font_size", 12.0f64)?
+    if std.f64.is_finite(raw_font) {
+        let clamped = std.f64.clamp(raw_font, 9.0f64, 22.0f64)
+        settings.code_font_size = clamped.to_f32()
+    }
+
+    settings.editor_command = cur.str_or("editor_command", settings.editor_command)?
+
+    // Animations block
+    if cur.get_field("animations")? is .Some(ac) {
+        if ac.kind()? is .Object {
+            settings.animations.mode = anim_mode_from_key(ac.str_or("mode", "auto")?)
+            let raw_speed = ac.f64_or("speed_scale", 1.0f64)?
+            if std.f64.is_finite(raw_speed) {
+                settings.animations.speed_scale = std.f64.clamp(raw_speed, 0.25f64, 3.0f64).to_f32()
+            }
+            settings.animations.panel_transitions = ac.bool_or("panel_transitions", settings.animations.panel_transitions)?
+            settings.animations.modal_transitions = ac.bool_or("modal_transitions", settings.animations.modal_transitions)?
+            settings.animations.smooth_scroll = ac.bool_or("smooth_scroll", settings.animations.smooth_scroll)?
+            settings.animations.landing_highlight = ac.bool_or("landing_highlight", settings.animations.landing_highlight)?
+        }
+    }
+
+    // Custom comment labels
+    if cur.get_field("custom_labels")? is .Some(lc_val) {
+        let lc = lc_val
+        if lc.kind()? is .Array {
+            let labels: Vec<glintdiff.model.CommentLabelDef> = []
+            while lc.next_elem()? is .Some(item) {
+                if !(item.kind()? is .Object) { continue }
+                let name = item.str_or("name", "")?.trim()
+                if name == "" { continue }
+                let raw_display = item.str_or("display", "")?.trim()
+                let display = if raw_display != "" { raw_display } else { name.clone() }
+                let blocks = match item.opt_bool("blocks_default")? {
+                    .Some(b) => b
+                    .None => item.bool_or("default_blocking", false)?
+                }
+                let icon_str = match item.opt_str("icon")? {
+                    .Some(s) => s
+                    .None => item.str_or("color_key", "comment")?
+                }
+                labels.push(glintdiff.model.CommentLabelDef {
+                    name,
+                    display,
+                    blocks_default: blocks,
+                    icon: label_icon_from_key(icon_str),
+                    is_system: false,
+                })
+            }
+            settings.custom_labels = labels
+        }
+    }
+
+    // Review Queue config
+    if cur.get_field("review_queue")? is .Some(qc) {
+        if qc.kind()? is .Object {
+            settings.review_queue.enabled = qc.bool_or("enabled", settings.review_queue.enabled)?
+            let mins = qc.u64_or("refresh_after_minutes", settings.review_queue.refresh_after_minutes)?
+            settings.review_queue.refresh_after_minutes = if mins < 1u64 { 1u64 } else if mins > 1440u64 { 1440u64 } else { mins }
+            settings.review_queue.home_suggestions = qc.bool_or("home_suggestions", settings.review_queue.home_suggestions)?
+            settings.review_queue.home_view = qc.str_or("home_view", settings.review_queue.home_view)?
+            settings.review_queue.home_filter = qc.str_or("home_filter", settings.review_queue.home_filter)?
+            if qc.get_field("views")? is .Some(vc_val) {
+                let vc = vc_val
+                if vc.kind()? is .Array {
+                    let views: Vec<glintdiff.model.QueueView> = []
+                    while vc.next_elem()? is .Some(vitem) {
+                        if !(vitem.kind()? is .Object) { continue }
+                        let vname = vitem.str_or("name", "")?.trim()
+                        let vquery = vitem.str_or("query", "")?.trim()
+                        if vname == "" || vquery == "" { continue }
+                        views.push(glintdiff.model.QueueView { name: vname, query: vquery })
+                    }
+                    settings.review_queue.views = views
+                }
+            }
+        }
+    }
+
+    // Auto-updater config
+    if cur.get_field("updates")? is .Some(uc) {
+        if uc.kind()? is .Object {
+            settings.updates.check = update_check_from_key(uc.str_or("check", "manual")?)
+            settings.updates.channel = update_channel_from_key(uc.str_or("channel", "stable")?)
+        }
+    }
+
+    .Some((settings, theme_mode, accent))
+}
+
+/// Loads persisted application settings, theme mode, and accent preset from `<config_dir>/settings.json`.
+pub fn load_settings() -> Option<(glintdiff.model.AppSettings, glintdiff.model.ThemeMode, glintdiff.model.AccentPreset)> needs { std.sys.Env, std.sys.Fs } {
+    let file_path = settings_file_path()
+    if !(std.sys.Fs.exists(file_path) ?? false) {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(file_path) ?? []
+    if bytes.len() == 0u64 { return .None }
+    parse_settings_json(bytes) ?? .None
+}
+
+/// Persists application settings, theme mode, and accent preset atomically to `<config_dir>/settings.json`.
+pub fn save_settings(
+    settings: glintdiff.model.AppSettings,
+    theme_mode: glintdiff.model.ThemeMode,
+    accent: glintdiff.model.AccentPreset,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let file_path = settings_file_path()
+    let parent = std.path.parent(file_path) ?? ""
+    if parent != "" {
+        let _ = (try std.sys.Fs.make_dir_all(parent)).ok()
+    }
+
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_str("theme_mode", theme_mode_key(theme_mode))
+    w.field_str("accent", accent_key(accent))
+    w.field_bool("remember_recent", settings.remember_recent)
+    w.field_bool("open_side_panel_default", settings.open_side_panel_default)
+    w.field_u64("context_lines", settings.context_lines)
+    w.field_bool("ignore_whitespace", settings.ignore_whitespace)
+    w.field_bool("overview_rail", settings.overview_rail)
+    w.field_f32("code_font_size", settings.code_font_size)
+    w.field_str("editor_command", settings.editor_command)
+
+    w.key("animations")
+    w.begin_object()
+    w.field_str("mode", anim_mode_key(settings.animations.mode))
+    w.field_f32("speed_scale", settings.animations.speed_scale)
+    w.field_bool("panel_transitions", settings.animations.panel_transitions)
+    w.field_bool("modal_transitions", settings.animations.modal_transitions)
+    w.field_bool("smooth_scroll", settings.animations.smooth_scroll)
+    w.field_bool("landing_highlight", settings.animations.landing_highlight)
+    w.end_object()
+
+    w.key("custom_labels")
+    w.begin_array()
+    for lbl in settings.custom_labels {
+        w.begin_object()
+        w.field_str("name", lbl.name)
+        w.field_str("display", lbl.display)
+        w.field_bool("blocks_default", lbl.blocks_default)
+        w.field_str("icon", label_icon_key(lbl.icon))
+        w.field_bool("is_system", lbl.is_system)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("review_queue")
+    w.begin_object()
+    w.field_bool("enabled", settings.review_queue.enabled)
+    w.field_u64("refresh_after_minutes", settings.review_queue.refresh_after_minutes)
+    w.field_bool("home_suggestions", settings.review_queue.home_suggestions)
+    w.field_str("home_view", settings.review_queue.home_view)
+    w.field_str("home_filter", settings.review_queue.home_filter)
+    w.key("views")
+    w.begin_array()
+    for v in settings.review_queue.views {
+        w.begin_object()
+        w.field_str("name", v.name)
+        w.field_str("query", v.query)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+
+    w.key("updates")
+    w.begin_object()
+    w.field_str("check", update_check_key(settings.updates.check))
+    w.field_str("channel", settings.updates.channel.key())
+    w.end_object()
+
+    w.end_object()
+
+    let compact = std.json.Writer.finish(move w)
+    let pretty = std.json.format_pretty(compact) ?? compact
+    match try std.sys.Fs.write_atomic(file_path, pretty) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}

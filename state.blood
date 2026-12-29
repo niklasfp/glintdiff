@@ -1,0 +1,4823 @@
+namespace glintdiff.state
+
+// =============================================================================
+// Pure State Constructors & Derived Queries
+// =============================================================================
+
+/// Constructs the initial pure TEA application state.
+pub fn initial_state(start_path: str) -> glintdiff.model.AppState {
+    let trimmed = start_path.trim()
+    glintdiff.model.AppState {
+        repo_open: false,
+        show_start_page: trimmed == "",
+        repo_root: trimmed,
+        collapsed_buckets: [.GeneratedOrBinary],
+        always_show_scrollbars: !std.os.macos(),
+    }
+}
+
+/// Active side-panel tab for the current workspace view (`Review` vs `Repo`).
+pub fn active_side_tab(s: glintdiff.model.AppState) -> glintdiff.model.SideTab {
+    match s.workspace_view {
+        .Review => match s.review_side_tab {
+            .Comments | .AstSymbols | .PrAndIssues => s.review_side_tab
+            .FileInfo => .Comments
+        }
+        .Repo => match s.repo_side_tab {
+            .AstSymbols | .FileInfo => s.repo_side_tab
+            .Comments | .PrAndIssues => .AstSymbols
+        }
+    }
+}
+
+/// Returns `true` when the user has typed non-empty text in an open comment, publish review, or thread reply draft.
+pub fn has_unsaved_drafts(s: glintdiff.model.AppState) -> bool {
+    if (s.modal is .CommentComposer) && s.comment_draft.body.trim() != "" {
+        return true
+    }
+    if (s.modal is .PublishReview) && s.publish_draft.summary.trim() != "" {
+        return true
+    }
+    if (s.modal is .ThreadAction) && (s.thread_action_draft.kind is .Reply) && s.thread_action_draft.body.trim() != "" {
+        return true
+    }
+    false
+}
+
+/// Returns `(reviewed, total, stale, open_notes)` review progress counters.
+pub fn review_progress_counts(s: glintdiff.model.AppState) -> (u64, u64, u64, u64) {
+    let total = s.changed_files.len()
+    let reviewed: u64 = 0u64
+    let stale: u64 = 0u64
+    for st in s.changed_files {
+        if st.status is .Reviewed {
+            reviewed += 1u64
+        } else if st.status is .Stale {
+            stale += 1u64
+        }
+    }
+    let open_notes: u64 = 0u64
+    for c in s.comments {
+        if c.state is .Open {
+            open_notes += 1u64
+        }
+    }
+    (reviewed, total, stale, open_notes)
+}
+
+/// Applies `s.nav_filter` and sorts/groups `s.changed_files` according to `s.nav_view_mode`.
+pub fn filtered_changed_files(s: glintdiff.model.AppState) -> Vec<glintdiff.model.FileChangeStat> {
+    let out: Vec<glintdiff.model.FileChangeStat> = []
+    for st in s.changed_files {
+        let keep = match s.nav_filter {
+            .All => true
+            .UnreviewedOnly => !(st.status is .Reviewed)
+            .FlaggedOrStaleOnly => st.status.is_attention_needed()
+        }
+        if keep {
+            out.push(st.clone())
+        }
+    }
+    let mode = s.nav_view_mode
+    out.sort_by { a, b =>
+        match mode {
+            .TriageGroups => {
+                let ra = glintdiff.classify.effective_bucket(a).rank()
+                let rb = glintdiff.classify.effective_bucket(b).rank()
+                if ra < rb {
+                    .Less
+                } else if ra > rb {
+                    .Greater
+                } else {
+                    let sa = a.status.sort_rank()
+                    let sb = b.status.sort_rank()
+                    if sa < sb {
+                        .Less
+                    } else if sa > sb {
+                        .Greater
+                    } else {
+                        std.text.cmp(a.path, b.path)
+                    }
+                }
+            }
+            .DirectoryTree | .FlatPath => std.text.cmp(a.path, b.path)
+            .FlatChurn => {
+                let ca = a.additions + a.deletions
+                let cb = b.additions + b.deletions
+                if ca > cb {
+                    .Less
+                } else if ca < cb {
+                    .Greater
+                } else {
+                    std.text.cmp(a.path, b.path)
+                }
+            }
+            .FlatUnreviewed => {
+                let sa = a.status.sort_rank()
+                let sb = b.status.sort_rank()
+                if sa < sb {
+                    .Less
+                } else if sa > sb {
+                    .Greater
+                } else {
+                    let ca = a.additions + a.deletions
+                    let cb = b.additions + b.deletions
+                    if ca > cb {
+                        .Less
+                    } else if ca < cb {
+                        .Greater
+                    } else {
+                        std.text.cmp(a.path, b.path)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Filters `s.repo_files` by `repo_path_filter`, `repo_lang_filter`, and `repo_hide_generated`.
+pub fn filtered_repo_files(s: glintdiff.model.AppState) -> Vec<glintdiff.model.RepoFileEntry> {
+    let q = s.repo_path_filter.trim()
+    let has_q = q != ""
+    let q_bs: [u8] = q
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let out: Vec<glintdiff.model.RepoFileEntry> = []
+    for f in s.repo_files {
+        if s.repo_hide_generated && f.is_generated {
+            continue
+        }
+        if s.repo_lang_filter != "" && f.language != s.repo_lang_filter {
+            continue
+        }
+        if has_q {
+            let p_bs: [u8] = f.path
+            if matcher.score_only(q_bs, p_bs).is_none() {
+                continue
+            }
+        }
+        out.push(f.clone())
+    }
+    out
+}
+
+// =============================================================================
+// Hierarchical Directory Tree Builder (Single-Child Directory Compaction)
+// =============================================================================
+
+priv struct TreeInputFile {
+    path: str = ""
+    file_index: u64 = 0
+    has_changes: bool = false
+}
+
+priv struct TreeFileLeaf {
+    name: str = ""
+    path: str = ""
+    file_index: u64 = 0
+    has_changes: bool = false
+}
+
+priv struct TreeDirNode {
+    name: str = ""
+    full_path: str = ""
+    children: Vec<u64> = []
+    files: Vec<TreeFileLeaf> = []
+    total_files: u64 = 0
+    has_changes: bool = false
+}
+
+priv fn split_tree_segments(raw_path: str) -> Vec<str> {
+    let norm = raw_path.replace("\\", "/")
+    let parts = norm.split("/")
+    let out: Vec<str> = []
+    for p in parts {
+        if p != "" && p != "." {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn normalize_tree_path(raw_path: str) -> str {
+    let segs = split_tree_segments(raw_path)
+    if segs.len() == 0u64 { return "" }
+    std.text.join(segs, "/")
+}
+
+priv fn finalize_tree_node(mut nodes: Vec<TreeDirNode>, idx: u64) -> (u64, bool) {
+    let child_ids = nodes[idx].children.clone()
+    let total: u64 = nodes[idx].files.len()
+    let changed = for leaf in nodes[idx].files {
+        if leaf.has_changes { break true }
+    } else { false }
+    for cid in child_ids {
+        let (c_total, c_changed) = finalize_tree_node(mut nodes, cid)
+        total += c_total
+        if c_changed {
+            changed = true
+        }
+    }
+    nodes[idx].total_files = total
+    nodes[idx].has_changes = changed
+
+    // Sort direct files alphabetically by basename, then full path.
+    nodes[idx].files.sort_by { a, b =>
+        let c = std.text.cmp(a.name, b.name)
+        if c is .Equal {
+            std.text.cmp(a.path, b.path)
+        } else {
+            c
+        }
+    }
+
+    // Sort child directories alphabetically by name.
+    if nodes[idx].children.len() > 1u64 {
+        let pairs: Vec<(str, u64)> = Vec.with_capacity(nodes[idx].children.len())
+        for cid in nodes[idx].children {
+            pairs.push((nodes[cid].name.clone(), cid))
+        }
+        pairs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        let sorted_ids: Vec<u64> = Vec.with_capacity(pairs.len())
+        for pair in pairs {
+            sorted_ids.push(pair.1)
+        }
+        nodes[idx].children = sorted_ids
+    }
+
+    (total, changed)
+}
+
+priv fn emit_tree_children(
+    nodes: [TreeDirNode],
+    idx: u64,
+    depth: u64,
+    collapsed: Set<str>,
+    mut out: Vec<glintdiff.model.FileTreeRow>,
+) {
+    // Directories come before files at each level.
+    for cid in nodes[idx].children {
+        let cur = cid
+        let label = nodes[cur].name.clone()
+        // Single-child directory compaction: fold empty single-subdir chains into "a/b/c".
+        while nodes[cur].files.len() == 0u64 && nodes[cur].children.len() == 1u64 {
+            let next_id = nodes[cur].children[0u64]
+            label.push("/")
+            label.push(nodes[next_id].name)
+            cur = next_id
+        }
+        let dir_path = nodes[cur].full_path.clone()
+        out.push(glintdiff.model.FileTreeRow {
+            is_dir: true,
+            dir_path: dir_path.clone(),
+            label,
+            depth,
+            file_count: nodes[cur].total_files,
+            has_changes: nodes[cur].has_changes,
+            file_index: 0u64,
+            path: dir_path.clone(),
+        })
+        if !collapsed.contains(dir_path) {
+            emit_tree_children(nodes, cur, depth + 1u64, collapsed, mut out)
+        }
+    }
+
+    for leaf in nodes[idx].files {
+        out.push(glintdiff.model.FileTreeRow {
+            is_dir: false,
+            dir_path: "",
+            label: leaf.name.clone(),
+            depth,
+            file_count: 0u64,
+            has_changes: leaf.has_changes,
+            file_index: leaf.file_index,
+            path: leaf.path.clone(),
+        })
+    }
+}
+
+priv fn build_tree_rows(items: [TreeInputFile], collapsed_dirs: [str]) -> Vec<glintdiff.model.FileTreeRow> {
+    let nodes: Vec<TreeDirNode> = [TreeDirNode {}]
+    for item in items {
+        let segs = split_tree_segments(item.path)
+        if segs.len() == 0u64 { continue }
+        let dir_count = segs.len() - 1u64
+        let cur: u64 = 0u64
+        for si in 0u64..dir_count {
+            let seg = segs[si].clone()
+            let found_id: i64 = -1i64
+            for cid in nodes[cur].children {
+                if nodes[cid].name == seg {
+                    found_id = cid.to_i64()
+                    break
+                }
+            }
+            if found_id >= 0i64 {
+                cur = found_id.to_u64()
+            } else {
+                let parent_full = nodes[cur].full_path.clone()
+                let child_full = if parent_full == "" {
+                    seg.clone()
+                } else {
+                    "$parent_full/$seg"
+                }
+                let new_id = nodes.len()
+                nodes.push(TreeDirNode {
+                    name: seg,
+                    full_path: child_full,
+                })
+                nodes[cur].children.push(new_id)
+                cur = new_id
+            }
+        }
+        let base_name = segs[dir_count].clone()
+        nodes[cur].files.push(TreeFileLeaf {
+            name: base_name,
+            path: item.path.clone(),
+            file_index: item.file_index,
+            has_changes: item.has_changes,
+        })
+    }
+
+    let _ = finalize_tree_node(mut nodes, 0u64)
+
+    let collapsed: Set<str> = Set.new()
+    for d in collapsed_dirs {
+        let norm = normalize_tree_path(d)
+        if norm != "" {
+            let _ = collapsed.insert(norm)
+        }
+        if d != "" {
+            let _ = collapsed.insert(d.clone())
+        }
+    }
+
+    let out: Vec<glintdiff.model.FileTreeRow> = []
+    emit_tree_children(nodes.view_of(), 0u64, 0u64, collapsed, mut out)
+    out
+}
+
+/// Builds a hierarchical, compacted directory tree for changed review files.
+pub fn build_file_tree(
+    files: [glintdiff.model.FileChangeStat],
+    collapsed_dirs: [str],
+) -> Vec<glintdiff.model.FileTreeRow> {
+    let inputs: Vec<TreeInputFile> = Vec.with_capacity(files.len())
+    for i in 0u64..files.len() {
+        inputs.push(TreeInputFile {
+            path: files[i].path.clone(),
+            file_index: i,
+            has_changes: true,
+        })
+    }
+    build_tree_rows(inputs.view_of(), collapsed_dirs)
+}
+
+/// Builds a hierarchical, compacted directory tree for full-repository files with change markers.
+pub fn build_repo_file_tree(
+    files: [glintdiff.model.RepoFileEntry],
+    changed_files: [glintdiff.model.FileChangeStat],
+    collapsed_dirs: [str],
+) -> Vec<glintdiff.model.FileTreeRow> {
+    let changed_set: Set<str> = Set.new()
+    for cf in changed_files {
+        if cf.path != "" {
+            let _ = changed_set.insert(cf.path.clone())
+            let norm = normalize_tree_path(cf.path)
+            if norm != "" {
+                let _ = changed_set.insert(norm)
+            }
+        }
+    }
+    let inputs: Vec<TreeInputFile> = Vec.with_capacity(files.len())
+    for i in 0u64..files.len() {
+        let norm = normalize_tree_path(files[i].path)
+        let has_chg = files[i].is_changed
+            || changed_set.contains(files[i].path)
+            || (norm != "" && changed_set.contains(norm))
+        inputs.push(TreeInputFile {
+            path: files[i].path.clone(),
+            file_index: i,
+            has_changes: has_chg,
+        })
+    }
+    build_tree_rows(inputs.view_of(), collapsed_dirs)
+}
+
+priv fn comment_state_rank(st: glintdiff.model.CommentState) -> u64 {
+    match st {
+        .Open => 0u64
+        .Addressed => 1u64
+        .Resolved => 2u64
+    }
+}
+
+/// Returns review comments visible for `path` (or all comments if `path == ""`), sorted by state then line.
+pub fn visible_comments_for_file(s: glintdiff.model.AppState, path: str) -> Vec<glintdiff.model.ReviewComment> {
+    let out: Vec<glintdiff.model.ReviewComment> = []
+    for c in s.comments {
+        let matches = if path == "" {
+            true
+        } else {
+            c.path == path || (c.anchor_kind is .Branch)
+        }
+        if matches {
+            out.push(c.clone())
+        }
+    }
+    out.sort_by { a, b =>
+        let ra = comment_state_rank(a.state)
+        let rb = comment_state_rank(b.state)
+        if ra < rb {
+            .Less
+        } else if ra > rb {
+            .Greater
+        } else if a.start_line < b.start_line {
+            .Less
+        } else if a.start_line > b.start_line {
+            .Greater
+        } else if a.id < b.id {
+            .Less
+        } else if a.id > b.id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+priv struct ScoredPaletteItem {
+    score: i64 = 0
+    category: str = ""
+    label: str = ""
+    hint: str = ""
+}
+
+priv fn build_palette_candidates(s: glintdiff.model.AppState) -> Vec<(str, str, str)> {
+    let items: Vec<(str, str, str)> = []
+
+    // Commands
+    items.push(("Command", "Toggle Review / Repo View", "\\"))
+    items.push(("Command", "Toggle Split / Unified Diff", "s"))
+    items.push(("Command", "Toggle Source / Diff View", "o"))
+    items.push(("Command", "Toggle Preview (Markdown / Image)", "M"))
+    items.push(("Command", "Toggle Ignore Whitespace (-w)", "w"))
+    items.push(("Command", "Toggle Expand All Context", "F"))
+    items.push(("Command", "Toggle Git Blame Gutter", "B"))
+    items.push(("Command", "Mark Current File Reviewed", "v"))
+    items.push(("Command", "Cycle File Review Status", "V"))
+    items.push(("Command", "New Line Comment", "c"))
+    let is_mac = std.os.macos()
+    items.push(("Command", "Search Repository", if is_mac { "⇧⌘F" } else { "Ctrl+Shift+F" }))
+    items.push(("Command", "Go to Definition", "gd"))
+    items.push(("Command", "Peek Definition", "K"))
+    items.push(("Command", "Find References", "gr"))
+    items.push(("Command", "Export Review (AI Prompt / Markdown / JSON)", "Export"))
+    items.push(("Command", "Open Theme & Accent Studio", "Studio"))
+    items.push(("Command", "Cycle Theme Mode", "T"))
+    items.push(("Command", "Cycle Accent Color", "A"))
+    items.push(("Command", "Open Pull Request…", "#"))
+    items.push(("Command", "Open Review Queue", "Q"))
+    items.push(("Command", "Next in Review Queue", "N"))
+    items.push(("Command", "Sync GitHub PR & Issues", "S"))
+    items.push(("Command", "Publish PR Review…", "P"))
+    items.push(("Command", "Switch Worktree", "gw"))
+    items.push(("Command", "Open Repository…", if is_mac { "⌘O" } else { "Ctrl+Shift+O" }))
+    items.push(("Command", "Reload Repository", "r"))
+    items.push(("Command", "Diff Mode: Branch + Working Tree", "1"))
+    items.push(("Command", "Diff Mode: Committed Only", "2"))
+    items.push(("Command", "Diff Mode: Uncommitted Only", "3"))
+    items.push(("Command", "Diff Mode: Since Last Review Pass", "4"))
+    items.push(("Command", "Open Settings", if is_mac { "⌘," } else { "Ctrl+," }))
+    items.push(("Command", "Check for Updates", ""))
+    if s.updates.status is .ReadyToRestart { .. } {
+        items.push(("Command", "Restart to Update", ""))
+    }
+    items.push(("Command", "About GlintDiff", ""))
+
+    // Changed files
+    let seen_files: Set<str> = Set.new()
+    for st in s.changed_files {
+        let _ = seen_files.insert(st.path.clone())
+        let badge = st.status.badge()
+        items.push(("File", st.path.clone(), "$badge +${st.additions} -${st.deletions}"))
+    }
+
+    // Current file AST symbols
+    for sym in s.symbols {
+        let chg = sym.change.badge()
+        let lbl = sym.kind.short_label()
+        items.push(("Symbol", sym.name.clone(), "$chg $lbl L${sym.start_line}"))
+    }
+
+    // Additional repo files (capped to keep palette snappy)
+    let extra: u64 = 0u64
+    for f in s.repo_files {
+        if extra >= 150u64 { break }
+        if !seen_files.contains(f.path) {
+            items.push(("File", f.path.clone(), f.language.clone()))
+            extra += 1u64
+        }
+    }
+
+    items
+}
+
+/// Returns Command Palette items `(category, label, hint)` filtered and ranked by `fuzzy.Matcher`.
+pub fn palette_items(s: glintdiff.model.AppState) -> Vec<(str, str, str)> {
+    let all = build_palette_candidates(s)
+    let q = s.palette_query.trim()
+    if q == "" {
+        let out: Vec<(str, str, str)> = []
+        let cap = if all.len() < 60u64 { all.len() } else { 60u64 }
+        for i in 0u64..cap {
+            out.push((all[i].0.clone(), all[i].1.clone(), all[i].2.clone()))
+        }
+        return out
+    }
+
+    let q_bs: [u8] = q
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let scored: Vec<ScoredPaletteItem> = []
+    for i in 0u64..all.len() {
+        let cat = all[i].0.clone()
+        let lbl = all[i].1.clone()
+        let hint = all[i].2.clone()
+        let hay = "$cat $lbl $hint"
+        let hay_bs: [u8] = hay
+        if matcher.score_only(q_bs, hay_bs) is .Some(sc) {
+            scored.push(ScoredPaletteItem {
+                score: sc,
+                category: cat,
+                label: lbl,
+                hint,
+            })
+        }
+    }
+    scored.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            std.text.cmp(a.label, b.label)
+        }
+    }
+
+    let out: Vec<(str, str, str)> = []
+    let cap = if scored.len() < 40u64 { scored.len() } else { 40u64 }
+    for i in 0u64..cap {
+        out.push((scored[i].category.clone(), scored[i].label.clone(), scored[i].hint.clone()))
+    }
+    out
+}
+
+// =============================================================================
+// Internal State Reducer Helpers (Clamping, Jump History, Overview, Cursors)
+// =============================================================================
+
+priv fn clamp_index(cur: u64, delta: i64, len: u64) -> u64 {
+    if len == 0u64 { return 0u64 }
+    let max_i = (len - 1u64).to_i64()
+    let next = cur.to_i64() + delta
+    if next < 0i64 {
+        0u64
+    } else if next > max_i {
+        max_i.to_u64()
+    } else {
+        next.to_u64()
+    }
+}
+
+priv fn clamp_u64_delta(cur: u64, delta: i64, lo: u64, hi: u64) -> u64 {
+    let next = cur.to_i64() + delta
+    if next < lo.to_i64() {
+        lo
+    } else if next > hi.to_i64() {
+        hi
+    } else {
+        next.to_u64()
+    }
+}
+
+priv fn total_diff_rows(d: glintdiff.model.FileDiff, layout: glintdiff.model.DiffLayout) -> u64 {
+    let total: u64 = 0u64
+    for h in d.hunks {
+        total += 1u64
+        match layout {
+            .Split => total += h.side_by_side.len()
+            .Unified => total += h.lines.len()
+        }
+    }
+    total
+}
+
+priv fn total_main_rows(s: glintdiff.model.AppState) -> u64 {
+    match s.main_mode {
+        .Diff => total_diff_rows(s.current_diff, s.diff_layout)
+        .Source => s.source_lines.len()
+        .Preview => s.md_preview.len()
+        .CommitInspector => s.selected_commit.files.len()
+    }
+}
+
+priv fn recompute_max_code_cols(mut s: glintdiff.model.AppState) {
+    let max_cols: u64 = 0u64
+    match s.main_mode {
+        .Source => {
+            for sl in s.source_lines {
+                if sl.content.len() > max_cols { max_cols = sl.content.len() }
+            }
+        }
+        .Diff => {
+            match s.diff_layout {
+                .Split => {
+                    for h in s.current_diff.hunks {
+                        for r in h.side_by_side {
+                            if r.has_left && r.left.content.len() > max_cols { max_cols = r.left.content.len() }
+                            if r.has_right && r.right.content.len() > max_cols { max_cols = r.right.content.len() }
+                        }
+                    }
+                }
+                .Unified => {
+                    for h in s.current_diff.hunks {
+                        for dl in h.lines {
+                            if dl.content.len() > max_cols { max_cols = dl.content.len() }
+                        }
+                    }
+                }
+            }
+        }
+        .Preview | .CommitInspector => {}
+    }
+    s.max_code_cols = max_cols
+}
+
+priv fn hunk_start_rows(d: glintdiff.model.FileDiff, layout: glintdiff.model.DiffLayout) -> Vec<(u64, u64)> {
+    // Returns Vec of (row_index, new_start_line)
+    let out: Vec<(u64, u64)> = []
+    let row: u64 = 0u64
+    for h in d.hunks {
+        out.push((row, h.new_start))
+        row += 1u64
+        match layout {
+            .Split => row += h.side_by_side.len()
+            .Unified => row += h.lines.len()
+        }
+    }
+    out
+}
+
+priv fn find_diff_row_for_line(
+    d: glintdiff.model.FileDiff,
+    layout: glintdiff.model.DiffLayout,
+    target_line: u64,
+    side: glintdiff.model.DiffSide,
+) -> (u64, bool) {
+    if target_line == 0u64 { return (0u64, false) }
+    let row: u64 = 0u64
+    let best_row: u64 = 0u64
+    let best_dist: u64 = std.u64.MAX
+    for h in d.hunks {
+        row += 1u64
+        match layout {
+            .Split => {
+                for r in h.side_by_side {
+                    // Exact match check strictly on the requested side first.
+                    let exact_ln = match side {
+                        .Old => if r.has_left { r.left.old_line } else { 0u64 }
+                        .New => if r.has_right { r.right.new_line } else { 0u64 }
+                    }
+                    if exact_ln == target_line {
+                        return (row, true)
+                    }
+                    let ln = match side {
+                        .Old => if r.has_left { r.left.old_line } else { 0u64 }
+                        .New => if r.has_right { r.right.new_line } else if r.has_left { r.left.old_line } else { 0u64 }
+                    }
+                    if ln > 0u64 {
+                        let dist = if ln >= target_line { ln - target_line } else { target_line - ln }
+                        if dist < best_dist {
+                            best_dist = dist
+                            best_row = row
+                        }
+                    }
+                    row += 1u64
+                }
+            }
+            .Unified => {
+                for l in h.lines {
+                    let exact_ln = match side {
+                        .Old => l.old_line
+                        .New => l.new_line
+                    }
+                    if exact_ln == target_line {
+                        return (row, true)
+                    }
+                    let ln = match side {
+                        .Old => l.old_line
+                        .New => if l.new_line > 0u64 { l.new_line } else { l.old_line }
+                    }
+                    if ln > 0u64 {
+                        let dist = if ln >= target_line { ln - target_line } else { target_line - ln }
+                        if dist < best_dist {
+                            best_dist = dist
+                            best_row = row
+                        }
+                    }
+                    row += 1u64
+                }
+            }
+        }
+    }
+    (best_row, false)
+}
+
+priv fn diff_row_text_for_side(
+    d: glintdiff.model.FileDiff,
+    layout: glintdiff.model.DiffLayout,
+    target_row: u64,
+    side: glintdiff.model.DiffSide,
+) -> Option<str> {
+    let row: u64 = 0u64
+    for h in d.hunks {
+        if row == target_row {
+            return .None
+        }
+        row += 1u64
+        match layout {
+            .Split => {
+                for r in h.side_by_side {
+                    if row == target_row {
+                        return match side {
+                            .Old => if r.has_left { .Some(r.left.content.clone()) } else { .None }
+                            .New => if r.has_right { .Some(r.right.content.clone()) } else { .None }
+                        }
+                    }
+                    row += 1u64
+                }
+            }
+            .Unified => {
+                for l in h.lines {
+                    if row == target_row {
+                        return match side {
+                            .Old => if !(l.kind is .Added) { .Some(l.content.clone()) } else { .None }
+                            .New => if !(l.kind is .Deleted) { .Some(l.content.clone()) } else { .None }
+                        }
+                    }
+                    row += 1u64
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn char_col_to_byte(s: str, target_col: u64) -> u64 {
+    let n = s.len()
+    let col: u64 = 0u64
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if (b & 0xC0u8) != 0x80u8 {
+            if col == target_col {
+                return i
+            }
+            col += 1u64
+        }
+    }
+    n
+}
+
+priv fn slice_chars_range(s: str, start_col: u64, end_col: u64, has_end: bool) -> str {
+    let b0 = char_col_to_byte(s, start_col)
+    let b1 = if has_end { char_col_to_byte(s, end_col) } else { s.len() }
+    if b0 >= b1 || b0 >= s.len() {
+        return ""
+    }
+    let v: view str = s[b0..b1]
+    v.to_owned()
+}
+
+priv fn line_number_at_diff_row(
+    d: glintdiff.model.FileDiff,
+    layout: glintdiff.model.DiffLayout,
+    target_row: u64,
+) -> (u64, glintdiff.model.DiffSide) {
+    let row: u64 = 0u64
+    for h in d.hunks {
+        if row == target_row {
+            let ln = if h.new_start > 0u64 { h.new_start } else { 1u64 }
+            return (ln, .New)
+        }
+        row += 1u64
+        match layout {
+            .Split => {
+                for r in h.side_by_side {
+                    if row == target_row {
+                        if r.has_right && r.right.new_line > 0u64 {
+                            return (r.right.new_line, .New)
+                        }
+                        if r.has_left && r.left.old_line > 0u64 {
+                            return (r.left.old_line, .Old)
+                        }
+                        return (1u64, .New)
+                    }
+                    row += 1u64
+                }
+            }
+            .Unified => {
+                for l in h.lines {
+                    if row == target_row {
+                        if l.new_line > 0u64 {
+                            return (l.new_line, .New)
+                        }
+                        if l.old_line > 0u64 {
+                            return (l.old_line, .Old)
+                        }
+                        return (1u64, .New)
+                    }
+                    row += 1u64
+                }
+            }
+        }
+    }
+    (1u64, .New)
+}
+
+priv fn current_line_text_at(s: glintdiff.model.AppState, line_no: u64) -> str {
+    if line_no > 0u64 && line_no <= s.source_lines.len() {
+        return s.source_lines[line_no - 1u64].content.clone()
+    }
+    for sl in s.source_lines {
+        if sl.line_no == line_no {
+            return sl.content.clone()
+        }
+    }
+    ""
+}
+
+priv fn push_jump_bounded(mut stack: Vec<glintdiff.model.JumpLocation>, move loc: glintdiff.model.JumpLocation) {
+    if loc.path == "" { return }
+    if stack.len() > 0u64 {
+        let last_i = stack.len() - 1u64
+        if stack[last_i].path == loc.path && stack[last_i].line == loc.line && stack[last_i].view == loc.view {
+            return
+        }
+    }
+    if stack.len() >= glintdiff.model.DEFAULT_JUMP_HISTORY_LIMIT {
+        let trimmed: Vec<glintdiff.model.JumpLocation> = Vec.with_capacity(glintdiff.model.DEFAULT_JUMP_HISTORY_LIMIT)
+        for i in 1u64..stack.len() {
+            trimmed.push(stack[i].clone())
+        }
+        stack = trimmed
+    }
+    stack.push(move loc)
+}
+
+priv fn push_current_jump_back(mut s: glintdiff.model.AppState) {
+    if s.selected_file_path == "" { return }
+    let loc = glintdiff.model.JumpLocation {
+        view: s.workspace_view,
+        path: s.selected_file_path.clone(),
+        line: if s.cursor_line == 0u64 { 1u64 } else { s.cursor_line },
+        side: s.cursor_side,
+    }
+    push_jump_bounded(mut s.jump_back, move loc)
+    s.jump_forward = []
+}
+
+priv fn rebuild_overview(mut s: glintdiff.model.AppState) {
+    if s.main_mode is .Source {
+        s.overview_marks = glintdiff.overview_rail.build_source_overview(
+            s.source_lines.view_of(),
+            s.find_matches.view_of(),
+        )
+    } else {
+        let file_comments = visible_comments_for_file(s, s.selected_file_path)
+        s.overview_marks = glintdiff.overview_rail.build_diff_overview(
+            s.current_diff,
+            s.diff_layout,
+            file_comments.view_of(),
+        )
+    }
+}
+
+priv fn recompute_in_file_find(mut s: glintdiff.model.AppState) {
+    if !s.find_open || s.find_query == "" {
+        s.find_matches = []
+        s.find_index = 0u64
+        rebuild_overview(mut s)
+        return
+    }
+    s.find_matches = glintdiff.search.search_in_file(
+        s.source_lines.view_of(),
+        s.find_query,
+        glintdiff.search.SearchOpts { is_regex: s.find_regex, case_sensitive: s.find_case },
+    )
+    if s.find_matches.len() == 0u64 {
+        s.find_index = 0u64
+    } else {
+        if s.find_index >= s.find_matches.len() {
+            s.find_index = 0u64
+        }
+        let target_line = s.find_matches[s.find_index].line
+        s.cursor_line = target_line
+        s.cursor_row = if target_line > 0u64 { target_line - 1u64 } else { 0u64 }
+        s.scroll_row = s.cursor_row
+        s.pending_scroll_to_row = s.cursor_row.to_i64()
+        s.pending_scroll_ensure = false
+    }
+    rebuild_overview(mut s)
+}
+
+priv fn jump_cursor_to_line(mut s: glintdiff.model.AppState, line: u64, side: glintdiff.model.DiffSide) {
+    let target = if line == 0u64 { 1u64 } else { line }
+    s.cursor_line = target
+    s.cursor_side = side
+    if s.main_mode is .Diff {
+        let (r, _) = find_diff_row_for_line(s.current_diff, s.diff_layout, target, side)
+        s.cursor_row = r
+        s.scroll_row = r
+        s.pending_scroll_to_row = r.to_i64()
+        s.pending_scroll_ensure = false
+    } else {
+        let max_r = if s.source_lines.len() > 0u64 { s.source_lines.len() - 1u64 } else { 0u64 }
+        let r = if target > 0u64 { target - 1u64 } else { 0u64 }
+        s.cursor_row = if r > max_r { max_r } else { r }
+        s.scroll_row = s.cursor_row
+        s.pending_scroll_to_row = s.cursor_row.to_i64()
+        s.pending_scroll_ensure = false
+    }
+}
+
+priv fn begin_op(mut s: glintdiff.model.AppState, label: str) {
+    s.in_flight_ops += 1u64
+    s.activity_label = label.clone()
+}
+
+priv fn finish_op(mut s: glintdiff.model.AppState) {
+    if s.in_flight_ops > 0u64 {
+        s.in_flight_ops -= 1u64
+    }
+    if s.in_flight_ops == 0u64 {
+        s.activity_label = ""
+    }
+}
+
+priv fn request_file_diff(mut s: glintdiff.model.AppState, path: str, label: str) -> glintdiff.model.AppEffect {
+    s.file_loading = true
+    begin_op(mut s, label)
+    .LoadFileDiff { path: path.clone() }
+}
+
+priv fn save_settings_effect(s: glintdiff.model.AppState) -> glintdiff.model.AppEffect {
+    .SaveSettings {
+        settings: s.settings.clone(),
+        theme_mode: s.theme_mode,
+        accent: s.accent,
+    }
+}
+
+priv fn refresh_extracted_issues(mut s: glintdiff.model.AppState) {
+    let commit_subjects: Vec<str> = []
+    for cm in s.commits {
+        commit_subjects.push(cm.subject.clone())
+    }
+    let extracted_issues = glintdiff.github_pr.extract_issues(
+        s.branch_name,
+        s.pull_request,
+        commit_subjects.view_of(),
+        s.pull_request.host,
+        s.pull_request.repo_path,
+    )
+    s.issues = glintdiff.github_pr.apply_issue_pin(extracted_issues.view_of(), s.issue_pin)
+}
+
+priv fn is_selected_file_changed(s: glintdiff.model.AppState) -> bool {
+    for cf in s.changed_files {
+        if cf.path == s.selected_file_path {
+            return true
+        }
+    }
+    s.current_diff.hunks.len() > 0u64
+}
+
+priv fn is_builtin_label_name(name: str) -> bool {
+    name == "blocker" || name == "change" || name == "question" || name == "nit" || name == "comment"
+}
+
+priv fn next_label_color(cur: str) -> str {
+    if cur == "danger" { return "warn" }
+    if cur == "warn" { return "info" }
+    if cur == "info" { return "muted" }
+    if cur == "muted" { return "accent" }
+    if cur == "accent" { return "add" }
+    "danger"
+}
+
+priv fn default_color_for_label(name: str) -> str {
+    if name == "blocker" { return "danger" }
+    if name == "change" { return "warn" }
+    if name == "question" { return "info" }
+    if name == "nit" { return "muted" }
+    "accent"
+}
+
+priv fn icon_for_label_color(color: str) -> glintdiff.model.LabelIcon {
+    if color == "danger" { return .Stop }
+    if color == "warn" { return .Pencil }
+    if color == "info" { return .Question }
+    if color == "muted" { return .Dot }
+    if color == "add" { return .Check }
+    .Comment
+}
+
+priv fn color_from_label_icon(icon: glintdiff.model.LabelIcon) -> str {
+    match icon {
+        .Stop | .Flag => "danger"
+        .Pencil | .Lightbulb => "warn"
+        .Question | .Bookmark => "info"
+        .Dot | .Note => "muted"
+        .Check => "add"
+        .Comment | .Star | .Neutral => "accent"
+    }
+}
+
+priv fn capitalize_label_display(name: str) -> str {
+    if name == "" { return "" }
+    let first = name.byte(0u64)
+    if first >= 'a' && first <= 'z' {
+        let out = std.bytes.Bytes.with_capacity(name.len())
+        out.push_byte(first - 32u8)
+        for i in 1u64..name.len() {
+            out.push_byte(name.byte(i))
+        }
+        return out.to_str() ?? name.clone()
+    }
+    name.clone()
+}
+
+priv fn clear_label_draft(mut s: glintdiff.model.AppState) {
+    s.label_draft_name = ""
+    s.label_draft_blocking = false
+    s.label_draft_color = "accent"
+    s.label_editing_name = ""
+    s.label_form_open = false
+    s.label_draft_error = ""
+}
+
+priv fn materialize_queue_views(mut s: glintdiff.model.AppState) {
+    if s.settings.review_queue.views.len() == 0u64 {
+        s.settings.review_queue.views = glintdiff.review_queue.builtin_views()
+    }
+}
+
+priv fn clear_view_draft(mut s: glintdiff.model.AppState) {
+    s.view_draft_name = ""
+    s.view_draft_query = ""
+    s.view_editing_idx = -1i64
+    s.view_form_open = false
+    s.view_draft_error = ""
+}
+
+priv fn toggle_query_term(query: str, term: str) -> str {
+    let t = term.trim()
+    if t == "" { return query.clone() }
+    let parts = query.trim().split(" ")
+    let kept: Vec<str> = []
+    let removed = false
+    for p in parts {
+        let pt = p.trim()
+        if pt == "" { continue }
+        if pt == t {
+            removed = true
+        } else {
+            kept.push(pt)
+        }
+    }
+    if !removed {
+        kept.push(t)
+    }
+    std.text.join(kept, " ")
+}
+
+priv fn queue_row_key(repo_path: str, number: u64) -> str {
+    "${repo_path}#${number}"
+}
+
+priv fn list_contains_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn remove_str_from_vec(mut xs: Vec<str>, target: str) {
+    let kept: Vec<str> = []
+    for x in xs {
+        if x != target {
+            kept.push(x.clone())
+        }
+    }
+    xs = kept
+}
+
+priv fn maybe_enqueue_row_enrich(
+    mut s: glintdiff.model.AppState,
+    row_idx: u64,
+) -> Vec<glintdiff.model.AppEffect> {
+    if row_idx >= s.review_queue.rows.len() { return [] }
+    let row = s.review_queue.rows[row_idx].clone()
+    if row.repo_path == "" || row.number == 0u64 { return [] }
+    let key = queue_row_key(row.repo_path, row.number)
+    if list_contains_str(s.review_queue.enriching_keys.view_of(), key) { return [] }
+    if list_contains_str(s.review_queue.enriched_keys.view_of(), key) { return [] }
+    if row.has_size && row.base_ref != "" && row.threads_known { return [] }
+    s.review_queue.enriching_keys.push(key)
+    [.EnrichQueueRow {
+        host: row.host.clone(),
+        repo_path: row.repo_path.clone(),
+        number: row.number,
+    }]
+}
+
+priv fn reset_repo_state(mut s: glintdiff.model.AppState) {
+    s.repo_open = false
+    s.repo_root = ""
+    s.repo_name = ""
+    s.git_common_dir = ""
+    s.branch_name = ""
+    s.base_ref = "main"
+    s.head_oid = ""
+    s.merge_base_oid = ""
+    s.session_id = 0i64
+    s.browsing_ref = ""
+    s.dirty_banner = ""
+    s.in_flight_ops = 0u64
+    s.activity_label = ""
+    s.diff_loading = false
+    s.file_loading = false
+    s.changed_files = []
+    s.selected_file_path = ""
+    s.nav_cursor = 0u64
+    s.repo_files = []
+    s.commits = []
+    s.commit_cursor = 0u64
+    s.selected_commit = glintdiff.model.CommitDetail {}
+    s.refs = []
+    s.ref_cursor = 0u64
+    s.worktrees = []
+    s.worktree_cursor = 0u64
+    s.current_diff = glintdiff.model.FileDiff {}
+    s.source_lines = []
+    s.blame_enabled = false
+    s.blame_lines = []
+    s.cursor_row = 0u64
+    s.cursor_line = 1u64
+    s.cursor_side = .New
+    s.landing_line = 0u64
+    s.landing_side = .New
+    s.scroll_row = 0u64
+    s.pending_scroll_to_row = -1i64
+    s.pending_jump_active = false
+    s.pending_jump_line = 0u64
+    s.pending_jump_side = .New
+    s.code_sel = glintdiff.model.CodeSelection {}
+    s.overview_marks = glintdiff.model.OverviewMarks {}
+    s.md_preview = []
+    s.md_images = []
+    s.loading_commit_oid = ""
+    s.commit_cache = []
+    s.image_preview = glintdiff.model.ImagePreviewData {}
+    s.comments = []
+    s.comment_cursor = 0u64
+    s.symbols = []
+    s.symbol_cursor = 0u64
+    s.file_dossier = glintdiff.model.FileDossier {}
+    s.jump_back = []
+    s.jump_forward = []
+    s.peek_matches = []
+    s.peek_cursor = 0u64
+    s.find_open = false
+    s.find_matches = []
+    s.pull_request = glintdiff.model.PullRequestInfo {}
+    s.issues = []
+    s.folded_threads = []
+    s.pr_input_text = ""
+    s.pr_error_text = ""
+    s.publish_draft = glintdiff.model.PublishReviewDraft {}
+    s.thread_action_draft = glintdiff.model.ThreadActionDraft {}
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn effective_snooze_host(host: str) -> str {
+    let t = host.trim()
+    if t == "" { "github.com" } else { t }
+}
+
+priv fn queue_visible_rows(s: glintdiff.model.AppState) -> Vec<glintdiff.review_queue.VisibleQueueRow> {
+    let views = glintdiff.review_queue.usable_views(s.settings.review_queue)
+    let view_query = if s.review_queue.active_view_idx < views.len() {
+        views[s.review_queue.active_view_idx].query.clone()
+    } else if views.len() > 0u64 {
+        views[0u64].query.clone()
+    } else {
+        "review-requested:@me"
+    }
+    glintdiff.review_queue.filter_and_sort_rows(
+        s.review_queue.rows.view_of(),
+        s.review_queue.snoozes.view_of(),
+        view_query,
+        s.review_queue.last_valid_filter,
+        s.review_queue.account_login,
+        0i64,
+    )
+}
+
+priv fn derived_from_review(st: glintdiff.model.ReviewStatus) -> glintdiff.model.DerivedStatus {
+    match st {
+        .Unreviewed => .Unreviewed
+        .Reviewed => .Reviewed
+        .Flagged => .Flagged
+        .Question => .Question
+    }
+}
+
+priv fn set_toast(mut s: glintdiff.model.AppState, level: glintdiff.model.ToastLevel, text: str) {
+    s.toast_level = level
+    s.toast_text = text.clone()
+}
+
+priv fn dispatch_palette_command(mut s: glintdiff.model.AppState, label: str) -> Vec<glintdiff.model.AppEffect> {
+    if label == "Toggle Review / Repo View" { return reduce(mut s, .ToggleWorkspaceView) }
+    if label == "Toggle Split / Unified Diff" { return reduce(mut s, .ToggleDiffLayout) }
+    if label == "Toggle Source / Diff View" { return reduce(mut s, .ToggleSourceDiff) }
+    if label == "Toggle Preview (Markdown / Image)" { return reduce(mut s, .TogglePreview) }
+    if label == "Toggle Ignore Whitespace (-w)" { return reduce(mut s, .ToggleIgnoreWhitespace) }
+    if label == "Toggle Expand All Context" { return reduce(mut s, .ToggleExpandAllContext) }
+    if label == "Toggle Git Blame Gutter" { return reduce(mut s, .ToggleBlame) }
+    if label == "Mark Current File Reviewed" { return reduce(mut s, .ToggleFileReviewed) }
+    if label == "Cycle File Review Status" { return reduce(mut s, .CycleFileStatus) }
+    if label == "New Line Comment" {
+        return reduce(mut s, .OpenCommentComposer { kind: .Line, line: s.cursor_line, side: s.cursor_side, hunk_hash: "" })
+    }
+    if label == "Search Repository" { return reduce(mut s, .OpenRepoSearch) }
+    if label == "Go to Definition" { return reduce(mut s, .GoToDefinition) }
+    if label == "Peek Definition" { return reduce(mut s, .PeekDefinition) }
+    if label == "Find References" { return reduce(mut s, .FindReferences) }
+    if label == "Export Review (AI Prompt / Markdown / JSON)" { return reduce(mut s, .OpenExportModal) }
+    if label == "Open Theme & Accent Studio" { return reduce(mut s, .OpenThemeStudio) }
+    if label == "Cycle Theme Mode" { return reduce(mut s, .CycleThemeMode) }
+    if label == "Cycle Accent Color" { return reduce(mut s, .CycleAccent) }
+    if label == "Open Pull Request…" { return reduce(mut s, .OpenPrModal) }
+    if label == "Open Review Queue" { return reduce(mut s, .ToggleReviewQueuePage) }
+    if label == "Next in Review Queue" { return reduce(mut s, .NextInReviewQueue) }
+    if label == "Sync GitHub PR & Issues" { return reduce(mut s, .SyncPullRequest) }
+    if label == "Publish PR Review…" { return reduce(mut s, .OpenPublishReviewModal) }
+    if label == "Switch Worktree" { return reduce(mut s, .OpenWorktreeSwitcher) }
+    if label == "Open Repository…" { return reduce(mut s, .PickRepoDialog) }
+    if label == "Reload Repository" { return reduce(mut s, .ReloadRepo) }
+    if label == "Diff Mode: Branch + Working Tree" { return reduce(mut s, .SetDiffTarget { target: .BranchAndWorkingTree }) }
+    if label == "Diff Mode: Committed Only" { return reduce(mut s, .SetDiffTarget { target: .CommittedOnly }) }
+    if label == "Diff Mode: Uncommitted Only" { return reduce(mut s, .SetDiffTarget { target: .UncommittedOnly }) }
+    if label == "Diff Mode: Since Last Review Pass" { return reduce(mut s, .SetDiffTarget { target: .SinceLastReview }) }
+    if label == "Open Settings" { return reduce(mut s, .OpenSettings) }
+    if label == "Check for Updates" { return reduce(mut s, .CheckForUpdates) }
+    if label == "Restart to Update" { return reduce(mut s, .RestartToUpdate) }
+    if label == "About GlintDiff" { return reduce(mut s, .OpenAbout) }
+    []
+}
+
+// =============================================================================
+// Pure TEA State Reducer (`reduce`)
+// =============================================================================
+
+/// Pure deterministic state transition function handling every `glintdiff.model.Msg`.
+pub fn reduce(mut s: glintdiff.model.AppState, move msg: glintdiff.model.Msg) -> Vec<glintdiff.model.AppEffect> {
+    match move msg {
+        // ---- Repository & Target Lifecycle ----
+        .OpenRepoPath { path } => {
+            if has_unsaved_drafts(s) {
+                s.pending_repo_switch = path
+                s.modal = .UnsavedConfirm
+                return []
+            }
+            s.show_start_page = false
+            s.modal = .None
+            s.browsing_ref = ""
+            s.status_message = "Opening $path..."
+            begin_op(mut s, "Opening repository…")
+            [.LoadRepo { path, target: s.diff_target.clone(), base_override: "" }]
+        }
+
+        .PickRepoDialog => [.OpenRepoFolderDialog]
+
+        .CloseRepo => {
+            if has_unsaved_drafts(s) {
+                s.pending_repo_switch = "__close__"
+                s.modal = .UnsavedConfirm
+                return []
+            }
+            reset_repo_state(mut s)
+            s.show_start_page = true
+            s.modal = .None
+            [.LoadRecentRepos]
+        }
+
+        .ToggleStartPage => {
+            s.show_start_page = !s.show_start_page
+            if s.show_start_page {
+                [.LoadRecentRepos]
+            } else {
+                []
+            }
+        }
+
+        .RemoveRecentRepo { path } => [.RemoveRecentRepo { path }]
+
+        .ClearRecentRepos => [.ClearRecentRepos]
+
+        .ReloadRepo => {
+            if !s.repo_open { return [] }
+            s.status_message = "Reloading repository..."
+            begin_op(mut s, "Reloading repository…")
+            [.LoadRepo { path: s.repo_root.clone(), target: s.diff_target.clone(), base_override: s.base_ref.clone() }]
+        }
+
+        .SetDiffTarget { target } => {
+            s.diff_target = target.clone()
+            s.browsing_ref = ""
+            s.workspace_view = .Review
+            s.main_mode = .Diff
+            s.code_sel.active = false
+            if !s.repo_open { return [] }
+            s.diff_loading = true
+            begin_op(mut s, "Switching diff view…")
+            [.ReloadDiffTarget { target }]
+        }
+
+        .ReturnToWorkingTree => {
+            s.browsing_ref = ""
+            s.diff_target = .BranchAndWorkingTree
+            s.workspace_view = .Review
+            s.main_mode = .Diff
+            s.code_sel.active = false
+            if !s.repo_open { return [] }
+            s.diff_loading = true
+            begin_op(mut s, "Switching diff view…")
+            [.ReloadDiffTarget { target: .BranchAndWorkingTree }]
+        }
+
+        .SwitchWorktree { path } => {
+            if has_unsaved_drafts(s) {
+                s.pending_repo_switch = path
+                s.modal = .UnsavedConfirm
+                return []
+            }
+            s.modal = .None
+            s.browsing_ref = ""
+            s.status_message = "Switching worktree..."
+            begin_op(mut s, "Switching worktree…")
+            [.LoadRepo { path, target: .BranchAndWorkingTree, base_override: "" }]
+        }
+
+        .CompareWorktree { branch, name } => {
+            s.modal = .None
+            let target = glintdiff.model.DiffTarget.Range {
+                base: s.branch_name.clone(),
+                head: branch,
+                name,
+            }
+            s.diff_target = target.clone()
+            s.browsing_ref = ""
+            s.workspace_view = .Review
+            s.main_mode = .Diff
+            s.code_sel.active = false
+            if !s.repo_open { return [] }
+            s.diff_loading = true
+            begin_op(mut s, "Switching diff view…")
+            [.ReloadDiffTarget { target }]
+        }
+
+        // ---- Loaded Data Responses ----
+        .RepoLoaded {
+            repo_root,
+            repo_name,
+            git_common_dir,
+            branch_name,
+            base_ref,
+            head_oid,
+            merge_base_oid,
+            session_id,
+            changed_files,
+            repo_files,
+            comments,
+            commits,
+            refs,
+            worktrees,
+        } => {
+            finish_op(mut s)
+            s.diff_loading = false
+            s.code_sel.active = false
+            s.repo_open = true
+            s.show_start_page = false
+            s.error_text = ""
+            s.repo_root = repo_root
+            s.repo_name = repo_name
+            s.git_common_dir = git_common_dir
+            s.branch_name = branch_name
+            s.base_ref = base_ref
+            s.head_oid = head_oid
+            s.merge_base_oid = merge_base_oid
+            s.session_id = session_id
+            s.changed_files = changed_files
+            s.repo_files = repo_files
+            s.comments = comments
+            s.commits = commits
+            s.refs = refs
+            s.worktrees = worktrees
+
+            // Keep previously selected file if still present, else choose first visible file
+            let keep_selected = false
+            if s.selected_file_path != "" {
+                for st in s.changed_files {
+                    if st.path == s.selected_file_path {
+                        keep_selected = true
+                        break
+                    }
+                }
+                if !keep_selected {
+                    for rf in s.repo_files {
+                        if rf.path == s.selected_file_path {
+                            keep_selected = true
+                            break
+                        }
+                    }
+                }
+            }
+
+            let visible_changed = filtered_changed_files(s)
+            if !keep_selected {
+                if visible_changed.len() > 0u64 {
+                    s.selected_file_path = visible_changed[0u64].path.clone()
+                } else if s.changed_files.len() > 0u64 {
+                    s.selected_file_path = s.changed_files[0u64].path.clone()
+                } else if s.repo_files.len() > 0u64 {
+                    s.selected_file_path = s.repo_files[0u64].path.clone()
+                } else {
+                    s.selected_file_path = ""
+                }
+            }
+
+            s.nav_cursor = 0u64
+            for i in 0u64..visible_changed.len() {
+                if visible_changed[i].path == s.selected_file_path {
+                    s.nav_cursor = i
+                    break
+                }
+            }
+            s.commit_cursor = clamp_index(s.commit_cursor, 0i64, s.commits.len())
+            s.ref_cursor = clamp_index(s.ref_cursor, 0i64, s.refs.len())
+            s.worktree_cursor = clamp_index(s.worktree_cursor, 0i64, s.worktrees.len())
+            s.status_message = "${s.repo_name} · ${s.branch_name} (${s.changed_files.len()} changed)"
+
+            // Automatically extract issue references from branch name & commits before GitHub sync
+            refresh_extracted_issues(mut s)
+
+            let effs: Vec<glintdiff.model.AppEffect> = []
+            if s.settings.remember_recent && s.repo_root != "" {
+                effs.push(.SaveRecentRepo { path: s.repo_root.clone() })
+            }
+            if s.selected_file_path != "" {
+                effs.push(request_file_diff(mut s, s.selected_file_path.clone(), "Loading ${s.selected_file_path}…"))
+            }
+            effs
+        }
+
+        .FileDiffLoaded { diff, source_lines, symbols, overview, dossier, md_preview, md_images, image_preview } => {
+            s.file_loading = false
+            finish_op(mut s)
+            s.code_sel.active = false
+            s.current_diff = diff
+            s.source_lines = source_lines
+            s.symbols = symbols
+            s.overview_marks = overview
+            s.file_dossier = dossier
+            s.md_preview = md_preview
+            s.md_images = md_images
+            s.image_preview = image_preview
+            s.blame_lines = []
+            s.main_h_scroll.y = 0.0
+            recompute_max_code_cols(mut s)
+
+            if s.pending_jump_active {
+                s.pending_jump_active = false
+                let target_line = s.pending_jump_line
+                let target_side = s.pending_jump_side
+                let (row, _) = find_diff_row_for_line(s.current_diff, s.diff_layout, target_line, target_side)
+                s.cursor_row = row
+                s.cursor_line = target_line
+                s.cursor_side = target_side
+                s.landing_line = target_line
+                s.landing_side = target_side
+                s.scroll_row = row
+                s.pending_scroll_to_row = row.to_i64()
+                s.pending_scroll_ensure = false
+                s.status_message = "Jumped to L${target_line}"
+            } else if s.landing_line > 0u64 {
+                let target_line = s.landing_line
+                let target_side = s.landing_side
+                s.landing_line = 0u64
+                jump_cursor_to_line(mut s, target_line, target_side)
+            } else {
+                s.cursor_row = 0u64
+                s.scroll_row = 0u64
+                s.cursor_line = 1u64
+                s.cursor_side = .New
+            }
+
+            if s.find_open && s.find_query != "" {
+                recompute_in_file_find(mut s)
+            }
+            s.symbol_cursor = clamp_index(s.symbol_cursor, 0i64, s.symbols.len())
+            let fc = visible_comments_for_file(s, s.selected_file_path)
+            s.comment_cursor = clamp_index(s.comment_cursor, 0i64, fc.len())
+
+            if s.blame_enabled && s.repo_open && s.selected_file_path != "" {
+                begin_op(mut s, "Loading git blame…")
+                [.LoadBlame { path: s.selected_file_path.clone(), rev: s.browsing_ref.clone() }]
+            } else {
+                []
+            }
+        }
+
+        .DiffTargetReloaded { target, changed_files, comments } => {
+            s.diff_target = target
+            s.diff_loading = false
+            finish_op(mut s)
+            s.code_sel.active = false
+            s.changed_files = changed_files
+            s.comments = comments
+
+            let keep_selected = false
+            if s.selected_file_path != "" {
+                for st in s.changed_files {
+                    if st.path == s.selected_file_path {
+                        keep_selected = true
+                        break
+                    }
+                }
+            }
+
+            let visible_changed = filtered_changed_files(s)
+            if !keep_selected {
+                if visible_changed.len() > 0u64 {
+                    s.selected_file_path = visible_changed[0u64].path.clone()
+                } else if s.changed_files.len() > 0u64 {
+                    s.selected_file_path = s.changed_files[0u64].path.clone()
+                } else {
+                    s.selected_file_path = ""
+                }
+            }
+
+            s.nav_cursor = 0u64
+            for i in 0u64..visible_changed.len() {
+                if visible_changed[i].path == s.selected_file_path {
+                    s.nav_cursor = i
+                    break
+                }
+            }
+            refresh_extracted_issues(mut s)
+            s.status_message = "${s.repo_name} · ${s.diff_target.short_label()} (${s.changed_files.len()} changed)"
+
+            if s.selected_file_path != "" {
+                [request_file_diff(mut s, s.selected_file_path.clone(), "Loading ${s.selected_file_path}…")]
+            } else {
+                s.current_diff = glintdiff.model.FileDiff {}
+                s.source_lines = []
+                s.symbols = []
+                s.overview_marks = glintdiff.model.OverviewMarks {}
+                s.md_preview = []
+                s.md_images = []
+                s.image_preview = glintdiff.model.ImagePreviewData {}
+                []
+            }
+        }
+
+        .FileDossierLoaded { path, dossier } => {
+            finish_op(mut s)
+            if path == s.selected_file_path {
+                s.file_dossier = dossier
+            }
+            []
+        }
+
+        .SettingsLoaded { settings, theme_mode, accent } => {
+            s.settings = settings
+            s.theme_mode = theme_mode
+            s.accent = accent
+            s.diff_opts.context_lines = s.settings.context_lines
+            s.diff_opts.ignore_whitespace = s.settings.ignore_whitespace
+            s.show_side = s.settings.open_side_panel_default
+            let views = glintdiff.review_queue.usable_views(s.settings.review_queue)
+            if views.len() == 0u64 || s.review_queue.active_view_idx >= views.len() {
+                s.review_queue.active_view_idx = 0u64
+            }
+            []
+        }
+
+        .BlameLoaded { lines } => {
+            finish_op(mut s)
+            s.blame_lines = lines
+            []
+        }
+
+        .CommitDetailLoaded { detail } => {
+            let loaded_oid = detail.summary.oid.clone()
+            let loaded_short = detail.summary.short_oid.clone()
+            // Upsert into bounded 64-entry LRU cache (most recent at back).
+            let next_cache: Vec<glintdiff.model.CommitDetail> = []
+            for ci in 0u64..s.commit_cache.len() {
+                if s.commit_cache[ci].summary.oid != loaded_oid {
+                    next_cache.push(s.commit_cache[ci].clone())
+                }
+            }
+            next_cache.push(detail.clone())
+            if next_cache.len() > 64u64 {
+                let drop_n = next_cache.len() - 64u64
+                let trimmed: Vec<glintdiff.model.CommitDetail> = []
+                for ci in drop_n..next_cache.len() {
+                    trimmed.push(next_cache[ci].clone())
+                }
+                s.commit_cache = move trimmed
+            } else {
+                s.commit_cache = move next_cache
+            }
+            let is_match = s.loading_commit_oid == ""
+                || s.loading_commit_oid == loaded_oid
+                || s.loading_commit_oid == loaded_short
+            if is_match {
+                s.selected_commit = detail
+                s.main_mode = .CommitInspector
+                s.status_message = "Commit ${s.selected_commit.summary.short_oid}"
+                if s.loading_commit_oid != "" {
+                    s.loading_commit_oid = ""
+                    finish_op(mut s)
+                }
+            }
+            []
+        }
+
+        .SearchResultsLoaded { results, status } => {
+            finish_op(mut s)
+            s.search_results = results
+            s.search_status = status
+            s.search_cursor = 0u64
+            []
+        }
+
+        .DefinitionsLoaded { matches, peek } => {
+            s.peek_matches = matches
+            s.peek_cursor = 0u64
+            if s.peek_matches.len() == 0u64 {
+                set_toast(mut s, .Info, "No definitions found")
+                return []
+            }
+            if !peek && s.peek_matches.len() == 1u64 {
+                let m = s.peek_matches[0u64].clone()
+                push_current_jump_back(mut s)
+                s.main_mode = .Source
+                if m.path != s.selected_file_path {
+                    s.selected_file_path = m.path.clone()
+                    s.landing_line = m.line
+                    s.landing_side = .New
+                    return [request_file_diff(mut s, m.path, "Loading ${s.selected_file_path}…")]
+                }
+                jump_cursor_to_line(mut s, m.line, .New)
+                return []
+            }
+            s.modal = .PeekDefinition
+            []
+        }
+
+        .CommentsUpdated { comments, changed_files } => {
+            s.comments = comments
+            s.changed_files = changed_files
+            let fc = visible_comments_for_file(s, s.selected_file_path)
+            s.comment_cursor = clamp_index(s.comment_cursor, 0i64, fc.len())
+            rebuild_overview(mut s)
+            []
+        }
+
+        .ExportRendered { text } => {
+            s.export_preview = text
+            []
+        }
+
+        .RecentReposLoaded { repos } => {
+            s.recent_repos = repos
+            s.start_cursor = clamp_index(s.start_cursor, 0i64, s.recent_repos.len())
+            []
+        }
+
+        .OpFailed { message } => {
+            s.diff_loading = false
+            s.file_loading = false
+            s.loading_commit_oid = ""
+            finish_op(mut s)
+            s.error_text = message.clone()
+            set_toast(mut s, .Error, message)
+            []
+        }
+
+        // ---- Workspace View & Layout ----
+        .SetWorkspaceView { view } => {
+            s.workspace_view = view
+            if view is .Review && (s.main_mode is .CommitInspector) {
+                s.main_mode = .Diff
+            }
+            rebuild_overview(mut s)
+            []
+        }
+
+        .ToggleWorkspaceView => {
+            s.workspace_view = if s.workspace_view is .Review { .Repo } else { .Review }
+            if s.workspace_view is .Review && (s.main_mode is .CommitInspector) {
+                s.main_mode = .Diff
+            }
+            rebuild_overview(mut s)
+            []
+        }
+
+        .SetMainMode { mode } => {
+            s.main_mode = mode
+            s.code_sel.active = false
+            if (mode is .Source) || (mode is .Diff) {
+                s.focus_pane = .Main
+                let total = total_main_rows(s)
+                if total > 0u64 && s.cursor_row >= total {
+                    s.cursor_row = total - 1u64
+                }
+                if mode is .Source {
+                    s.cursor_line = if s.cursor_row < s.source_lines.len() { s.source_lines[s.cursor_row].line_no } else { s.cursor_row + 1u64 }
+                    s.cursor_side = .New
+                } else {
+                    let (ln, side) = line_number_at_diff_row(s.current_diff, s.diff_layout, s.cursor_row)
+                    s.cursor_line = ln
+                    s.cursor_side = side
+                }
+            }
+            rebuild_overview(mut s)
+            s.main_h_scroll.y = 0.0
+            recompute_max_code_cols(mut s)
+            []
+        }
+
+        .ToggleSourceDiff => {
+            s.main_mode = if s.main_mode is .Source { .Diff } else { .Source }
+            s.code_sel.active = false
+            s.focus_pane = .Main
+            let total = total_main_rows(s)
+            if total > 0u64 && s.cursor_row >= total {
+                s.cursor_row = total - 1u64
+            }
+            if s.main_mode is .Source {
+                s.cursor_line = if s.cursor_row < s.source_lines.len() { s.source_lines[s.cursor_row].line_no } else { s.cursor_row + 1u64 }
+                s.cursor_side = .New
+            } else {
+                let (ln, side) = line_number_at_diff_row(s.current_diff, s.diff_layout, s.cursor_row)
+                s.cursor_line = ln
+                s.cursor_side = side
+            }
+            rebuild_overview(mut s)
+            s.main_h_scroll.y = 0.0
+            recompute_max_code_cols(mut s)
+            []
+        }
+
+        .TogglePreview => {
+            s.code_sel.active = false
+            if s.main_mode is .Preview {
+                s.main_mode = if s.workspace_view is .Review { .Diff } else { .Source }
+                rebuild_overview(mut s)
+                s.main_h_scroll.y = 0.0
+                recompute_max_code_cols(mut s)
+            } else if glintdiff.preview.is_markdown_path(s.selected_file_path) || glintdiff.preview.is_image_path(s.selected_file_path) {
+                s.main_mode = .Preview
+            } else {
+                set_toast(mut s, .Info, "Preview is available for Markdown and image files")
+            }
+            []
+        }
+
+        .ToggleDiffLayout => {
+            s.diff_layout = if s.diff_layout is .Split { .Unified } else { .Split }
+            s.code_sel.active = false
+            rebuild_overview(mut s)
+            s.main_h_scroll.y = 0.0
+            recompute_max_code_cols(mut s)
+            []
+        }
+
+        .ToggleIgnoreWhitespace => {
+            s.diff_opts.ignore_whitespace = !s.diff_opts.ignore_whitespace
+            s.settings.ignore_whitespace = s.diff_opts.ignore_whitespace
+            if s.repo_open && s.selected_file_path != "" {
+                [request_file_diff(mut s, s.selected_file_path.clone(), "Updating diff…")]
+            } else {
+                []
+            }
+        }
+
+        .ToggleExpandAllContext => {
+            s.diff_opts.expand_all_context = !s.diff_opts.expand_all_context
+            if s.repo_open && s.selected_file_path != "" {
+                [request_file_diff(mut s, s.selected_file_path.clone(), "Updating diff context…")]
+            } else {
+                []
+            }
+        }
+
+        .ExpandGap { gap_index } => {
+            let prev = s.diff_opts.expanded_gaps.lookup(gap_index) ?? 0u64
+            s.diff_opts.expanded_gaps.insert(gap_index, prev + 20u64)
+            if s.repo_open && s.selected_file_path != "" {
+                [request_file_diff(mut s, s.selected_file_path.clone(), "Expanding context…")]
+            } else {
+                []
+            }
+        }
+
+        .ToggleNavPane => {
+            s.show_nav = !s.show_nav
+            if !s.show_nav && (s.focus_pane is .Navigator) {
+                s.focus_pane = .Main
+            }
+            []
+        }
+
+        .ToggleSidePane => {
+            s.show_side = !s.show_side
+            if !s.show_side && (s.focus_pane is .SidePanel) {
+                s.focus_pane = .Main
+            }
+            []
+        }
+
+        .FocusNextPane => {
+            s.focus_pane = s.focus_pane.next(glintdiff.model.PaneVisibility { show_nav: s.show_nav, show_side: s.show_side })
+            []
+        }
+
+        .FocusPrevPane => {
+            s.focus_pane = s.focus_pane.prev(glintdiff.model.PaneVisibility { show_nav: s.show_nav, show_side: s.show_side })
+            []
+        }
+
+        .SetFocusPane { pane } => {
+            s.focus_pane = pane
+            []
+        }
+
+        .SetSideTab { tab } => {
+            s.show_side = true
+            s.focus_pane = .SidePanel
+            match s.workspace_view {
+                .Review => s.review_side_tab = tab
+                .Repo => s.repo_side_tab = tab
+            }
+            if (tab is .FileInfo) && s.selected_file_path != "" && s.file_dossier.path != s.selected_file_path {
+                begin_op(mut s, "Loading file info…")
+                return [.LoadFileDossier { path: s.selected_file_path.clone() }]
+            }
+            []
+        }
+
+        .CycleSideTab { forward } => {
+            s.show_side = true
+            s.focus_pane = .SidePanel
+            let cur = active_side_tab(s)
+            match s.workspace_view {
+                .Review => {
+                    s.review_side_tab = if forward {
+                        match cur {
+                            .Comments => .AstSymbols
+                            .AstSymbols => .PrAndIssues
+                            .PrAndIssues | .FileInfo => .Comments
+                        }
+                    } else {
+                        match cur {
+                            .Comments => .PrAndIssues
+                            .AstSymbols => .Comments
+                            .PrAndIssues | .FileInfo => .AstSymbols
+                        }
+                    }
+                }
+                .Repo => {
+                    s.repo_side_tab = match cur {
+                        .AstSymbols => .FileInfo
+                        .FileInfo | .Comments | .PrAndIssues => .AstSymbols
+                    }
+                }
+            }
+            if (active_side_tab(s) is .FileInfo) && s.selected_file_path != "" && s.file_dossier.path != s.selected_file_path {
+                begin_op(mut s, "Loading file info…")
+                return [.LoadFileDossier { path: s.selected_file_path.clone() }]
+            }
+            []
+        }
+
+        .NudgeNavWidth { delta } => {
+            s.nav_width_pct = clamp_u64_delta(s.nav_width_pct, delta, 14u64, 38u64)
+            []
+        }
+
+        .NudgeSideWidth { delta } => {
+            s.side_width_pct = clamp_u64_delta(s.side_width_pct, delta, 16u64, 42u64)
+            []
+        }
+
+        .StartNavSplitDrag => {
+            s.drag_anchor_w = s.nav_width_pt
+            []
+        }
+
+        .DragNavWidth { dx } => {
+            let next = s.drag_anchor_w + dx
+            s.nav_width_pt = if next < 180.0f32 {
+                180.0f32
+            } else if next > 560.0f32 {
+                560.0f32
+            } else {
+                next
+            }
+            []
+        }
+
+        .ResetNavWidth => {
+            s.nav_width_pt = 290.0f32
+            []
+        }
+
+        .StartSideSplitDrag => {
+            s.drag_anchor_w = s.side_width_pt
+            []
+        }
+
+        .DragSideWidth { dx } => {
+            let next = s.drag_anchor_w - dx
+            s.side_width_pt = if next < 220.0f32 {
+                220.0f32
+            } else if next > 560.0f32 {
+                560.0f32
+            } else {
+                next
+            }
+            []
+        }
+
+        .ResetSideWidth => {
+            s.side_width_pt = 310.0f32
+            []
+        }
+
+        .StartRqViewsSplitDrag => {
+            s.drag_anchor_w = s.rq_views_width_pt
+            []
+        }
+
+        .DragRqViewsWidth { dx } => {
+            let next = s.drag_anchor_w + dx
+            s.rq_views_width_pt = if next < 160.0f32 {
+                160.0f32
+            } else if next > 360.0f32 {
+                360.0f32
+            } else {
+                next
+            }
+            []
+        }
+
+        .ResetRqViewsWidth => {
+            s.rq_views_width_pt = 215.0f32
+            []
+        }
+
+        .StartRqDetailSplitDrag => {
+            s.drag_anchor_w = s.rq_detail_width_pt
+            []
+        }
+
+        .DragRqDetailWidth { dx } => {
+            let next = s.drag_anchor_w - dx
+            s.rq_detail_width_pt = if next < 260.0f32 {
+                260.0f32
+            } else if next > 620.0f32 {
+                620.0f32
+            } else {
+                next
+            }
+            []
+        }
+
+        .ResetRqDetailWidth => {
+            s.rq_detail_width_pt = 380.0f32
+            []
+        }
+
+        .ScrollPaneToRatio { pane, ratio } => {
+            let clamped = if ratio < 0.0f32 {
+                0.0f32
+            } else if ratio > 1.0f32 {
+                1.0f32
+            } else {
+                ratio
+            }
+            [.ScrollPaneRatio { pane, ratio: clamped }]
+        }
+
+        .WheelScrollPane { pane, dy, precise } => {
+            [.ScrollPaneBy { pane, dy, precise }]
+        }
+
+        .ScrollCodeHBy { dx } => {
+            let max_x = s.main_h_scroll.max_y.max(0.0)
+            s.main_h_scroll.y = (s.main_h_scroll.y + dx).clamp(0.0, max_x)
+            s.main_h_scroll.show_thumb = max_x > 1.0
+            []
+        }
+
+        .ScrollCodeHToRatio { ratio } => {
+            let max_x = s.main_h_scroll.max_y.max(0.0)
+            s.main_h_scroll.y = ratio.clamp(0.0, 1.0) * max_x
+            s.main_h_scroll.show_thumb = max_x > 1.0
+            []
+        }
+
+        .StartCodeSelection { row, col, side, extend } => {
+            s.focus_pane = .Main
+            let total = total_main_rows(s)
+            let clamped_row = clamp_index(row, 0i64, total)
+            s.cursor_row = clamped_row
+            s.cursor_side = side
+            if s.main_mode is .Source {
+                s.cursor_line = if clamped_row < s.source_lines.len() { s.source_lines[clamped_row].line_no } else { clamped_row + 1u64 }
+            } else if s.main_mode is .Diff {
+                let (ln, _) = line_number_at_diff_row(s.current_diff, s.diff_layout, clamped_row)
+                if ln > 0u64 { s.cursor_line = ln }
+            }
+            if extend && s.code_sel.active && s.code_sel.side == side {
+                s.code_sel.head_row = clamped_row
+                s.code_sel.head_col = col
+            } else {
+                s.code_sel = glintdiff.model.CodeSelection {
+                    active: true,
+                    side,
+                    anchor_row: clamped_row,
+                    anchor_col: col,
+                    head_row: clamped_row,
+                    head_col: col,
+                }
+            }
+            []
+        }
+
+        .UpdateCodeSelection { row, col } => {
+            if s.code_sel.active {
+                let total = total_main_rows(s)
+                let clamped_row = clamp_index(row, 0i64, total)
+                s.code_sel.head_row = clamped_row
+                s.code_sel.head_col = col
+                s.cursor_row = clamped_row
+                if s.main_mode is .Source {
+                    s.cursor_line = if clamped_row < s.source_lines.len() { s.source_lines[clamped_row].line_no } else { clamped_row + 1u64 }
+                } else if s.main_mode is .Diff {
+                    let (ln, _) = line_number_at_diff_row(s.current_diff, s.diff_layout, clamped_row)
+                    if ln > 0u64 { s.cursor_line = ln }
+                }
+            }
+            []
+        }
+
+        .ClearCodeSelection => {
+            s.code_sel.active = false
+            []
+        }
+
+        .CopyCodeSelection => {
+            if !s.code_sel.active {
+                let text = if s.main_mode is .Source {
+                    if s.cursor_row < s.source_lines.len() {
+                        s.source_lines[s.cursor_row].content.clone()
+                    } else {
+                        current_line_text_at(s, s.cursor_line)
+                    }
+                } else {
+                    match diff_row_text_for_side(s.current_diff, s.diff_layout, s.cursor_row, s.cursor_side) {
+                        .Some(t) => t
+                        .None => {
+                            let alt_side: glintdiff.model.DiffSide = if s.cursor_side is .New { .Old } else { .New }
+                            match diff_row_text_for_side(s.current_diff, s.diff_layout, s.cursor_row, alt_side) {
+                                .Some(t2) => t2
+                                .None => current_line_text_at(s, s.cursor_line)
+                            }
+                        }
+                    }
+                }
+                if total_main_rows(s) == 0u64 && text == "" { return [] }
+                let lbl = "Copied 1 line(s)"
+                set_toast(mut s, .Success, lbl)
+                return [.CopyText { text, label: lbl }]
+            }
+
+            let forward = s.code_sel.anchor_row < s.code_sel.head_row
+                || (s.code_sel.anchor_row == s.code_sel.head_row && s.code_sel.anchor_col <= s.code_sel.head_col)
+            let r0 = if forward { s.code_sel.anchor_row } else { s.code_sel.head_row }
+            let c0 = if forward { s.code_sel.anchor_col } else { s.code_sel.head_col }
+            let r1 = if forward { s.code_sel.head_row } else { s.code_sel.anchor_row }
+            let c1 = if forward { s.code_sel.head_col } else { s.code_sel.anchor_col }
+
+            let picked: Vec<str> = []
+            for r in r0..=r1 {
+                let maybe_line: Option<str> = if s.main_mode is .Source {
+                    if r < s.source_lines.len() {
+                        .Some(s.source_lines[r].content.clone())
+                    } else {
+                        .None
+                    }
+                } else {
+                    diff_row_text_for_side(s.current_diff, s.diff_layout, r, s.code_sel.side)
+                }
+                if maybe_line is .Some(line) {
+                    let piece = if r0 == r1 {
+                        if c1 > c0 {
+                            slice_chars_range(line, c0, c1, true)
+                        } else {
+                            line
+                        }
+                    } else if r == r0 {
+                        slice_chars_range(line, c0, 0u64, false)
+                    } else if r == r1 {
+                        slice_chars_range(line, 0u64, c1, true)
+                    } else {
+                        line
+                    }
+                    picked.push(piece)
+                }
+            }
+
+            if picked.len() == 0u64 { return [] }
+            let n = picked.len()
+            let text = std.text.join(picked, "\n")
+            let lbl = "Copied $n line(s)"
+            set_toast(mut s, .Success, lbl.clone())
+            [.CopyText { text, label: lbl }]
+        }
+
+        // ---- Theme & Accent ----
+        .SetThemeMode { mode } => {
+            s.theme_mode = mode
+            [save_settings_effect(s)]
+        }
+
+        .CycleThemeMode => {
+            s.theme_mode = s.theme_mode.next()
+            set_toast(mut s, .Info, "Theme: ${s.theme_mode.label()}")
+            [save_settings_effect(s)]
+        }
+
+        .SetAccent { accent } => {
+            s.accent = accent
+            [save_settings_effect(s)]
+        }
+
+        .CycleAccent => {
+            s.accent = s.accent.next()
+            set_toast(mut s, .Info, "Accent: ${s.accent.label()}")
+            [save_settings_effect(s)]
+        }
+
+        .OpenThemeStudio => {
+            s.modal = .ThemeStudio
+            []
+        }
+
+        // ---- Navigator Controls ----
+        .SetNavScope { scope } => {
+            if s.show_nav { s.focus_pane = .Navigator }
+            s.nav_scope = scope
+            s.nav_cursor = 0u64
+            []
+        }
+
+        .ToggleNavScope => {
+            if s.show_nav { s.focus_pane = .Navigator }
+            s.nav_scope = if s.nav_scope is .Changed { .AllFiles } else { .Changed }
+            s.nav_cursor = 0u64
+            []
+        }
+
+        .CycleNavViewMode => {
+            if s.show_nav { s.focus_pane = .Navigator }
+            s.nav_view_mode = s.nav_view_mode.next()
+            []
+        }
+
+        .SetNavFilter { filter } => {
+            if s.show_nav { s.focus_pane = .Navigator }
+            s.nav_filter = filter
+            s.nav_cursor = 0u64
+            []
+        }
+
+        .ToggleBucketCollapse { bucket } => {
+            if s.show_nav { s.focus_pane = .Navigator }
+            let next: Vec<glintdiff.model.TriageBucket> = []
+            let found = false
+            for b in s.collapsed_buckets {
+                if b == bucket {
+                    found = true
+                } else {
+                    next.push(b)
+                }
+            }
+            if !found {
+                next.push(bucket)
+            }
+            s.collapsed_buckets = next
+            []
+        }
+
+        .ToggleDirCollapse { dir } => {
+            if s.show_nav { s.focus_pane = .Navigator }
+            let next: Vec<str> = []
+            let found = false
+            for d in s.collapsed_dirs {
+                if d == dir {
+                    found = true
+                } else {
+                    next.push(d.clone())
+                }
+            }
+            if !found {
+                next.push(dir)
+            }
+            s.collapsed_dirs = next
+            []
+        }
+
+        .SelectFile { path } => {
+            if path == "" { return [] }
+            if s.show_nav { s.focus_pane = .Navigator }
+            if s.selected_file_path != "" && s.selected_file_path != path {
+                push_current_jump_back(mut s)
+            }
+            s.selected_file_path = path.clone()
+            s.code_sel.active = false
+            s.main_h_scroll.y = 0.0
+            let visible = filtered_changed_files(s)
+            for i in 0u64..visible.len() {
+                if visible[i].path == path {
+                    s.nav_cursor = i
+                    break
+                }
+            }
+            if s.main_mode is .CommitInspector {
+                s.main_mode = if s.workspace_view is .Review { .Diff } else { .Source }
+            }
+            if s.repo_open {
+                [request_file_diff(mut s, path, "Loading ${s.selected_file_path}…")]
+            } else {
+                []
+            }
+        }
+
+        .SetRepoNavTab { tab } => {
+            if s.show_nav { s.focus_pane = .Navigator }
+            s.repo_nav_tab = tab
+            []
+        }
+
+        .CycleRepoNavTab => {
+            if s.show_nav { s.focus_pane = .Navigator }
+            s.repo_nav_tab = s.repo_nav_tab.next()
+            []
+        }
+
+        .SetRepoPathFilter { query } => {
+            if s.show_nav { s.focus_pane = .Navigator }
+            s.repo_path_filter = query
+            s.nav_cursor = 0u64
+            []
+        }
+
+        .CycleRepoLangFilter => {
+            let seen: Set<str> = Set.new()
+            let langs: Vec<str> = []
+            for f in s.repo_files {
+                if f.language != "" && !seen.contains(f.language) {
+                    let _ = seen.insert(f.language.clone())
+                    langs.push(f.language.clone())
+                }
+            }
+            langs.sort_by { a, b => std.text.cmp(a, b) }
+            if langs.len() == 0u64 {
+                s.repo_lang_filter = ""
+                return []
+            }
+            if s.repo_lang_filter == "" {
+                s.repo_lang_filter = langs[0u64].clone()
+            } else {
+                let next_lang = ""
+                for i in 0u64..langs.len() {
+                    if langs[i] == s.repo_lang_filter {
+                        if i + 1u64 < langs.len() {
+                            next_lang = langs[i + 1u64].clone()
+                        }
+                        break
+                    }
+                }
+                s.repo_lang_filter = next_lang
+            }
+            s.nav_cursor = 0u64
+            []
+        }
+
+        .ToggleRepoHideGenerated => {
+            s.repo_hide_generated = !s.repo_hide_generated
+            s.nav_cursor = 0u64
+            []
+        }
+
+        .SetCommitFilter { query } => {
+            s.commit_filter = query
+            s.commit_cursor = 0u64
+            []
+        }
+
+        .ToggleCommitHideMerges => {
+            s.commit_hide_merges = !s.commit_hide_merges
+            s.commit_cursor = 0u64
+            []
+        }
+
+        .ToggleCommitAllBranches => {
+            s.commit_all_branches = !s.commit_all_branches
+            []
+        }
+
+        .OpenFileHistory { path } => {
+            s.commit_file_history_path = path
+            s.workspace_view = .Repo
+            s.repo_nav_tab = .Commits
+            s.commit_cursor = 0u64
+            []
+        }
+
+        .OpenCommitInspector { oid } => {
+            if !s.repo_open || oid == "" { return [] }
+            if s.show_nav { s.focus_pane = .Navigator }
+            s.md_images = []
+            s.workspace_view = .Repo
+            s.main_mode = .CommitInspector
+            // Serve instant 0ms hit from bounded commit LRU cache.
+            let found_ix: i64 = -1i64
+            for ci in 0u64..s.commit_cache.len() {
+                if s.commit_cache[ci].summary.oid == oid || s.commit_cache[ci].summary.short_oid == oid {
+                    found_ix = ci.to_i64()
+                    break
+                }
+            }
+            if found_ix >= 0i64 {
+                let hit = s.commit_cache[found_ix.to_u64()].clone()
+                s.selected_commit = hit
+                s.status_message = "Commit ${s.selected_commit.summary.short_oid}"
+                if s.loading_commit_oid != "" {
+                    s.loading_commit_oid = ""
+                    finish_op(mut s)
+                }
+                return []
+            }
+            if s.loading_commit_oid == oid {
+                return []
+            }
+            if s.loading_commit_oid == "" {
+                begin_op(mut s, "Loading commit…")
+            }
+            s.loading_commit_oid = oid.clone()
+            [.LoadCommitDetail { oid }]
+        }
+
+        .SetRefFilter { query } => {
+            s.ref_filter = query
+            s.ref_cursor = 0u64
+            []
+        }
+
+        .BrowseRef { rev, label } => {
+            if s.show_nav { s.focus_pane = .Navigator }
+            s.browsing_ref = rev
+            s.workspace_view = .Repo
+            s.main_mode = .Source
+            s.code_sel.active = false
+            s.status_message = "Browsing $label"
+            if s.repo_open && s.selected_file_path != "" {
+                [request_file_diff(mut s, s.selected_file_path.clone(), "Loading ${s.selected_file_path}…")]
+            } else {
+                []
+            }
+        }
+
+        .CompareRefWithBase { rev, label } => {
+            let target = glintdiff.model.DiffTarget.Range {
+                base: s.base_ref.clone(),
+                head: rev,
+                name: "${s.base_ref}...$label",
+            }
+            s.diff_target = target.clone()
+            s.browsing_ref = ""
+            s.workspace_view = .Review
+            s.main_mode = .Diff
+            s.code_sel.active = false
+            if !s.repo_open { return [] }
+            s.diff_loading = true
+            begin_op(mut s, "Switching diff view…")
+            [.ReloadDiffTarget { target }]
+        }
+
+        .ViewRefCommits { rev } => {
+            s.workspace_view = .Repo
+            s.repo_nav_tab = .Commits
+            s.commit_filter = rev
+            s.commit_cursor = 0u64
+            []
+        }
+
+        // ---- Movement & Diff/Source Interaction ----
+        .MoveCursor { delta } => {
+            if !(s.modal is .None) {
+                match s.modal {
+                    .CommandPalette => {
+                        let items = palette_items(s)
+                        s.palette_cursor = clamp_index(s.palette_cursor, delta, items.len())
+                    }
+                    .RepoSearch => {
+                        s.search_cursor = clamp_index(s.search_cursor, delta, s.search_results.len())
+                    }
+                    .PeekDefinition => {
+                        s.peek_cursor = clamp_index(s.peek_cursor, delta, s.peek_matches.len())
+                    }
+                    .WorktreeSwitcher => {
+                        s.worktree_cursor = clamp_index(s.worktree_cursor, delta, s.worktrees.len())
+                    }
+                    _ => {}
+                }
+                return []
+            }
+            if s.review_queue.open {
+                let vis = queue_visible_rows(s)
+                s.review_queue.selected_idx = clamp_index(s.review_queue.selected_idx, delta, vis.len())
+                return []
+            }
+            if s.show_start_page {
+                s.start_cursor = clamp_index(s.start_cursor, delta, s.recent_repos.len())
+                return []
+            }
+            match s.focus_pane {
+                .Navigator => {
+                    if s.workspace_view is .Review {
+                        if s.nav_scope is .Changed {
+                            let list = filtered_changed_files(s)
+                            if list.len() == 0u64 { return [] }
+                            s.nav_cursor = clamp_index(s.nav_cursor, delta, list.len())
+                            let p = list[s.nav_cursor].path.clone()
+                            if p != s.selected_file_path {
+                                s.selected_file_path = p.clone()
+                                s.code_sel.active = false
+                                if s.repo_open { return [request_file_diff(mut s, p, "Loading ${s.selected_file_path}…")] }
+                            }
+                        } else {
+                            let list = filtered_repo_files(s)
+                            if list.len() == 0u64 { return [] }
+                            s.nav_cursor = clamp_index(s.nav_cursor, delta, list.len())
+                            let p = list[s.nav_cursor].path.clone()
+                            if p != s.selected_file_path {
+                                s.selected_file_path = p.clone()
+                                s.code_sel.active = false
+                                if s.repo_open { return [request_file_diff(mut s, p, "Loading ${s.selected_file_path}…")] }
+                            }
+                        }
+                    } else {
+                        match s.repo_nav_tab {
+                            .Files => {
+                                let list = filtered_repo_files(s)
+                                if list.len() == 0u64 { return [] }
+                                s.nav_cursor = clamp_index(s.nav_cursor, delta, list.len())
+                                let p = list[s.nav_cursor].path.clone()
+                                if p != s.selected_file_path {
+                                    s.selected_file_path = p.clone()
+                                    s.code_sel.active = false
+                                    if s.repo_open { return [request_file_diff(mut s, p, "Loading ${s.selected_file_path}…")] }
+                                }
+                            }
+                            .Commits => {
+                                s.commit_cursor = clamp_index(s.commit_cursor, delta, s.commits.len())
+                            }
+                            .Branches => {
+                                s.ref_cursor = clamp_index(s.ref_cursor, delta, s.refs.len())
+                            }
+                        }
+                    }
+                    []
+                }
+                .Main => {
+                    let total = total_main_rows(s)
+                    if total == 0u64 { return [] }
+                    s.code_sel.active = false
+                    s.cursor_row = clamp_index(s.cursor_row, delta, total)
+                    if total <= 600u64 {
+                        s.scroll_row = s.cursor_row
+                    } else if s.cursor_row < s.scroll_row + 100u64 || s.cursor_row > s.scroll_row + 480u64 {
+                        s.scroll_row = s.cursor_row
+                    }
+                    if s.main_mode is .Diff {
+                        let (ln, side) = line_number_at_diff_row(s.current_diff, s.diff_layout, s.cursor_row)
+                        s.cursor_line = ln
+                        s.cursor_side = side
+                    } else if s.main_mode is .Source {
+                        s.cursor_line = if s.cursor_row < s.source_lines.len() { s.source_lines[s.cursor_row].line_no } else { s.cursor_row + 1u64 }
+                        s.cursor_side = .New
+                    }
+                    s.pending_scroll_to_row = s.cursor_row.to_i64()
+                    s.pending_scroll_ensure = true
+                    []
+                }
+                .SidePanel => {
+                    match active_side_tab(s) {
+                        .Comments => {
+                            let fc = visible_comments_for_file(s, s.selected_file_path)
+                            s.comment_cursor = clamp_index(s.comment_cursor, delta, fc.len())
+                        }
+                        .AstSymbols => {
+                            let idxs = glintdiff.ast.filter_symbols(s.symbols.view_of(), s.symbol_filter)
+                            s.symbol_cursor = clamp_index(s.symbol_cursor, delta, idxs.len())
+                        }
+                        .PrAndIssues | .FileInfo => {}
+                    }
+                    []
+                }
+            }
+        }
+
+        .PageMove { delta } => {
+            let scaled = if delta == 1i64 {
+                15i64
+            } else if delta == -1i64 {
+                -15i64
+            } else {
+                delta
+            }
+            reduce(mut s, .MoveCursor { delta: scaled })
+        }
+
+        .JumpTop => {
+            match s.focus_pane {
+                .Navigator => s.nav_cursor = 0u64
+                .Main => {
+                    s.cursor_row = 0u64
+                    s.scroll_row = 0u64
+                    s.cursor_line = 1u64
+                    s.pending_scroll_to_row = 0i64
+                    s.pending_scroll_ensure = false
+                }
+                .SidePanel => {
+                    match active_side_tab(s) {
+                        .Comments => s.comment_cursor = 0u64
+                        .AstSymbols => s.symbol_cursor = 0u64
+                        .PrAndIssues | .FileInfo => {}
+                    }
+                }
+            }
+            []
+        }
+
+        .JumpBottom => {
+            match s.focus_pane {
+                .Navigator => {
+                    let list = filtered_changed_files(s)
+                    if list.len() > 0u64 { s.nav_cursor = list.len() - 1u64 }
+                }
+                .Main => {
+                    let total = total_main_rows(s)
+                    if total > 0u64 {
+                        s.cursor_row = total - 1u64
+                        s.scroll_row = s.cursor_row
+                        s.pending_scroll_to_row = s.cursor_row.to_i64()
+                        s.pending_scroll_ensure = false
+                        if s.main_mode is .Diff {
+                            let (ln, side) = line_number_at_diff_row(s.current_diff, s.diff_layout, s.cursor_row)
+                            s.cursor_line = ln
+                            s.cursor_side = side
+                        } else if s.main_mode is .Source {
+                            s.cursor_line = s.cursor_row + 1u64
+                        }
+                    }
+                }
+                .SidePanel => {
+                    match active_side_tab(s) {
+                        .Comments => {
+                            let fc = visible_comments_for_file(s, s.selected_file_path)
+                            if fc.len() > 0u64 { s.comment_cursor = fc.len() - 1u64 }
+                        }
+                        .AstSymbols => {
+                            let idxs = glintdiff.ast.filter_symbols(s.symbols.view_of(), s.symbol_filter)
+                            if idxs.len() > 0u64 { s.symbol_cursor = idxs.len() - 1u64 }
+                        }
+                        .PrAndIssues | .FileInfo => {}
+                    }
+                }
+            }
+            []
+        }
+
+        .NextHunk => {
+            let starts = hunk_start_rows(s.current_diff, s.diff_layout)
+            if starts.len() == 0u64 { return [] }
+            for entry in starts {
+                let (r, ln) = entry
+                if r > s.cursor_row {
+                    s.cursor_row = r
+                    s.scroll_row = r
+                    s.cursor_line = if ln > 0u64 { ln } else { 1u64 }
+                    s.pending_scroll_to_row = r.to_i64()
+                    s.pending_scroll_ensure = false
+                    return []
+                }
+            }
+            let (first_r, first_ln) = starts[0u64]
+            s.cursor_row = first_r
+            s.scroll_row = first_r
+            s.cursor_line = if first_ln > 0u64 { first_ln } else { 1u64 }
+            s.pending_scroll_to_row = first_r.to_i64()
+            s.pending_scroll_ensure = false
+            []
+        }
+
+        .PrevHunk => {
+            let starts = hunk_start_rows(s.current_diff, s.diff_layout)
+            if starts.len() == 0u64 { return [] }
+            let idx = starts.len()
+            while idx > 0u64 {
+                idx -= 1u64
+                let (r, ln) = starts[idx]
+                if r < s.cursor_row {
+                    s.cursor_row = r
+                    s.scroll_row = r
+                    s.cursor_line = if ln > 0u64 { ln } else { 1u64 }
+                    s.pending_scroll_to_row = r.to_i64()
+                    s.pending_scroll_ensure = false
+                    return []
+                }
+            }
+            let (last_r, last_ln) = starts[starts.len() - 1u64]
+            s.cursor_row = last_r
+            s.scroll_row = last_r
+            s.cursor_line = if last_ln > 0u64 { last_ln } else { 1u64 }
+            s.pending_scroll_to_row = last_r.to_i64()
+            s.pending_scroll_ensure = false
+            []
+        }
+
+        .ClickDiffRow { row, line, side } => {
+            s.focus_pane = .Main
+            s.cursor_row = row
+            if line > 0u64 { s.cursor_line = line }
+            s.cursor_side = side
+            []
+        }
+
+        .JumpOverviewFraction { pct } => {
+            let clamped_pct = if pct > 100u64 { 100u64 } else { pct }
+            let total = total_main_rows(s)
+            if total == 0u64 { return [] }
+            let raw = (total * clamped_pct) / 100u64
+            let target = if raw >= total { total - 1u64 } else { raw }
+            s.cursor_row = target
+            s.scroll_row = target
+            s.pending_scroll_to_row = target.to_i64()
+            s.pending_scroll_ensure = false
+            if s.main_mode is .Diff {
+                let (ln, side) = line_number_at_diff_row(s.current_diff, s.diff_layout, target)
+                s.cursor_line = ln
+                s.cursor_side = side
+            } else if s.main_mode is .Source {
+                s.cursor_line = target + 1u64
+            }
+            []
+        }
+
+        .JumpToReviewFromSource { line } => {
+            push_current_jump_back(mut s)
+            s.workspace_view = .Review
+            s.main_mode = .Diff
+            jump_cursor_to_line(mut s, line, .New)
+            rebuild_overview(mut s)
+            []
+        }
+
+        .ToggleBlame => {
+            s.blame_enabled = !s.blame_enabled
+            if s.blame_enabled && s.repo_open && s.selected_file_path != "" {
+                if s.main_mode is .Diff {
+                    s.main_mode = .Source
+                    rebuild_overview(mut s)
+                }
+                begin_op(mut s, "Loading git blame…")
+                [.LoadBlame { path: s.selected_file_path.clone(), rev: s.browsing_ref.clone() }]
+            } else {
+                s.blame_lines = []
+                []
+            }
+        }
+
+        .PeelBlameParent => {
+            if !s.repo_open || s.blame_lines.len() == 0u64 { return [] }
+            for bl in s.blame_lines {
+                if bl.line_no == s.cursor_line && !bl.uncommitted && bl.commit_oid != "" {
+                    let target_path = if bl.orig_path != "" { bl.orig_path.clone() } else { s.selected_file_path.clone() }
+                    begin_op(mut s, "Loading parent blame…")
+                    return [.LoadBlame { path: target_path, rev: "${bl.commit_oid}^" }]
+                }
+            }
+            []
+        }
+
+        .GoToDefinition => {
+            if !s.repo_open || s.selected_file_path == "" { return [] }
+            let line_txt = current_line_text_at(s, s.cursor_line)
+            let ident = glintdiff.ast.identifier_at_line(line_txt)
+            if ident == "" {
+                set_toast(mut s, .Info, "No symbol under cursor")
+                return []
+            }
+            [.FindDefinitions { symbol: ident, path: s.selected_file_path.clone(), peek: false }]
+        }
+
+        .PeekDefinition => {
+            if !s.repo_open || s.selected_file_path == "" { return [] }
+            let line_txt = current_line_text_at(s, s.cursor_line)
+            let ident = glintdiff.ast.identifier_at_line(line_txt)
+            if ident == "" {
+                set_toast(mut s, .Info, "No symbol under cursor")
+                return []
+            }
+            [.FindDefinitions { symbol: ident, path: s.selected_file_path.clone(), peek: true }]
+        }
+
+        .FindReferences => {
+            if !s.repo_open { return [] }
+            let line_txt = current_line_text_at(s, s.cursor_line)
+            let ident = glintdiff.ast.identifier_at_line(line_txt)
+            if ident == "" {
+                set_toast(mut s, .Info, "No symbol under cursor")
+                return []
+            }
+            s.modal = .RepoSearch
+            s.search_is_refs = true
+            s.search_symbol = ident.clone()
+            s.search_query = ident.clone()
+            s.search_status = "Searching references to $ident..."
+            begin_op(mut s, "Searching references…")
+            [.RunRepoSearch { query: ident.clone(), is_regex: false, case_sensitive: true, is_refs: true, symbol: ident }]
+        }
+
+        .JumpBack => {
+            if s.jump_back.len() == 0u64 { return [] }
+            let last_idx = s.jump_back.len() - 1u64
+            let target = s.jump_back[last_idx].clone()
+            s.jump_back.truncate(last_idx)
+            if s.selected_file_path != "" {
+                let cur = glintdiff.model.JumpLocation {
+                    view: s.workspace_view,
+                    path: s.selected_file_path.clone(),
+                    line: if s.cursor_line == 0u64 { 1u64 } else { s.cursor_line },
+                    side: s.cursor_side,
+                }
+                push_jump_bounded(mut s.jump_forward, move cur)
+            }
+            s.workspace_view = target.view
+            if target.path != s.selected_file_path {
+                s.selected_file_path = target.path.clone()
+                s.landing_line = target.line
+                s.landing_side = target.side
+                s.cursor_side = target.side
+                if s.repo_open { return [request_file_diff(mut s, target.path, "Loading ${s.selected_file_path}…")] }
+            } else {
+                jump_cursor_to_line(mut s, target.line, target.side)
+            }
+            []
+        }
+
+        .JumpForward => {
+            if s.jump_forward.len() == 0u64 { return [] }
+            let last_idx = s.jump_forward.len() - 1u64
+            let target = s.jump_forward[last_idx].clone()
+            s.jump_forward.truncate(last_idx)
+            if s.selected_file_path != "" {
+                let cur = glintdiff.model.JumpLocation {
+                    view: s.workspace_view,
+                    path: s.selected_file_path.clone(),
+                    line: if s.cursor_line == 0u64 { 1u64 } else { s.cursor_line },
+                    side: s.cursor_side,
+                }
+                push_jump_bounded(mut s.jump_back, move cur)
+            }
+            s.workspace_view = target.view
+            if target.path != s.selected_file_path {
+                s.selected_file_path = target.path.clone()
+                s.landing_line = target.line
+                s.landing_side = target.side
+                s.cursor_side = target.side
+                if s.repo_open { return [request_file_diff(mut s, target.path, "Loading ${s.selected_file_path}…")] }
+            } else {
+                jump_cursor_to_line(mut s, target.line, target.side)
+            }
+            []
+        }
+
+        .OpenInEditor => {
+            if s.selected_file_path == "" { return [] }
+            [.OpenInEditor { path: s.selected_file_path.clone(), line: s.cursor_line }]
+        }
+
+        // ---- Review Marks & Comments ----
+        .ToggleFileReviewed => {
+            if !s.repo_open || s.selected_file_path == "" { return [] }
+            let target_path = s.selected_file_path.clone()
+            let cur_reviewed = false
+            for st in s.changed_files {
+                if st.path == target_path {
+                    cur_reviewed = st.status is .Reviewed
+                    break
+                }
+            }
+            let next_st: glintdiff.model.ReviewStatus = if cur_reviewed { .Unreviewed } else { .Reviewed }
+            let next_derived = derived_from_review(next_st)
+            for i in 0u64..s.changed_files.len() {
+                if s.changed_files[i].path == target_path {
+                    s.changed_files[i].status = next_derived
+                    if next_st is .Reviewed {
+                        s.changed_files[i].hunk_progress.reviewed_hunks = s.changed_files[i].hunk_progress.total_hunks
+                        s.changed_files[i].hunk_progress.stale_hunks = 0u64
+                        s.changed_files[i].hunk_progress.flagged_hunks = 0u64
+                        s.changed_files[i].hunk_progress.question_hunks = 0u64
+                    } else {
+                        s.changed_files[i].hunk_progress.reviewed_hunks = 0u64
+                    }
+                    break
+                }
+            }
+            if s.current_diff.path == target_path {
+                for h in mut s.current_diff.hunks {
+                    h.status = next_derived
+                }
+                rebuild_overview(mut s)
+            }
+            let msg_txt = if next_st is .Reviewed { "Marked $target_path reviewed" } else { "Marked $target_path unreviewed" }
+            set_toast(mut s, .Success, msg_txt)
+            [.MarkFile { path: target_path, status: next_st }]
+        }
+
+        .CycleFileStatus => {
+            if !s.repo_open || s.selected_file_path == "" { return [] }
+            let target_path = s.selected_file_path.clone()
+            let cur_status: glintdiff.model.DerivedStatus = .Unreviewed
+            for st in s.changed_files {
+                if st.path == target_path {
+                    cur_status = st.status
+                    break
+                }
+            }
+            let next_st: glintdiff.model.ReviewStatus = match cur_status {
+                .Unreviewed => .Reviewed
+                .Reviewed => .Flagged
+                .Flagged => .Question
+                .Question => .Unreviewed
+                .Stale => .Reviewed
+            }
+            let next_derived = derived_from_review(next_st)
+            for i in 0u64..s.changed_files.len() {
+                if s.changed_files[i].path == target_path {
+                    s.changed_files[i].status = next_derived
+                    break
+                }
+            }
+            if s.current_diff.path == target_path {
+                for h in mut s.current_diff.hunks {
+                    h.status = next_derived
+                }
+                rebuild_overview(mut s)
+            }
+            set_toast(mut s, .Info, "${target_path}: ${next_derived.label()}")
+            [.MarkFile { path: target_path, status: next_st }]
+        }
+
+        .ToggleHunkReviewed { hunk_index } => {
+            if !s.repo_open || hunk_index >= s.current_diff.hunks.len() { return [] }
+            let hash = s.current_diff.hunks[hunk_index].hunk_hash.clone()
+            let cur = s.current_diff.hunks[hunk_index].status
+            let next_st: glintdiff.model.ReviewStatus = if cur is .Reviewed { .Unreviewed } else { .Reviewed }
+            s.current_diff.hunks[hunk_index].status = derived_from_review(next_st)
+            rebuild_overview(mut s)
+            [.MarkHunk { path: s.current_diff.path.clone(), hunk_hash: hash, status: next_st }]
+        }
+
+        .FlagHunk { hunk_index } => {
+            if !s.repo_open || hunk_index >= s.current_diff.hunks.len() { return [] }
+            let hash = s.current_diff.hunks[hunk_index].hunk_hash.clone()
+            let cur = s.current_diff.hunks[hunk_index].status
+            let next_st: glintdiff.model.ReviewStatus = if cur is .Flagged { .Unreviewed } else { .Flagged }
+            s.current_diff.hunks[hunk_index].status = derived_from_review(next_st)
+            rebuild_overview(mut s)
+            [.MarkHunk { path: s.current_diff.path.clone(), hunk_hash: hash, status: next_st }]
+        }
+
+        .OpenCommentComposer { kind, line, side, hunk_hash } => {
+            let eff_line = if line > 0u64 { line } else { s.cursor_line }
+            let snippet = if kind is .Branch { "" } else { current_line_text_at(s, eff_line) }
+            let target_path = if kind is .Branch { "" } else { s.selected_file_path.clone() }
+            s.comment_draft = glintdiff.model.CommentDraft {
+                editing_id: 0i64,
+                path: target_path,
+                anchor_kind: kind,
+                side,
+                start_line: eff_line,
+                end_line: eff_line,
+                hunk_hash,
+                label: "comment",
+                blocking: false,
+                blocking_overridden: false,
+                body: "",
+                snippet,
+            }
+            s.modal = .CommentComposer
+            []
+        }
+
+        .EditComment { comment_id } => {
+            let found_idx: i64 = -1i64
+            for i in 0u64..s.comments.len() {
+                if s.comments[i].id == comment_id {
+                    found_idx = i.to_i64()
+                    break
+                }
+            }
+            if found_idx >= 0i64 {
+                let ci = found_idx.to_u64()
+                s.comment_draft = glintdiff.model.CommentDraft {
+                    editing_id: s.comments[ci].id,
+                    path: s.comments[ci].path.clone(),
+                    anchor_kind: s.comments[ci].anchor_kind,
+                    side: s.comments[ci].side,
+                    start_line: s.comments[ci].start_line,
+                    end_line: s.comments[ci].end_line,
+                    hunk_hash: s.comments[ci].hunk_hash.clone(),
+                    label: s.comments[ci].label.clone(),
+                    blocking: s.comments[ci].blocking,
+                    blocking_overridden: true,
+                    body: s.comments[ci].body.clone(),
+                    snippet: s.comments[ci].snippet.clone(),
+                }
+                s.modal = .CommentComposer
+            }
+            []
+        }
+
+        .CommentBodyChanged { body } => {
+            let parsed = glintdiff.store.parse_label_prefix(body, s.settings.custom_labels.view_of())
+            s.comment_draft.body = body
+            if parsed.matched {
+                s.comment_draft.label = parsed.label.clone()
+                if parsed.has_blocking_override {
+                    s.comment_draft.blocking = parsed.blocking
+                    s.comment_draft.blocking_overridden = true
+                } else if !s.comment_draft.blocking_overridden {
+                    s.comment_draft.blocking = glintdiff.store.default_blocking_for(
+                        parsed.label,
+                        s.settings.custom_labels.view_of(),
+                    )
+                }
+            }
+            []
+        }
+
+        .CommentSelectLabel { label } => {
+            s.comment_draft.label = label.clone()
+            if !s.comment_draft.blocking_overridden {
+                s.comment_draft.blocking = glintdiff.store.default_blocking_for(
+                    label,
+                    s.settings.custom_labels.view_of(),
+                )
+            }
+            []
+        }
+
+        .CommentCycleLabel => {
+            let labels = glintdiff.store.all_labels(s.settings.custom_labels.view_of())
+            if labels.len() == 0u64 { return [] }
+            let next_idx: u64 = 0u64
+            for i in 0u64..labels.len() {
+                if labels[i].name == s.comment_draft.label {
+                    next_idx = (i + 1u64) % labels.len()
+                    break
+                }
+            }
+            let picked = labels[next_idx].name.clone()
+            s.comment_draft.label = picked.clone()
+            if !s.comment_draft.blocking_overridden {
+                s.comment_draft.blocking = glintdiff.store.default_blocking_for(
+                    picked,
+                    s.settings.custom_labels.view_of(),
+                )
+            }
+            []
+        }
+
+        .CommentToggleBlocking => {
+            s.comment_draft.blocking = !s.comment_draft.blocking
+            s.comment_draft.blocking_overridden = true
+            []
+        }
+
+        .SubmitComment => {
+            let raw_body = s.comment_draft.body.trim()
+            if raw_body == "" {
+                set_toast(mut s, .Info, "Comment body cannot be empty")
+                return []
+            }
+            let draft = s.comment_draft.clone()
+            let parsed = glintdiff.store.parse_label_prefix(raw_body, s.settings.custom_labels.view_of())
+            if parsed.matched {
+                draft.label = parsed.label.clone()
+                if parsed.has_blocking_override {
+                    draft.blocking = parsed.blocking
+                } else if !draft.blocking_overridden {
+                    draft.blocking = glintdiff.store.default_blocking_for(
+                        parsed.label,
+                        s.settings.custom_labels.view_of(),
+                    )
+                }
+                let cleaned = parsed.rest.trim()
+                if cleaned != "" {
+                    draft.body = cleaned
+                } else {
+                    draft.body = raw_body
+                }
+            } else {
+                draft.body = raw_body
+            }
+            s.comment_draft = glintdiff.model.CommentDraft {}
+            s.modal = .None
+            set_toast(mut s, .Success, "Saved review note")
+            [.SaveComment { draft }]
+        }
+
+        .ResolveComment { comment_id } => {
+            for i in 0u64..s.comments.len() {
+                if s.comments[i].id == comment_id {
+                    s.comments[i].state = .Resolved
+                    break
+                }
+            }
+            [.SetCommentState { comment_id, state: .Resolved }]
+        }
+
+        .ReopenComment { comment_id } => {
+            for i in 0u64..s.comments.len() {
+                if s.comments[i].id == comment_id {
+                    s.comments[i].state = .Open
+                    break
+                }
+            }
+            [.SetCommentState { comment_id, state: .Open }]
+        }
+
+        .DeleteComment { comment_id } => {
+            let kept: Vec<glintdiff.model.ReviewComment> = []
+            for c in s.comments {
+                if c.id != comment_id {
+                    kept.push(c.clone())
+                }
+            }
+            s.comments = kept
+            let fc = visible_comments_for_file(s, s.selected_file_path)
+            s.comment_cursor = clamp_index(s.comment_cursor, 0i64, fc.len())
+            rebuild_overview(mut s)
+            [.DeleteComment { comment_id }]
+        }
+
+        .ToggleCommentFold { comment_id } => {
+            if s.show_side { s.focus_pane = .SidePanel }
+            let next_collapsed: i64 = -1i64
+            let found = for c in mut s.comments {
+                if c.id == comment_id {
+                    let was_folded = glintdiff.store.is_comment_folded(c)
+                    next_collapsed = if was_folded { 0i64 } else { 1i64 }
+                    c.collapsed = next_collapsed
+                    break true
+                }
+            } else {
+                false
+            }
+            if found {
+                [.SetCommentFold { comment_id, collapsed: next_collapsed }]
+            } else {
+                []
+            }
+        }
+
+        .JumpToComment { comment_id } => {
+            let found = false
+            let target_path = ""
+            let target_line: u64 = 0u64
+            let target_side: glintdiff.model.DiffSide = .New
+            for i in 0u64..s.comments.len() {
+                if s.comments[i].id == comment_id {
+                    found = true
+                    target_path = s.comments[i].path.clone()
+                    target_line = s.comments[i].start_line
+                    target_side = s.comments[i].side
+                    break
+                }
+            }
+            if found {
+                push_current_jump_back(mut s)
+                if target_path != "" && target_path != s.selected_file_path {
+                    s.selected_file_path = target_path.clone()
+                    s.landing_line = target_line
+                    s.landing_side = target_side
+                    s.cursor_side = target_side
+                    if s.repo_open { return [request_file_diff(mut s, target_path, "Loading ${s.selected_file_path}…")] }
+                } else if target_line > 0u64 {
+                    jump_cursor_to_line(mut s, target_line, target_side)
+                }
+            }
+            []
+        }
+
+        // ---- AST Symbols ----
+        .SetSymbolFilter { query } => {
+            if s.show_side { s.focus_pane = .SidePanel }
+            s.symbol_filter = query
+            s.symbol_cursor = 0u64
+            []
+        }
+
+        .JumpToSymbol { index } => {
+            if index >= s.symbols.len() { return [] }
+            let sym = s.symbols[index].clone()
+            let target_side: glintdiff.model.DiffSide = if sym.change is .Removed { .Old } else { sym.side }
+            let target_line = if sym.start_line > 0u64 { sym.start_line } else { 1u64 }
+            push_current_jump_back(mut s)
+            s.symbol_cursor = index
+            s.focus_pane = .Main
+            s.landing_line = target_line
+            s.landing_side = target_side
+
+            if s.main_mode is .Source {
+                if (target_side is .Old) && is_selected_file_changed(s) {
+                    s.main_mode = .Diff
+                    rebuild_overview(mut s)
+                } else {
+                    let max_r = if s.source_lines.len() > 0u64 { s.source_lines.len() - 1u64 } else { 0u64 }
+                    let raw_r = if target_line > 0u64 { target_line - 1u64 } else { 0u64 }
+                    let row = if raw_r > max_r { max_r } else { raw_r }
+                    s.cursor_row = row
+                    s.cursor_line = target_line
+                    s.cursor_side = target_side
+                    s.scroll_row = row
+                    s.pending_scroll_to_row = row.to_i64()
+                    s.pending_scroll_ensure = false
+                    s.status_message = "Jumped to ${sym.name} (L${target_line})"
+                    return []
+                }
+            }
+
+            if s.main_mode is .Diff {
+                let (row, exact) = find_diff_row_for_line(s.current_diff, s.diff_layout, target_line, target_side)
+                if exact {
+                    s.cursor_row = row
+                    s.cursor_line = target_line
+                    s.cursor_side = target_side
+                    s.scroll_row = row
+                    s.pending_scroll_to_row = row.to_i64()
+                    s.pending_scroll_ensure = false
+                    s.status_message = "Jumped to ${sym.name} (L${target_line})"
+                    return []
+                }
+                if !s.diff_opts.expand_all_context && s.selected_file_path != "" {
+                    s.diff_opts.expand_all_context = true
+                    s.pending_jump_active = true
+                    s.pending_jump_line = target_line
+                    s.pending_jump_side = target_side
+                    s.status_message = "Expanding full context to jump to ${sym.name} (L${target_line})…"
+                    return [request_file_diff(mut s, s.selected_file_path.clone(), "Expanding context…")]
+                }
+                s.cursor_row = row
+                s.cursor_line = target_line
+                s.cursor_side = target_side
+                s.scroll_row = row
+                s.pending_scroll_to_row = row.to_i64()
+                s.pending_scroll_ensure = false
+                s.status_message = "Jumped to ${sym.name} (L${target_line})"
+                return []
+            }
+
+            let row = if target_line > 0u64 { target_line - 1u64 } else { 0u64 }
+            s.cursor_row = row
+            s.cursor_line = target_line
+            s.cursor_side = target_side
+            s.scroll_row = row
+            s.pending_scroll_to_row = row.to_i64()
+            s.pending_scroll_ensure = false
+            s.status_message = "Jumped to ${sym.name} (L${target_line})"
+            []
+        }
+
+        // ---- In-File Find ----
+        .OpenInFileFind => {
+            s.find_open = true
+            if s.main_mode is .Diff {
+                s.main_mode = .Source
+            }
+            recompute_in_file_find(mut s)
+            []
+        }
+
+        .CloseInFileFind => {
+            s.find_open = false
+            s.find_matches = []
+            s.find_index = 0u64
+            rebuild_overview(mut s)
+            []
+        }
+
+        .SetFindQuery { query } => {
+            s.find_query = query
+            s.find_index = 0u64
+            recompute_in_file_find(mut s)
+            []
+        }
+
+        .ToggleFindRegex => {
+            s.find_regex = !s.find_regex
+            s.find_index = 0u64
+            recompute_in_file_find(mut s)
+            []
+        }
+
+        .ToggleFindCase => {
+            s.find_case = !s.find_case
+            s.find_index = 0u64
+            recompute_in_file_find(mut s)
+            []
+        }
+
+        .NextFindMatch => {
+            let n = s.find_matches.len()
+            if n == 0u64 { return [] }
+            s.find_index = (s.find_index + 1u64) % n
+            let target_line = s.find_matches[s.find_index].line
+            jump_cursor_to_line(mut s, target_line, .New)
+            []
+        }
+
+        .PrevFindMatch => {
+            let n = s.find_matches.len()
+            if n == 0u64 { return [] }
+            s.find_index = if s.find_index == 0u64 { n - 1u64 } else { s.find_index - 1u64 }
+            let target_line = s.find_matches[s.find_index].line
+            jump_cursor_to_line(mut s, target_line, .New)
+            []
+        }
+
+        // ---- Image Preview Controls ----
+        .SetImageCompareMode { mode } => {
+            s.image_compare_mode = mode
+            []
+        }
+
+        .CycleImageCompareMode => {
+            s.image_compare_mode = s.image_compare_mode.next()
+            []
+        }
+
+        .NudgeImageSlider { delta } => {
+            if s.image_compare_mode is .OnionSkin {
+                s.image_onion_pct = clamp_u64_delta(s.image_onion_pct, delta, 0u64, 100u64)
+            } else {
+                s.image_swipe_pct = clamp_u64_delta(s.image_swipe_pct, delta, 0u64, 100u64)
+            }
+            []
+        }
+
+        .DragImageSwipe { pct } => {
+            s.image_swipe_pct = if pct > 100u64 { 100u64 } else { pct }
+            []
+        }
+
+        .DragImageOnion { pct } => {
+            s.image_onion_pct = if pct > 100u64 { 100u64 } else { pct }
+            []
+        }
+
+        .SetImageZoom { pct } => {
+            let clamped = if pct < 25u64 { 25u64 } else if pct > 400u64 { 400u64 } else { pct }
+            s.image_zoom_pct = clamped
+            []
+        }
+
+        // ---- Modals: Palette, Search, Export, Settings, Worktrees, About, Unsaved ----
+        .OpenCommandPalette => {
+            s.modal = .CommandPalette
+            s.palette_query = ""
+            s.palette_cursor = 0u64
+            []
+        }
+
+        .PaletteQueryChanged { query } => {
+            s.palette_query = query
+            s.palette_cursor = 0u64
+            []
+        }
+
+        .PaletteMove { delta } => {
+            let items = palette_items(s)
+            s.palette_cursor = clamp_index(s.palette_cursor, delta, items.len())
+            []
+        }
+
+        .PaletteAccept => {
+            let items = palette_items(s)
+            s.modal = .None
+            if items.len() == 0u64 { return [] }
+            let idx = if s.palette_cursor >= items.len() { items.len() - 1u64 } else { s.palette_cursor }
+            let cat_owned = items[idx].0.clone()
+            let lbl_owned = items[idx].1.clone()
+            if cat_owned == "File" {
+                return reduce(mut s, .SelectFile { path: lbl_owned })
+            }
+            if cat_owned == "Symbol" {
+                for i in 0u64..s.symbols.len() {
+                    if s.symbols[i].name == lbl_owned {
+                        return reduce(mut s, .JumpToSymbol { index: i })
+                    }
+                }
+                return []
+            }
+            if cat_owned == "Command" {
+                return dispatch_palette_command(mut s, lbl_owned)
+            }
+            []
+        }
+
+        .OpenRepoSearch => {
+            s.modal = .RepoSearch
+            s.search_is_refs = false
+            s.search_symbol = ""
+            []
+        }
+
+        .SearchQueryChanged { query } => {
+            s.search_query = query
+            s.search_is_refs = false
+            []
+        }
+
+        .ToggleSearchRegex => {
+            s.search_regex = !s.search_regex
+            []
+        }
+
+        .ToggleSearchCase => {
+            s.search_case = !s.search_case
+            []
+        }
+
+        .RunRepoSearch => {
+            if !s.repo_open || s.search_query.trim() == "" { return [] }
+            s.search_status = "Searching repository..."
+            begin_op(mut s, "Searching repository…")
+            [.RunRepoSearch {
+                query: s.search_query.clone(),
+                is_regex: s.search_regex,
+                case_sensitive: s.search_case,
+                is_refs: s.search_is_refs,
+                symbol: s.search_symbol.clone(),
+            }]
+        }
+
+        .SearchAccept => {
+            if s.modal is .PeekDefinition {
+                s.modal = .None
+                if s.peek_matches.len() == 0u64 { return [] }
+                let idx = if s.peek_cursor >= s.peek_matches.len() { s.peek_matches.len() - 1u64 } else { s.peek_cursor }
+                let m = s.peek_matches[idx].clone()
+                push_current_jump_back(mut s)
+                s.main_mode = .Source
+                if m.path != s.selected_file_path {
+                    s.selected_file_path = m.path.clone()
+                    s.landing_line = m.line
+                    s.landing_side = .New
+                    if s.repo_open { return [request_file_diff(mut s, m.path, "Loading ${s.selected_file_path}…")] }
+                } else {
+                    jump_cursor_to_line(mut s, m.line, .New)
+                }
+                return []
+            }
+            s.modal = .None
+            if s.search_results.len() == 0u64 { return [] }
+            let idx = if s.search_cursor >= s.search_results.len() { s.search_results.len() - 1u64 } else { s.search_cursor }
+            let m = s.search_results[idx].clone()
+            push_current_jump_back(mut s)
+            s.main_mode = .Source
+            if m.path != s.selected_file_path {
+                s.selected_file_path = m.path.clone()
+                s.landing_line = m.line
+                s.landing_side = .New
+                if s.repo_open { return [request_file_diff(mut s, m.path, "Loading ${s.selected_file_path}…")] }
+            } else {
+                jump_cursor_to_line(mut s, m.line, .New)
+            }
+            []
+        }
+
+        .OpenWorktreeSwitcher => {
+            s.modal = .WorktreeSwitcher
+            s.worktree_cursor = clamp_index(s.worktree_cursor, 0i64, s.worktrees.len())
+            []
+        }
+
+        .OpenExportModal => {
+            s.modal = .ExportReview
+            [.RenderExport { format: s.export_format, include_resolved: s.export_include_resolved }]
+        }
+
+        .SetExportFormat { format } => {
+            s.export_format = format
+            [.RenderExport { format, include_resolved: s.export_include_resolved }]
+        }
+
+        .ToggleExportResolved => {
+            s.export_include_resolved = !s.export_include_resolved
+            [.RenderExport { format: s.export_format, include_resolved: s.export_include_resolved }]
+        }
+
+        .CopyExport => {
+            let lbl = s.export_format.label()
+            set_toast(mut s, .Success, "Copied $lbl to clipboard")
+            [.CopyText { text: s.export_preview.clone(), label: lbl }]
+        }
+
+        .SaveExportDialog => {
+            let ext = match s.export_format {
+                .Json => "json"
+                .AiPrompt | .Markdown => "md"
+            }
+            [.SaveTextDialog { text: s.export_preview.clone(), suggested_name: "glintdiff-review.$ext" }]
+        }
+
+        .OpenSettings => {
+            s.modal = .Settings
+            []
+        }
+
+        .OpenQueueViewEditor => {
+            s.modal = .Settings
+            s.settings_section = .ReviewQueue
+            s.view_draft_error = ""
+            s.view_editor_notice = ""
+            []
+        }
+
+        .SetSettingsSection { section } => {
+            s.settings_section = section
+            []
+        }
+
+        .SetSettingsSearch { query } => {
+            s.settings_search = query
+            []
+        }
+
+        .ToggleSettingsModifiedOnly => {
+            s.settings_modified_only = !s.settings_modified_only
+            []
+        }
+
+        .ToggleSettingOverviewRail => {
+            s.settings.overview_rail = !s.settings.overview_rail
+            [save_settings_effect(s)]
+        }
+
+        .ToggleSettingRememberRecent => {
+            s.settings.remember_recent = !s.settings.remember_recent
+            [save_settings_effect(s)]
+        }
+
+        .ToggleSettingSideDefault => {
+            s.settings.open_side_panel_default = !s.settings.open_side_panel_default
+            [save_settings_effect(s)]
+        }
+
+        .NudgeContextLines { delta } => {
+            s.settings.context_lines = clamp_u64_delta(s.settings.context_lines, delta, 0u64, 20u64)
+            s.diff_opts.context_lines = s.settings.context_lines
+            if s.repo_open && s.selected_file_path != "" {
+                [
+                    request_file_diff(mut s, s.selected_file_path.clone(), "Updating diff context…"),
+                    save_settings_effect(s),
+                ]
+            } else {
+                [save_settings_effect(s)]
+            }
+        }
+
+        .NudgeCodeFontSize { delta } => {
+            let next = s.settings.code_font_size + delta
+            s.settings.code_font_size = if next < 9.0f32 {
+                9.0f32
+            } else if next > 22.0f32 {
+                22.0f32
+            } else {
+                next
+            }
+            [save_settings_effect(s)]
+        }
+
+        .SetEditorCommand { cmd } => {
+            s.settings.editor_command = cmd
+            [save_settings_effect(s)]
+        }
+
+        .SetAnimationMode { mode } => {
+            s.settings.animations.mode = mode
+            [save_settings_effect(s)]
+        }
+
+        .SetAnimationSpeed { scale } => {
+            s.settings.animations.speed_scale = if scale < 0.5f32 {
+                0.5f32
+            } else if scale > 2.0f32 {
+                2.0f32
+            } else {
+                scale
+            }
+            [save_settings_effect(s)]
+        }
+
+        .ToggleAnimPanels => {
+            s.settings.animations.panel_transitions = !s.settings.animations.panel_transitions
+            [save_settings_effect(s)]
+        }
+
+        .ToggleAnimModals => {
+            s.settings.animations.modal_transitions = !s.settings.animations.modal_transitions
+            [save_settings_effect(s)]
+        }
+
+        .ToggleAnimSmoothScroll => {
+            s.settings.animations.smooth_scroll = !s.settings.animations.smooth_scroll
+            [save_settings_effect(s)]
+        }
+
+        .ToggleAnimLandingHighlight => {
+            s.settings.animations.landing_highlight = !s.settings.animations.landing_highlight
+            [save_settings_effect(s)]
+        }
+
+        .LabelDraftNameChanged { text } => {
+            s.label_draft_name = text
+            s.label_draft_error = ""
+            []
+        }
+
+        .LabelDraftToggleBlocking => {
+            s.label_draft_blocking = !s.label_draft_blocking
+            []
+        }
+
+        .LabelDraftCycleColor => {
+            s.label_draft_color = next_label_color(s.label_draft_color)
+            []
+        }
+
+        .StartAddCustomLabel => {
+            clear_label_draft(mut s)
+            s.label_form_open = true
+            []
+        }
+
+        .EditCustomLabel { name } => {
+            let loaded = for c in s.settings.custom_labels {
+                if c.name == name {
+                    s.label_draft_name = c.name.clone()
+                    s.label_draft_blocking = c.blocks_default
+                    s.label_draft_color = color_from_label_icon(c.icon)
+                    s.label_editing_name = c.name.clone()
+                    s.label_form_open = true
+                    s.label_draft_error = ""
+                    break true
+                }
+            } else { false }
+            if !loaded {
+                let sys = glintdiff.store.system_labels()
+                for b in sys {
+                    if b.name == name {
+                        s.label_draft_name = b.name.clone()
+                        s.label_draft_blocking = b.blocks_default
+                        s.label_draft_color = default_color_for_label(b.name)
+                        s.label_editing_name = b.name.clone()
+                        s.label_form_open = true
+                        s.label_draft_error = ""
+                        break
+                    }
+                }
+            }
+            []
+        }
+
+        .SubmitCustomLabel => {
+            let raw = s.label_draft_name.trim()
+            if !glintdiff.store.is_valid_label_name(raw) && !is_builtin_label_name(raw) {
+                s.label_draft_error = "Label must be 1–24 lowercase letters, digits, or hyphens (not 'custom')"
+                return []
+            }
+            let editing = s.label_editing_name.clone()
+            let new_def = glintdiff.model.CommentLabelDef {
+                name: raw.clone(),
+                display: capitalize_label_display(raw),
+                blocks_default: s.label_draft_blocking,
+                icon: icon_for_label_color(s.label_draft_color),
+                is_system: is_builtin_label_name(raw),
+            }
+
+            if editing != "" && editing != raw {
+                for c in s.settings.custom_labels {
+                    if c.name == raw {
+                        s.label_draft_error = "Label '$raw' already exists"
+                        return []
+                    }
+                }
+                let replaced = for i in 0u64..s.settings.custom_labels.len() {
+                    if s.settings.custom_labels[i].name == editing {
+                        s.settings.custom_labels[i] = new_def.clone()
+                        break true
+                    }
+                } else { false }
+                if !replaced {
+                    s.settings.custom_labels.push(new_def)
+                }
+            } else {
+                let updated = for i in 0u64..s.settings.custom_labels.len() {
+                    if s.settings.custom_labels[i].name == raw {
+                        s.settings.custom_labels[i] = new_def.clone()
+                        break true
+                    }
+                } else { false }
+                if !updated {
+                    s.settings.custom_labels.push(new_def)
+                }
+            }
+
+            clear_label_draft(mut s)
+            set_toast(mut s, .Success, "Saved label '$raw'")
+            [save_settings_effect(s)]
+        }
+
+        .DeleteCustomLabel { name } => {
+            let kept: Vec<glintdiff.model.CommentLabelDef> = []
+            for c in s.settings.custom_labels {
+                if c.name != name {
+                    kept.push(c.clone())
+                }
+            }
+            s.settings.custom_labels = kept
+            if s.label_editing_name == name {
+                clear_label_draft(mut s)
+            }
+            set_toast(mut s, .Info, "Removed label '$name'")
+            [save_settings_effect(s)]
+        }
+
+        .CancelLabelEdit => {
+            clear_label_draft(mut s)
+            []
+        }
+
+        .ResetCustomLabels => {
+            s.settings.custom_labels = []
+            clear_label_draft(mut s)
+            set_toast(mut s, .Info, "Reset comment labels to defaults")
+            [save_settings_effect(s)]
+        }
+
+        .ViewDraftNameChanged { text } => {
+            s.view_draft_name = text
+            s.view_draft_error = ""
+            []
+        }
+
+        .ViewDraftQueryChanged { text } => {
+            s.view_draft_query = text
+            s.view_draft_error = ""
+            []
+        }
+
+        .StartAddQueueView => {
+            clear_view_draft(mut s)
+            s.view_form_open = true
+            s.view_editor_notice = ""
+            []
+        }
+
+        .ToggleViewDraftChip { term } => {
+            s.view_draft_query = toggle_query_term(s.view_draft_query, term)
+            s.view_draft_error = ""
+            []
+        }
+
+        .StepQueueHomeView { forward } => {
+            let views = glintdiff.review_queue.usable_views(s.settings.review_queue)
+            let choices: Vec<str> = [""]
+            for vw in views {
+                let vn = vw.name.trim()
+                if vn != "" && !list_contains_str(choices.view_of(), vn) {
+                    choices.push(vn)
+                }
+            }
+            let cur_name = s.settings.review_queue.home_view.trim()
+            let cur_idx: u64 = 0u64
+            for i in 0u64..choices.len() {
+                if choices[i] == cur_name {
+                    cur_idx = i
+                    break
+                }
+            }
+            let n = choices.len()
+            let next_idx = if forward {
+                (cur_idx + 1u64) % n
+            } else if cur_idx == 0u64 {
+                n - 1u64
+            } else {
+                cur_idx - 1u64
+            }
+            s.settings.review_queue.home_view = choices[next_idx].clone()
+            [save_settings_effect(s)]
+        }
+
+        .EditQueueView { idx } => {
+            let views = glintdiff.review_queue.usable_views(s.settings.review_queue)
+            if idx >= views.len() { return [] }
+            s.view_editing_idx = idx.to_i64()
+            s.view_draft_name = views[idx].name.clone()
+            s.view_draft_query = views[idx].query.clone()
+            s.view_draft_error = ""
+            s.view_editor_notice = ""
+            s.view_form_open = true
+            []
+        }
+
+        .MoveQueueView { idx, delta } => {
+            materialize_queue_views(mut s)
+            let n = s.settings.review_queue.views.len()
+            if n < 2u64 || idx >= n { return [] }
+            let target_i = idx.to_i64() + delta
+            if target_i < 0i64 || target_i >= n.to_i64() { return [] }
+            let target = target_i.to_u64()
+            let tmp = s.settings.review_queue.views[idx].clone()
+            s.settings.review_queue.views[idx] = s.settings.review_queue.views[target].clone()
+            s.settings.review_queue.views[target] = tmp
+            if s.review_queue.active_view_idx == idx {
+                s.review_queue.active_view_idx = target
+            } else if s.review_queue.active_view_idx == target {
+                s.review_queue.active_view_idx = idx
+            }
+            if s.view_editing_idx == idx.to_i64() {
+                s.view_editing_idx = target.to_i64()
+            } else if s.view_editing_idx == target.to_i64() {
+                s.view_editing_idx = idx.to_i64()
+            }
+            s.view_editor_notice = "Reordered queue views"
+            [save_settings_effect(s)]
+        }
+
+        .DeleteQueueView { idx } => {
+            materialize_queue_views(mut s)
+            let n = s.settings.review_queue.views.len()
+            if idx >= n { return [] }
+            let removed_name = s.settings.review_queue.views[idx].name.clone()
+            let kept: Vec<glintdiff.model.QueueView> = []
+            for i in 0u64..n {
+                if i != idx {
+                    kept.push(s.settings.review_queue.views[i].clone())
+                }
+            }
+            if kept.len() == 0u64 {
+                s.settings.review_queue.views = []
+                s.view_editor_notice = "Restored built-in queue views"
+            } else {
+                s.settings.review_queue.views = kept
+                s.view_editor_notice = "Deleted view '$removed_name'"
+            }
+            let vis_len = glintdiff.review_queue.usable_views(s.settings.review_queue).len()
+            if vis_len == 0u64 {
+                s.review_queue.active_view_idx = 0u64
+            } else if s.review_queue.active_view_idx >= vis_len {
+                s.review_queue.active_view_idx = vis_len - 1u64
+            }
+            if s.view_editing_idx == idx.to_i64() {
+                clear_view_draft(mut s)
+            } else if s.view_editing_idx > idx.to_i64() {
+                s.view_editing_idx -= 1i64
+            }
+            [save_settings_effect(s)]
+        }
+
+        .SubmitQueueView => {
+            let name = s.view_draft_name.trim()
+            let query = s.view_draft_query.trim()
+            if name == "" {
+                s.view_draft_error = "View name cannot be empty"
+                return []
+            }
+            let parsed = glintdiff.review_queue.parse_query(query)
+            if !parsed.ok {
+                s.view_draft_error = if parsed.error != "" { parsed.error } else { "Invalid queue query" }
+                return []
+            }
+            materialize_queue_views(mut s)
+            for i in 0u64..s.settings.review_queue.views.len() {
+                if s.view_editing_idx >= 0i64 && i == s.view_editing_idx.to_u64() {
+                    continue
+                }
+                if eq_ignore_ascii_case(s.settings.review_queue.views[i].name, name) {
+                    s.view_draft_error = "A view named '$name' already exists"
+                    return []
+                }
+            }
+            if s.view_editing_idx >= 0i64 && s.view_editing_idx.to_u64() < s.settings.review_queue.views.len() {
+                let ei = s.view_editing_idx.to_u64()
+                s.settings.review_queue.views[ei] = glintdiff.model.QueueView {
+                    name: name.clone(),
+                    query,
+                }
+                s.view_editor_notice = "Updated view '$name'"
+            } else {
+                s.settings.review_queue.views.push(glintdiff.model.QueueView {
+                    name: name.clone(),
+                    query,
+                })
+                s.view_editor_notice = "Added view '$name'"
+            }
+            clear_view_draft(mut s)
+            [save_settings_effect(s)]
+        }
+
+        .CancelQueueViewEdit => {
+            clear_view_draft(mut s)
+            []
+        }
+
+        .SetQueueHomeView { name } => {
+            s.settings.review_queue.home_view = name
+            [save_settings_effect(s)]
+        }
+
+        .SetQueueHomeFilter { text } => {
+            s.settings.review_queue.home_filter = text
+            [save_settings_effect(s)]
+        }
+
+        .ResetSettingsDefaults => {
+            s.settings = glintdiff.model.AppSettings {}
+            s.diff_opts.context_lines = s.settings.context_lines
+            s.diff_opts.ignore_whitespace = s.settings.ignore_whitespace
+            clear_label_draft(mut s)
+            clear_view_draft(mut s)
+            set_toast(mut s, .Info, "Settings reset to defaults")
+            [save_settings_effect(s)]
+        }
+
+        .ModalMove { delta } => {
+            match s.modal {
+                .CommandPalette => reduce(mut s, .PaletteMove { delta })
+                .RepoSearch => {
+                    s.search_cursor = clamp_index(s.search_cursor, delta, s.search_results.len())
+                    []
+                }
+                .PeekDefinition => {
+                    s.peek_cursor = clamp_index(s.peek_cursor, delta, s.peek_matches.len())
+                    []
+                }
+                .WorktreeSwitcher => {
+                    s.worktree_cursor = clamp_index(s.worktree_cursor, delta, s.worktrees.len())
+                    []
+                }
+                .ThemeStudio => {
+                    let modes = glintdiff.model.ThemeMode.all()
+                    let n = modes.len().to_i64()
+                    let cur: i64 = 0i64
+                    for mi in 0u64..modes.len() {
+                        if modes[mi] == s.theme_mode {
+                            cur = mi.to_i64()
+                            break
+                        }
+                    }
+                    let next = ((cur + delta) % n + n) % n
+                    reduce(mut s, .SetThemeMode { mode: modes[next.to_u64()] })
+                }
+                .About => {
+                    let tabs: [glintdiff.model.AboutTab; 3] = [.About, .Credits, .Diagnostics]
+                    let cur: i64 = match s.about_tab {
+                        .About => 0i64
+                        .Credits => 1i64
+                        .Diagnostics => 2i64
+                    }
+                    let next = ((cur + delta) % 3i64 + 3i64) % 3i64
+                    s.about_tab = tabs[next.to_u64()]
+                    []
+                }
+                .Settings => {
+                    let secs: [glintdiff.model.SettingsSection; 7] = [
+                        .General, .Appearance, .DiffNav, .Comments, .ReviewQueue, .Editor, .Updates
+                    ]
+                    let cur: i64 = match s.settings_section {
+                        .General => 0i64
+                        .Appearance => 1i64
+                        .DiffNav => 2i64
+                        .Comments => 3i64
+                        .ReviewQueue => 4i64
+                        .Editor => 5i64
+                        .Updates => 6i64
+                    }
+                    let next = ((cur + delta) % 7i64 + 7i64) % 7i64
+                    s.settings_section = secs[next.to_u64()]
+                    []
+                }
+                .SnoozePrompt => {
+                    s.snooze_choice = if s.snooze_choice is .Changed { .Tomorrow } else { .Changed }
+                    []
+                }
+                .PublishReview => {
+                    if delta >= 0i64 {
+                        s.publish_draft.verdict = s.publish_draft.verdict.next()
+                    } else {
+                        s.publish_draft.verdict = s.publish_draft.verdict.next().next()
+                    }
+                    []
+                }
+                .CommentComposer => reduce(mut s, .CommentCycleLabel)
+                .OpenPullRequest | .ThreadAction | .ExportReview | .UnsavedConfirm | .None => []
+            }
+        }
+
+        .ModalAccept => {
+            match s.modal {
+                .CommandPalette => reduce(mut s, .PaletteAccept)
+                .RepoSearch => {
+                    if s.search_results.len() > 0u64 {
+                        reduce(mut s, .SearchAccept)
+                    } else {
+                        reduce(mut s, .RunRepoSearch)
+                    }
+                }
+                .PeekDefinition => reduce(mut s, .SearchAccept)
+                .WorktreeSwitcher => {
+                    if s.worktrees.len() == 0u64 {
+                        s.modal = .None
+                        return []
+                    }
+                    let idx = if s.worktree_cursor >= s.worktrees.len() { s.worktrees.len() - 1u64 } else { s.worktree_cursor }
+                    let wt = s.worktrees[idx].clone()
+                    if wt.is_current {
+                        s.modal = .None
+                        []
+                    } else {
+                        reduce(mut s, .SwitchWorktree { path: wt.path })
+                    }
+                }
+                .ThemeStudio | .About => reduce(mut s, .CloseModal)
+                .Settings => {
+                    if (s.settings_section is .Comments) && s.label_draft_name.trim() != "" {
+                        reduce(mut s, .SubmitCustomLabel)
+                    } else if (s.settings_section is .ReviewQueue) && s.view_draft_name.trim() != "" {
+                        reduce(mut s, .SubmitQueueView)
+                    } else {
+                        reduce(mut s, .CloseModal)
+                    }
+                }
+                .SnoozePrompt => reduce(mut s, .ConfirmSnooze)
+                .PublishReview => reduce(mut s, .SubmitPublishReview)
+                .OpenPullRequest => reduce(mut s, .SubmitOpenPr)
+                .ThreadAction => reduce(mut s, .SubmitThreadAction)
+                .CommentComposer => reduce(mut s, .SubmitComment)
+                .ExportReview => reduce(mut s, .CopyExport)
+                .UnsavedConfirm => reduce(mut s, .ConfirmDiscardAndProceed)
+                .None => []
+            }
+        }
+
+        .PollAsync => []
+
+        .OpenAbout => {
+            s.modal = .About
+            s.about_tab = .About
+            []
+        }
+
+        .SetAboutTab { tab } => {
+            s.about_tab = tab
+            []
+        }
+
+        // ---- GitHub PRs, Review Threads, Publish Review & Issue Pinning ----
+        .OpenPrModal => {
+            if s.pull_request.present && s.pull_request.url != "" {
+                s.pr_input_text = s.pull_request.url.clone()
+            } else {
+                s.pr_input_text = ""
+            }
+            s.pr_error_text = ""
+            s.modal = .OpenPullRequest
+            []
+        }
+
+        .PrInputChanged { text } => {
+            s.pr_input_text = text
+            s.pr_error_text = ""
+            []
+        }
+
+        .SubmitOpenPr => {
+            let trimmed = s.pr_input_text.trim()
+            if glintdiff.github_pr.parse_pr_ref(trimmed) is .None {
+                s.pr_error_text = "Enter a PR number (#123), owner/repo#123, or GitHub PR URL"
+                return []
+            }
+            s.pr_error_text = ""
+            s.modal = .None
+            s.status_message = "Fetching pull request $trimmed..."
+            begin_op(mut s, "Loading pull request…")
+            [.OpenPullRequestRef { raw_ref: trimmed }]
+        }
+
+        .SyncPullRequest => {
+            if !s.repo_open {
+                set_toast(mut s, .Info, "Open a repository first")
+                return []
+            }
+            let pr_num = if s.pull_request.present { s.pull_request.number } else { 0u64 }
+            s.status_message = "Syncing GitHub PR & issues..."
+            begin_op(mut s, "Syncing GitHub PR…")
+            [.SyncPullRequest {
+                repo_root: s.repo_root.clone(),
+                branch_name: s.branch_name.clone(),
+                pr_number: pr_num,
+            }]
+        }
+
+        .PullRequestLoaded { pr, issues } => {
+            finish_op(mut s)
+            s.pull_request = pr
+            s.issues = glintdiff.github_pr.apply_issue_pin(issues.view_of(), s.issue_pin)
+            if s.pull_request.present {
+                s.status_message = "PR #${s.pull_request.number}: ${s.pull_request.title}"
+                set_toast(mut s, .Success, "Synced PR #${s.pull_request.number}")
+            } else {
+                set_toast(mut s, .Info, "No pull request found for current branch")
+            }
+            []
+        }
+
+        .CycleCommentFilter => {
+            s.comment_filter = s.comment_filter.next()
+            []
+        }
+
+        .SetCommentFilter { filter } => {
+            if s.show_side { s.focus_pane = .SidePanel }
+            s.comment_filter = filter
+            []
+        }
+
+        .ToggleThreadFold { thread_id } => {
+            if thread_id == "" { return [] }
+            let next: Vec<str> = []
+            let found = false
+            for id in s.folded_threads {
+                if id == thread_id {
+                    found = true
+                } else {
+                    next.push(id.clone())
+                }
+            }
+            if !found {
+                next.push(thread_id)
+            }
+            s.folded_threads = next
+            []
+        }
+
+        .OpenThreadReply { thread_id, location } => {
+            s.thread_action_draft = glintdiff.model.ThreadActionDraft {
+                thread_id,
+                location,
+                kind: .Reply,
+                body: "",
+                confirming: false,
+            }
+            s.modal = .ThreadAction
+            []
+        }
+
+        .ThreadReplyChanged { body } => {
+            s.thread_action_draft.body = body
+            s.thread_action_draft.confirming = false
+            []
+        }
+
+        .ConfirmThreadAction { thread_id, location, kind } => {
+            let target_thread = glintdiff.model.PrReviewThread { id: thread_id.clone() }
+            for th in s.pull_request.threads {
+                if th.id == thread_id {
+                    target_thread = th.clone()
+                    break
+                }
+            }
+            let body = if kind is .Reply {
+                if s.thread_action_draft.thread_id == thread_id {
+                    s.thread_action_draft.body.clone()
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            if glintdiff.github_pr.validate_thread_action(target_thread, kind, body) is .Some(reason) {
+                set_toast(mut s, .Error, reason)
+                return []
+            }
+            s.thread_action_draft = glintdiff.model.ThreadActionDraft {
+                thread_id,
+                location,
+                kind,
+                body,
+                confirming: true,
+            }
+            s.modal = .ThreadAction
+            []
+        }
+
+        .SubmitThreadAction => {
+            if s.thread_action_draft.thread_id.trim() == "" {
+                set_toast(mut s, .Error, "Review thread is missing a GitHub ID.")
+                return []
+            }
+            if (s.thread_action_draft.kind is .Reply) && s.thread_action_draft.body.trim() == "" {
+                set_toast(mut s, .Error, "Reply text cannot be empty.")
+                return []
+            }
+            let draft = s.thread_action_draft.clone()
+            s.thread_action_draft = glintdiff.model.ThreadActionDraft {}
+            s.modal = .None
+            s.status_message = "Updating GitHub review thread..."
+            [.ExecuteThreadAction { draft }]
+        }
+
+        .OpenPublishReviewModal => {
+            if !s.pull_request.present {
+                set_toast(mut s, .Info, "Sync or open a GitHub pull request first")
+                return []
+            }
+            s.publish_draft = glintdiff.github_pr.build_publish_draft(s.comments.view_of())
+            s.modal = .PublishReview
+            []
+        }
+
+        .CyclePublishVerdict => {
+            s.publish_draft.verdict = s.publish_draft.verdict.next()
+            []
+        }
+
+        .PublishSummaryChanged { text } => {
+            s.publish_draft.summary = text
+            []
+        }
+
+        .SubmitPublishReview => {
+            if !s.pull_request.present {
+                s.modal = .None
+                set_toast(mut s, .Error, "No active GitHub pull request")
+                return []
+            }
+            if (s.publish_draft.verdict is .RequestChanges)
+                && s.publish_draft.summary.trim() == ""
+                && s.publish_draft.inline_count == 0u64
+                && s.publish_draft.note_count == 0u64
+            {
+                set_toast(mut s, .Error, "Requesting changes requires a summary or at least one open comment")
+                return []
+            }
+            let draft = s.publish_draft.clone()
+            s.publish_draft = glintdiff.model.PublishReviewDraft {}
+            s.modal = .None
+            s.status_message = "Publishing PR #${s.pull_request.number} review..."
+            [.PublishPullRequestReview { draft }]
+        }
+
+        .PinPrimaryIssue { key } => {
+            let trimmed = key.trim()
+            if trimmed == "" { return [] }
+            s.issue_pin = .Pinned { key: trimmed.clone() }
+            s.issues = glintdiff.github_pr.apply_issue_pin(s.issues.view_of(), s.issue_pin)
+            set_toast(mut s, .Info, "Pinned primary issue $trimmed")
+            []
+        }
+
+        .ClearPrimaryIssue => {
+            s.issue_pin = .Cleared
+            s.issues = glintdiff.github_pr.apply_issue_pin(s.issues.view_of(), s.issue_pin)
+            set_toast(mut s, .Info, "Cleared primary issue")
+            []
+        }
+
+        .AutoPrimaryIssue => {
+            s.issue_pin = .Auto
+            s.issues = glintdiff.github_pr.apply_issue_pin(s.issues.view_of(), s.issue_pin)
+            set_toast(mut s, .Info, "Primary issue set to automatic")
+            []
+        }
+
+        .OpenExternalUrl { url } => {
+            let trimmed = url.trim()
+            if trimmed == "" { return [] }
+            [.OpenUrl { url: trimmed }]
+        }
+
+        // ---- Review Queue ----
+        .ToggleReviewQueuePage => {
+            s.review_queue.open = !s.review_queue.open
+            s.review_queue.hover_row_idx = -1i64
+            s.review_queue.hover_kind = 0u64
+            if s.review_queue.open && s.settings.review_queue.enabled && s.review_queue.rows.len() == 0u64 {
+                s.review_queue.refreshing = true
+                begin_op(mut s, "Refreshing review queue…")
+                return [.RefreshReviewQueue { view_idx: s.review_queue.active_view_idx }]
+            }
+            []
+        }
+
+        .EnableReviewQueue => {
+            s.settings.review_queue.enabled = true
+            s.review_queue.refreshing = true
+            s.review_queue.error_banner = ""
+            s.review_queue.status_line = "Refreshing review queue..."
+            begin_op(mut s, "Refreshing review queue…")
+            [.RefreshReviewQueue { view_idx: s.review_queue.active_view_idx }, save_settings_effect(s)]
+        }
+
+        .DisableReviewQueue => {
+            s.settings.review_queue.enabled = false
+            s.review_queue.rows = []
+            s.review_queue.snoozes = []
+            s.review_queue.selected_idx = 0u64
+            s.review_queue.hover_row_idx = -1i64
+            s.review_queue.hover_kind = 0u64
+            s.review_queue.enriching_keys = []
+            s.review_queue.enriched_keys = []
+            s.review_queue.refreshing = false
+            s.review_queue.error_banner = ""
+            s.review_queue.status_line = "Review Queue disabled"
+            [save_settings_effect(s)]
+        }
+
+        .RefreshReviewQueue => {
+            s.review_queue.refreshing = true
+            s.review_queue.error_banner = ""
+            s.review_queue.hover_row_idx = -1i64
+            s.review_queue.hover_kind = 0u64
+            s.review_queue.enriching_keys = []
+            s.review_queue.enriched_keys = []
+            s.review_queue.status_line = "Refreshing review queue..."
+            begin_op(mut s, "Refreshing review queue…")
+            [.RefreshReviewQueue { view_idx: s.review_queue.active_view_idx }]
+        }
+
+        .ReviewQueueLoaded { account_login, account_host, rows, snoozes, status_line, error } => {
+            finish_op(mut s)
+            s.review_queue.account_login = account_login
+            s.review_queue.account_host = if account_host != "" { account_host } else { "github.com" }
+            s.review_queue.rows = rows
+            s.review_queue.snoozes = snoozes
+            s.review_queue.status_line = status_line
+            s.review_queue.error_banner = error
+            s.review_queue.refreshing = false
+            s.review_queue.hover_row_idx = -1i64
+            s.review_queue.hover_kind = 0u64
+            let vis = queue_visible_rows(s)
+            s.review_queue.selected_idx = clamp_index(s.review_queue.selected_idx, 0i64, vis.len())
+            []
+        }
+
+        .SelectQueueView { idx } => {
+            let views = glintdiff.review_queue.usable_views(s.settings.review_queue)
+            if views.len() == 0u64 {
+                s.review_queue.active_view_idx = 0u64
+            } else if idx >= views.len() {
+                s.review_queue.active_view_idx = views.len() - 1u64
+            } else {
+                s.review_queue.active_view_idx = idx
+            }
+            s.review_queue.selected_idx = 0u64
+            s.review_queue.hover_row_idx = -1i64
+            s.review_queue.hover_kind = 0u64
+            []
+        }
+
+        .CycleQueueView { forward } => {
+            let views = glintdiff.review_queue.usable_views(s.settings.review_queue)
+            let n = views.len()
+            if n == 0u64 { return [] }
+            let cur = if s.review_queue.active_view_idx < n { s.review_queue.active_view_idx } else { 0u64 }
+            s.review_queue.active_view_idx = if forward {
+                (cur + 1u64) % n
+            } else if cur == 0u64 {
+                n - 1u64
+            } else {
+                cur - 1u64
+            }
+            s.review_queue.selected_idx = 0u64
+            []
+        }
+
+        .SetQueueFilter { query } => {
+            s.review_queue.filter_text = query.clone()
+            let parsed = glintdiff.review_queue.parse_query(query)
+            if parsed.ok {
+                s.review_queue.last_valid_filter = query
+                s.review_queue.filter_error = ""
+            } else {
+                s.review_queue.filter_error = parsed.error
+            }
+            s.review_queue.selected_idx = 0u64
+            []
+        }
+
+        .ToggleQueueSidebar => {
+            s.review_queue.show_sidebar = !s.review_queue.show_sidebar
+            []
+        }
+
+        .OpenSaveQueueView => {
+            s.review_queue.save_view_open = true
+            s.review_queue.save_view_name = ""
+            []
+        }
+
+        .SaveQueueViewNameChanged { name } => {
+            s.review_queue.save_view_name = name
+            []
+        }
+
+        .CommitSaveQueueView => {
+            let name = s.review_queue.save_view_name.trim()
+            if name == "" {
+                set_toast(mut s, .Info, "View name cannot be empty")
+                return []
+            }
+            let current_views = glintdiff.review_queue.usable_views(s.settings.review_queue)
+            let base_q = if s.review_queue.active_view_idx < current_views.len() {
+                current_views[s.review_queue.active_view_idx].query.trim()
+            } else {
+                "in:queue"
+            }
+            let adhoc = s.review_queue.last_valid_filter.trim()
+            let combined_q = if base_q != "" && adhoc != "" {
+                "$base_q $adhoc"
+            } else if adhoc != "" {
+                adhoc
+            } else if base_q != "" {
+                base_q
+            } else {
+                "in:queue"
+            }
+            if s.settings.review_queue.views.len() == 0u64 {
+                s.settings.review_queue.views = glintdiff.review_queue.builtin_views()
+            }
+            s.settings.review_queue.views.push(glintdiff.model.QueueView {
+                name: name.clone(),
+                query: combined_q,
+            })
+            s.review_queue.active_view_idx = s.settings.review_queue.views.len() - 1u64
+            s.review_queue.save_view_open = false
+            s.review_queue.save_view_name = ""
+            s.review_queue.filter_text = ""
+            s.review_queue.last_valid_filter = ""
+            s.review_queue.filter_error = ""
+            s.review_queue.selected_idx = 0u64
+            set_toast(mut s, .Success, "Saved queue view '$name'")
+            [save_settings_effect(s)]
+        }
+
+        .CancelSaveQueueView => {
+            s.review_queue.save_view_open = false
+            s.review_queue.save_view_name = ""
+            []
+        }
+
+        .ToggleQueueFilterBuilder => {
+            s.review_queue.filter_builder_open = !s.review_queue.filter_builder_open
+            []
+        }
+
+        .ToggleQueueFilterChip { term } => {
+            let next_q = toggle_query_term(s.review_queue.filter_text, term)
+            s.review_queue.filter_text = next_q.clone()
+            let parsed = glintdiff.review_queue.parse_query(next_q)
+            if parsed.ok {
+                s.review_queue.last_valid_filter = next_q
+                s.review_queue.filter_error = ""
+            } else {
+                s.review_queue.filter_error = parsed.error
+            }
+            s.review_queue.selected_idx = 0u64
+            s.review_queue.hover_row_idx = -1i64
+            []
+        }
+
+        .SelectQueueRow { idx } => {
+            let vis = queue_visible_rows(s)
+            if vis.len() == 0u64 {
+                s.review_queue.selected_idx = 0u64
+                return []
+            }
+            let clamped = if idx >= vis.len() { vis.len() - 1u64 } else { idx }
+            s.review_queue.selected_idx = clamped
+            maybe_enqueue_row_enrich(mut s, vis[clamped].row_index)
+        }
+
+        .QueueHoverRow { row_idx, kind, x, y } => {
+            let changed = s.review_queue.hover_row_idx != row_idx || s.review_queue.hover_kind != kind
+            let dx = if x > s.review_queue.hover_x { x - s.review_queue.hover_x } else { s.review_queue.hover_x - x }
+            let dy = if y > s.review_queue.hover_y { y - s.review_queue.hover_y } else { s.review_queue.hover_y - y }
+            if changed || dx >= 3.0f32 || dy >= 3.0f32 {
+                s.review_queue.hover_row_idx = row_idx
+                s.review_queue.hover_kind = kind
+                s.review_queue.hover_x = x
+                s.review_queue.hover_y = y
+            }
+            if row_idx >= 0i64 {
+                return maybe_enqueue_row_enrich(mut s, row_idx.to_u64())
+            }
+            []
+        }
+
+        .QueueHoverLeave { row_idx } => {
+            if s.review_queue.hover_row_idx == row_idx {
+                s.review_queue.hover_row_idx = -1i64
+                s.review_queue.hover_kind = 0u64
+            }
+            []
+        }
+
+        .QueueRowEnriched { repo_path, number, enriched, .. } => {
+            let key = queue_row_key(repo_path, number)
+            remove_str_from_vec(mut s.review_queue.enriching_keys, key)
+            if !list_contains_str(s.review_queue.enriched_keys.view_of(), key) {
+                s.review_queue.enriched_keys.push(key)
+            }
+            if enriched is .Some(full) {
+                for i in 0u64..s.review_queue.rows.len() {
+                    if s.review_queue.rows[i].repo_path == repo_path && s.review_queue.rows[i].number == number {
+                        if full.base_ref != "" { s.review_queue.rows[i].base_ref = full.base_ref.clone() }
+                        if full.head_ref != "" { s.review_queue.rows[i].head_ref = full.head_ref.clone() }
+                        if full.head_oid != "" { s.review_queue.rows[i].head_oid = full.head_oid.clone() }
+                        if full.has_size {
+                            s.review_queue.rows[i].has_size = true
+                            s.review_queue.rows[i].additions = full.additions
+                            s.review_queue.rows[i].deletions = full.deletions
+                            s.review_queue.rows[i].changed_files = full.changed_files
+                        }
+                        if full.body != "" { s.review_queue.rows[i].body = full.body.clone() }
+                        if full.labels.len() > 0u64 { s.review_queue.rows[i].labels = full.labels.clone() }
+                        if !(full.ci is .Unknown) { s.review_queue.rows[i].ci = full.ci }
+                        if full.checks.len() > 0u64 { s.review_queue.rows[i].checks = full.checks.clone() }
+                        if full.reviews.len() > 0u64 { s.review_queue.rows[i].reviews = full.reviews.clone() }
+                        if full.review_decision != "" { s.review_queue.rows[i].review_decision = full.review_decision.clone() }
+                        if full.closing_issues.len() > 0u64 { s.review_queue.rows[i].closing_issues = full.closing_issues.clone() }
+                        if full.threads_known {
+                            s.review_queue.rows[i].threads_known = true
+                            s.review_queue.rows[i].unresolved_threads = full.unresolved_threads
+                            s.review_queue.rows[i].total_threads = full.total_threads
+                        }
+                        if full.updated_at != "" { s.review_queue.rows[i].updated_at = full.updated_at.clone() }
+                        break
+                    }
+                }
+            }
+            []
+        }
+
+        .OpenQueueRow { idx, from_home } => {
+            s.review_queue.hover_row_idx = -1i64
+            s.review_queue.hover_kind = 0u64
+            if idx >= s.review_queue.rows.len() { return [] }
+            let row = s.review_queue.rows[idx].clone()
+            let views = glintdiff.review_queue.usable_views(s.settings.review_queue)
+            let vname = if s.review_queue.active_view_idx < views.len() {
+                views[s.review_queue.active_view_idx].name.clone()
+            } else {
+                ""
+            }
+            s.review_queue.opened_from_view = vname
+            s.review_queue.opened_from_repo = row.repo_path.clone()
+            s.review_queue.opened_from_number = row.number
+            s.review_queue.opened_from_home = from_home
+            s.review_queue.open = false
+            s.show_start_page = false
+            if row.local.clone_path != "" {
+                s.repo_root = row.local.clone_path.clone()
+                let raw_ref = if row.url != "" { row.url.clone() } else { "${row.repo_path}#${row.number}" }
+                s.status_message = "Opening ${row.repo_path} #${row.number}..."
+                begin_op(mut s, "Loading pull request…")
+                return [.OpenPullRequestRef { raw_ref }]
+            }
+            set_toast(mut s, .Info, "${row.repo_path} is not cloned locally — open a local clone first")
+            []
+        }
+
+        .NextInReviewQueue => {
+            let vis = queue_visible_rows(s)
+            let next_opt = glintdiff.review_queue.next_cloned_row_after(
+                s.review_queue.rows.view_of(),
+                vis.view_of(),
+                s.review_queue.opened_from_repo,
+                s.review_queue.opened_from_number,
+            )
+            let .Some(next_idx) = next_opt else {
+                s.status_message = "Review Queue: view is done"
+                set_toast(mut s, .Info, "Review Queue: view is done")
+                return []
+            }
+            let row = s.review_queue.rows[next_idx].clone()
+            let views = glintdiff.review_queue.usable_views(s.settings.review_queue)
+            let vname = if s.review_queue.active_view_idx < views.len() {
+                views[s.review_queue.active_view_idx].name.clone()
+            } else {
+                ""
+            }
+            for vi in 0u64..vis.len() {
+                if vis[vi].row_index == next_idx {
+                    s.review_queue.selected_idx = vi
+                    break
+                }
+            }
+            s.review_queue.opened_from_view = vname
+            s.review_queue.opened_from_repo = row.repo_path.clone()
+            s.review_queue.opened_from_number = row.number
+            s.review_queue.opened_from_home = false
+            s.review_queue.open = false
+            s.show_start_page = false
+            if row.local.clone_path != "" {
+                s.repo_root = row.local.clone_path.clone()
+            }
+            let raw_ref = if row.url != "" { row.url.clone() } else { "${row.repo_path}#${row.number}" }
+            s.status_message = "Next in queue: ${row.repo_path} #${row.number}"
+            begin_op(mut s, "Loading pull request…")
+            [.OpenPullRequestRef { raw_ref }]
+        }
+
+        .OpenSnoozePrompt { host, repo_path, number, updated_at } => {
+            s.snooze_target_host = effective_snooze_host(host)
+            s.snooze_target_repo = repo_path
+            s.snooze_target_number = number
+            s.snooze_target_updated_at = updated_at
+            s.snooze_choice = .Changed
+            s.modal = .SnoozePrompt
+            []
+        }
+
+        .SetSnoozeChoice { choice } => {
+            s.snooze_choice = choice
+            []
+        }
+
+        .ConfirmSnooze => {
+            if s.snooze_target_repo == "" || s.snooze_target_number == 0u64 {
+                s.modal = .None
+                return []
+            }
+            let target_host = effective_snooze_host(s.snooze_target_host)
+            let target_repo = s.snooze_target_repo.clone()
+            let target_num = s.snooze_target_number
+            let until_changed = s.snooze_choice is .Changed
+
+            let next: Vec<glintdiff.model.SnoozeEntry> = []
+            for e in s.review_queue.snoozes {
+                let same = e.number == target_num
+                    && eq_ignore_ascii_case(e.repo_path, target_repo)
+                    && eq_ignore_ascii_case(effective_snooze_host(e.host), target_host)
+                if !same {
+                    next.push(e.clone())
+                }
+            }
+            next.push(glintdiff.model.SnoozeEntry {
+                host: target_host,
+                repo_path: target_repo.clone(),
+                number: target_num,
+                until_changed,
+                updated_at: s.snooze_target_updated_at.clone(),
+                until_epoch: if until_changed { 0i64 } else { 86_400i64 },
+            })
+            s.review_queue.snoozes = next
+            s.modal = .None
+            let vis = queue_visible_rows(s)
+            s.review_queue.selected_idx = clamp_index(s.review_queue.selected_idx, 0i64, vis.len())
+            set_toast(mut s, .Info, "Snoozed $target_repo #$target_num")
+            [.SaveQueueSnoozes { snoozes: s.review_queue.snoozes.clone() }]
+        }
+
+        .UnsnoozeRow { host, repo_path, number } => {
+            let target_host = effective_snooze_host(host)
+            let next: Vec<glintdiff.model.SnoozeEntry> = []
+            for e in s.review_queue.snoozes {
+                let same = e.number == number
+                    && eq_ignore_ascii_case(e.repo_path, repo_path)
+                    && eq_ignore_ascii_case(effective_snooze_host(e.host), target_host)
+                if !same {
+                    next.push(e.clone())
+                }
+            }
+            s.review_queue.snoozes = next
+            let vis = queue_visible_rows(s)
+            s.review_queue.selected_idx = clamp_index(s.review_queue.selected_idx, 0i64, vis.len())
+            set_toast(mut s, .Info, "Brought back $repo_path #$number")
+            [.SaveQueueSnoozes { snoozes: s.review_queue.snoozes.clone() }]
+        }
+
+        .ToggleQueueHomeSuggestions => {
+            s.settings.review_queue.home_suggestions = !s.settings.review_queue.home_suggestions
+            [save_settings_effect(s)]
+        }
+
+        .NudgeQueueRefreshMinutes { delta } => {
+            s.settings.review_queue.refresh_after_minutes = clamp_u64_delta(
+                s.settings.review_queue.refresh_after_minutes,
+                delta,
+                1u64,
+                1440u64,
+            )
+            [save_settings_effect(s)]
+        }
+
+        .RestoreBuiltinQueueViews => {
+            s.settings.review_queue.views = []
+            s.review_queue.active_view_idx = 0u64
+            s.review_queue.selected_idx = 0u64
+            clear_view_draft(mut s)
+            s.view_editor_notice = "Restored built-in Review Queue views"
+            set_toast(mut s, .Info, "Restored built-in Review Queue views")
+            [save_settings_effect(s)]
+        }
+
+        // ---- Auto-Updater ----
+        .SetUpdateCheckMode { mode } => {
+            s.settings.updates.check = mode
+            [save_settings_effect(s)]
+        }
+
+        .SetUpdateChannel { channel } => {
+            s.settings.updates.channel = channel
+            if !s.updates.status.is_busy() {
+                s.updates.status = .Idle
+            }
+            [save_settings_effect(s)]
+        }
+
+        .CheckForUpdates => {
+            if s.updates.status.is_busy() { return [] }
+            s.updates.status = .Checking
+            s.status_message = "Checking for updates..."
+            begin_op(mut s, "Checking for updates…")
+            [.RunUpdateCheck {
+                channel: s.settings.updates.channel,
+                current_version: s.updates.current_version.clone(),
+            }]
+        }
+
+        .UpdateStatusChanged { status } => {
+            s.updates.status = status
+            let line = glintdiff.updates.status_line(s.updates.status, s.updates.current_version)
+            s.status_message = line.clone()
+            if !s.updates.status.is_busy() {
+                finish_op(mut s)
+            } else {
+                s.activity_label = line.clone()
+            }
+            let lvl: glintdiff.model.ToastLevel = match s.updates.status {
+                .Error { .. } => .Error
+                .Available { .. } | .ReadyToRestart { .. } | .UpToDate { .. } => .Success
+                .NoStableRelease { .. } => .Info
+                _ => .None
+            }
+            if !(lvl is .None) {
+                set_toast(mut s, lvl, line)
+            }
+            []
+        }
+
+        .RestartToUpdate => {
+            if has_unsaved_drafts(s) {
+                s.pending_repo_switch = "__restart_update__"
+                s.modal = .UnsavedConfirm
+                return []
+            }
+            let ver = match s.updates.status {
+                .ReadyToRestart { version, .. } => version.clone()
+                .Available { update } => update.version.clone()
+                _ => s.updates.current_version.clone()
+            }
+            s.updates.status = .Restarting { version: ver }
+            s.status_message = glintdiff.updates.status_line(s.updates.status, s.updates.current_version)
+            [.Quit]
+        }
+
+        .ConfirmDiscardAndProceed => {
+            s.comment_draft = glintdiff.model.CommentDraft {}
+            s.publish_draft.summary = ""
+            s.thread_action_draft = glintdiff.model.ThreadActionDraft {}
+            let pending = s.pending_repo_switch.clone()
+            s.pending_repo_switch = ""
+            s.modal = .None
+            if pending == "__restart_update__" {
+                let ver = match s.updates.status {
+                    .ReadyToRestart { version, .. } => version.clone()
+                    .Available { update } => update.version.clone()
+                    _ => s.updates.current_version.clone()
+                }
+                s.updates.status = .Restarting { version: ver }
+                s.status_message = glintdiff.updates.status_line(s.updates.status, s.updates.current_version)
+                return [.Quit]
+            }
+            if pending == "__quit__" {
+                return [.Quit]
+            }
+            if pending == "__close__" {
+                reset_repo_state(mut s)
+                s.show_start_page = true
+                return [.LoadRecentRepos]
+            }
+            if pending != "" {
+                s.show_start_page = false
+                s.browsing_ref = ""
+                begin_op(mut s, "Opening repository…")
+                return [.LoadRepo { path: pending, target: .BranchAndWorkingTree, base_override: "" }]
+            }
+            []
+        }
+
+        .CloseModal => {
+            s.modal = .None
+            s.pending_repo_switch = ""
+            []
+        }
+
+        .DismissToast => {
+            s.toast_level = .None
+            s.toast_text = ""
+            []
+        }
+
+        .Quit => {
+            if has_unsaved_drafts(s) {
+                s.pending_repo_switch = "__quit__"
+                s.modal = .UnsavedConfirm
+                return []
+            }
+            [.Quit]
+        }
+    }
+}

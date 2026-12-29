@@ -1,0 +1,1123 @@
+namespace glintdiff.tests
+
+// =============================================================================
+// Helper Utilities (priv fn so lint never flags unwired_export)
+// =============================================================================
+
+priv fn is_lower_hex_64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn make_solid_2x2_png(
+    p0: (u8, u8, u8, u8),
+    p1: (u8, u8, u8, u8),
+    p2: (u8, u8, u8, u8),
+    p3: (u8, u8, u8, u8),
+) -> Vec<u8> {
+    let pixels: Vec<u8> = [
+        p0.0, p0.1, p0.2, p0.3,
+        p1.0, p1.1, p1.2, p1.3,
+        p2.0, p2.1, p2.2, p2.3,
+        p3.0, p3.1, p3.2, p3.3,
+    ]
+    let img = image.Image { w: 2u32, h: 2u32, pixels }
+    match try image.png_encode(img) {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
+}
+
+priv fn find_stat_by_path(
+    files: [glintdiff.model.FileChangeStat],
+    path: str,
+) -> Option<glintdiff.model.FileChangeStat> {
+    for st in files {
+        if st.path == path {
+            return .Some(st.clone())
+        }
+    }
+    .None
+}
+
+// =============================================================================
+// Unit Test 1: SHA-256 Stale-Hunk & Net-Diff Hashing Parity
+// =============================================================================
+
+test "unit 1: SHA-256 stale-hunk and net-diff hashing parity" {
+    let rem_a: Vec<str> = ["let rate = 10;"]
+    let add_a: Vec<str> = ["let rate = 15;"]
+    let h1 = glintdiff.diff_engine.compute_hunk_hash("src/pricing.rs", rem_a.view_of(), add_a.view_of())
+    assert is_lower_hex_64(h1)
+
+    // CRLF / trailing newline normalization produces identical hash
+    let rem_crlf: Vec<str> = ["let rate = 10;\r\n"]
+    let add_crlf: Vec<str> = ["let rate = 15;\n"]
+    let h1_crlf = glintdiff.diff_engine.compute_hunk_hash("src/pricing.rs", rem_crlf.view_of(), add_crlf.view_of())
+    assert h1 == h1_crlf
+
+    // Content change or path change produces a distinct hash
+    let add_b: Vec<str> = ["let rate = 20;"]
+    let h2 = glintdiff.diff_engine.compute_hunk_hash("src/pricing.rs", rem_a.view_of(), add_b.view_of())
+    let h_other_path = glintdiff.diff_engine.compute_hunk_hash("src/other.rs", rem_a.view_of(), add_a.view_of())
+    assert h1 != h2
+    assert h1 != h_other_path
+
+    // Build a 2-hunk file separated by enough context lines to form 2 distinct hunks
+    let base_v0 = "line 1\nline 2\nold_alpha\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nold_beta\nline 12\nline 13\n"
+    let mod_v1 = "line 1\nline 2\nnew_alpha\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nnew_beta\nline 12\nline 13\n"
+
+    let empty_saved: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    let opts = glintdiff.model.DiffOptions { context_lines: 2u64 }
+    let d_v1 = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/pricing.rs",
+            old_path: "",
+            old_text: base_v0,
+            new_text: mod_v1,
+        },
+        opts,
+        empty_saved,
+        false,
+    )
+    assert d_v1.hunks.len() == 2u64
+    assert is_lower_hex_64(d_v1.net_diff_hash)
+    assert is_lower_hex_64(d_v1.hunks[0u64].hunk_hash)
+    assert is_lower_hex_64(d_v1.hunks[1u64].hunk_hash)
+
+    // Save both hunks as Reviewed
+    let saved_hunks: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    saved_hunks.insert(d_v1.hunks[0u64].hunk_hash.clone(), .Reviewed)
+    saved_hunks.insert(d_v1.hunks[1u64].hunk_hash.clone(), .Reviewed)
+
+    // Verify derive_file_status transitions
+    assert glintdiff.store.derive_file_status(false, .Reviewed, d_v1.net_diff_hash, d_v1.net_diff_hash) is .Unreviewed
+    assert glintdiff.store.derive_file_status(true, .Reviewed, d_v1.net_diff_hash, d_v1.net_diff_hash) is .Reviewed
+    assert glintdiff.store.derive_file_status(true, .Flagged, d_v1.net_diff_hash, "different") is .Flagged
+    assert glintdiff.store.derive_file_status(true, .Question, d_v1.net_diff_hash, "different") is .Question
+
+    // Now shift BOTH base and modified files down by 3 prefix lines (line-shift resilience!)
+    // and edit ONLY hunk #2 (`new_beta` -> `new_beta_v2`).
+    let shifted_base = "hdr 1\nhdr 2\nhdr 3\nline 1\nline 2\nold_alpha\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nold_beta\nline 12\nline 13\n"
+    let shifted_v2 = "hdr 1\nhdr 2\nhdr 3\nline 1\nline 2\nnew_alpha\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nnew_beta_v2\nline 12\nline 13\n"
+
+    let d_v2 = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/pricing.rs",
+            old_path: "",
+            old_text: shifted_base,
+            new_text: shifted_v2,
+        },
+        opts,
+        saved_hunks,
+        true,
+    )
+    assert d_v2.hunks.len() == 2u64
+    // Hunk #1 moved to different line numbers, yet keeps the EXACT same SHA-256 hunk hash and stays Reviewed!
+    assert d_v2.hunks[0u64].new_start != d_v1.hunks[0u64].new_start
+    assert d_v2.hunks[0u64].hunk_hash == d_v1.hunks[0u64].hunk_hash
+    assert d_v2.hunks[0u64].status is .Reviewed
+
+    // Hunk #2 changed content -> different hash -> flips to Stale!
+    assert d_v2.hunks[1u64].hunk_hash != d_v1.hunks[1u64].hunk_hash
+    assert d_v2.hunks[1u64].status is .Stale
+
+    // Net diff hash changed -> file status flips from Reviewed to Stale
+    assert d_v2.net_diff_hash != d_v1.net_diff_hash
+    assert glintdiff.store.derive_file_status(true, .Reviewed, d_v1.net_diff_hash, d_v2.net_diff_hash) is .Stale
+
+    // derive_hunk_statuses returns exact statuses and FileHunkProgress counts
+    let cur_hashes: Vec<str> = [d_v2.hunks[0u64].hunk_hash.clone(), d_v2.hunks[1u64].hunk_hash.clone()]
+    let (statuses, prog) = glintdiff.store.derive_hunk_statuses(true, saved_hunks, cur_hashes.view_of())
+    assert statuses.len() == 2u64
+    assert statuses[0u64] is .Reviewed
+    assert statuses[1u64] is .Stale
+    assert prog.total_hunks == 2u64
+    assert prog.reviewed_hunks == 1u64
+    assert prog.stale_hunks == 1u64
+    assert prog.flagged_hunks == 0u64
+    assert prog.question_hunks == 0u64
+}
+
+// =============================================================================
+// Unit Test 2: Intra-Line Word Diffing, Whitespace-Ignore, Context Expansion & Side-by-Side
+// =============================================================================
+
+test "unit 2: intra-line word diff, ignore-whitespace, context expansion, and side-by-side" {
+    // 1. Intra-line word diffing isolates changed tokens
+    let old_ln = "let subtotal = sum_items(old_cart);"
+    let new_ln = "let subtotal = sum_items(new_cart);"
+    let (old_spans, new_spans) = glintdiff.diff_engine.compute_intraline_spans(old_ln, new_ln)
+    assert old_spans.len() == 3u64
+    assert new_spans.len() == 3u64
+    assert !old_spans[0u64].emphasized && old_spans[0u64].start == 0u64 && old_spans[0u64].end == 25u64
+    assert old_spans[1u64].emphasized && old_spans[1u64].start == 25u64 && old_spans[1u64].end == 33u64
+    assert !old_spans[2u64].emphasized && old_spans[2u64].start == 33u64 && old_spans[2u64].end == 35u64
+    assert !new_spans[0u64].emphasized && new_spans[0u64].end == 25u64
+    assert new_spans[1u64].emphasized && new_spans[1u64].start == 25u64 && new_spans[1u64].end == 33u64
+    assert !new_spans[2u64].emphasized && new_spans[2u64].start == 33u64 && new_spans[2u64].end == 35u64
+
+    // 2. ignore_whitespace: true collapses whitespace-only diffs while preserving raw original text
+    let ws_old = "    let   keep_ws = 1;\nlet val = 10;\n"
+    let ws_new = "  let     keep_ws = 1;\nlet val = 20;\n"
+    let empty_saved: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+
+    let strict_diff = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/ws.rs",
+            old_path: "",
+            old_text: ws_old.clone(),
+            new_text: ws_new.clone(),
+        },
+        glintdiff.model.DiffOptions { ignore_whitespace: false },
+        empty_saved,
+        false,
+    )
+    assert strict_diff.additions == 2u64
+    assert strict_diff.deletions == 2u64
+
+    let ws_diff = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/ws.rs",
+            old_path: "",
+            old_text: ws_old,
+            new_text: ws_new,
+        },
+        glintdiff.model.DiffOptions { ignore_whitespace: true },
+        empty_saved,
+        false,
+    )
+    assert ws_diff.hunks.len() == 1u64
+    assert ws_diff.additions == 1u64
+    assert ws_diff.deletions == 1u64
+    // Line 1 is treated as Context and retains its original uncollapsed whitespace!
+    assert ws_diff.hunks[0u64].lines[0u64].kind is .Context
+    assert ws_diff.hunks[0u64].lines[0u64].content == "  let     keep_ws = 1;"
+
+    // Pure whitespace file diff collapses to 0 hunks
+    let pure_ws = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/ws.rs",
+            old_path: "",
+            old_text: "  fn   alpha(x: u64)   {}\n",
+            new_text: "fn alpha(x: u64) {}\n",
+        },
+        glintdiff.model.DiffOptions { ignore_whitespace: true },
+        empty_saved,
+        false,
+    )
+    assert pure_ws.hunks.len() == 0u64
+
+    // 3. Context expansion via expanded_gaps
+    let old_20 = ""
+    let new_20 = ""
+    for i in 1u64..=20u64 {
+        old_20.push("row_${i}\n")
+        if i == 12u64 {
+            new_20.push("row_12_edited\n")
+        } else {
+            new_20.push("row_${i}\n")
+        }
+    }
+    let compact_opts = glintdiff.model.DiffOptions { context_lines: 2u64 }
+    let d_compact = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/gap.rs",
+            old_path: "",
+            old_text: old_20.clone(),
+            new_text: new_20.clone(),
+        },
+        compact_opts,
+        empty_saved,
+        false,
+    )
+    assert d_compact.hunks.len() == 1u64
+    let before_hidden = d_compact.hunks[0u64].hidden_before
+    let after_hidden = d_compact.hidden_after
+    let before_lines = d_compact.hunks[0u64].lines.len()
+    assert before_hidden == 9u64
+    assert after_hidden == 6u64
+
+    let gaps: Map<u64, u64> = Map.new()
+    gaps.insert(0u64, 4u64)
+    gaps.insert(1u64, 3u64)
+    let exp_opts = glintdiff.model.DiffOptions {
+        context_lines: 2u64,
+        expanded_gaps: gaps,
+    }
+    let d_expanded = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/gap.rs",
+            old_path: "",
+            old_text: old_20,
+            new_text: new_20,
+        },
+        exp_opts,
+        empty_saved,
+        false,
+    )
+    assert d_expanded.hunks[0u64].hidden_before == 5u64
+    assert d_expanded.hidden_after == 3u64
+    assert d_expanded.hunks[0u64].lines.len() == before_lines + 7u64
+
+    // 4. Side-by-side zips a 2-delete + 3-add block cleanly into 3 rows
+    let sbs_old = "ctx_top\ndel_one\ndel_two\nctx_bot\n"
+    let sbs_new = "ctx_top\nadd_one\nadd_two\nadd_three\nctx_bot\n"
+    let d_sbs = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/sbs.rs",
+            old_path: "",
+            old_text: sbs_old,
+            new_text: sbs_new,
+        },
+        glintdiff.model.DiffOptions { context_lines: 1u64 },
+        empty_saved,
+        false,
+    )
+    assert d_sbs.hunks.len() == 1u64
+    let rows = d_sbs.hunks[0u64].side_by_side.view_of()
+    // 1 top context + 3 zipped change rows + 1 bottom context = 5 rows
+    assert rows.len() == 5u64
+    assert rows[0u64].has_left && rows[0u64].has_right && (rows[0u64].left.kind is .Context)
+    assert rows[1u64].has_left && rows[1u64].has_right
+    assert rows[1u64].left.content == "del_one" && rows[1u64].right.content == "add_one"
+    assert rows[2u64].has_left && rows[2u64].has_right
+    assert rows[2u64].left.content == "del_two" && rows[2u64].right.content == "add_two"
+    assert !rows[3u64].has_left && rows[3u64].has_right
+    assert rows[3u64].right.content == "add_three"
+    assert rows[4u64].has_left && rows[4u64].has_right && (rows[4u64].right.kind is .Context)
+}
+
+// =============================================================================
+// Unit Test 3: Real SQLite `.git/glintdiff.db` Roundtrip & Auto-Promotion
+// =============================================================================
+
+test "unit 3: SQLite glintdiff.db roundtrip, snapshot preservation, and hunk auto-promotion" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = glintdiff.store.db_path_for(tmp.path())
+
+        // Strictly read-only glance returns .None and does NOT create DB file
+        assert glintdiff.store.read_review_glance(db_path, "feat/checkout") is .None
+        assert !(std.sys.Fs.exists(db_path) ?? true)
+
+        // Schema + idempotent session creation
+        assert glintdiff.store.ensure_schema(db_path)
+        assert std.sys.Fs.exists(db_path) ?? false
+
+        let sid1 = glintdiff.store.get_or_create_session(
+            db_path,
+            glintdiff.store.SessionParams {
+                branch_name: "feat/checkout",
+                base_ref: "main",
+                merge_base_oid: "base0001",
+                head_oid: "head0001",
+                now_iso: "2026-06-01T10:00:00Z",
+            },
+        )
+        assert sid1 > 0i64
+        let sid2 = glintdiff.store.get_or_create_session(
+            db_path,
+            glintdiff.store.SessionParams {
+                branch_name: "feat/checkout",
+                base_ref: "main",
+                merge_base_oid: "base0001",
+                head_oid: "head0002",
+                now_iso: "2026-06-01T10:01:00Z",
+            },
+        )
+        assert sid2 == sid1
+
+        // save_file_review stores snapshot when Reviewed, and preserves it when later Flagged
+        let snap_v1 = std.bytes.of_str("fn price() -> i64 { 100 }\n")
+        let no_hunks: Vec<str> = []
+        assert glintdiff.store.save_file_review(
+            db_path,
+            sid1,
+            "src/pricing.rs",
+            .Reviewed,
+            "hash_v1",
+            snap_v1.view_of(),
+            true,
+            no_hunks.view_of(),
+            "2026-06-01T10:02:00Z",
+        )
+        let empty_snap: Vec<u8> = []
+        assert glintdiff.store.save_file_review(
+            db_path,
+            sid1,
+            "src/pricing.rs",
+            .Flagged,
+            "hash_v2",
+            empty_snap.view_of(),
+            false,
+            no_hunks.view_of(),
+            "2026-06-01T10:03:00Z",
+        )
+        let loaded_files = glintdiff.store.load_file_reviews(db_path, sid1)
+        assert loaded_files.get_view("src/pricing.rs") is .Some(_)
+        if loaded_files.get_view("src/pricing.rs") is .Some(rec) {
+            assert rec.status is .Flagged
+            assert rec.net_diff_hash == "hash_v2"
+            assert rec.has_snapshot
+            assert std.text.from_utf8_lossy(rec.last_reviewed_snapshot.view_of()) == "fn price() -> i64 { 100 }\n"
+        }
+
+        // save_hunk_review auto-promotes file to .Reviewed once all hunks are .Reviewed
+        let all_hunks: Vec<str> = ["hunk_hash_1", "hunk_hash_2"]
+        let auto_snap = std.bytes.of_str("auto promoted snapshot\n")
+        assert glintdiff.store.save_hunk_review(
+            db_path,
+            sid1,
+            "src/auto.rs",
+            "hunk_hash_1",
+            .Reviewed,
+            all_hunks.view_of(),
+            "auto_net_hash",
+            auto_snap.view_of(),
+            "2026-06-01T10:04:00Z",
+        )
+        let mid_files = glintdiff.store.load_file_reviews(db_path, sid1)
+        assert mid_files.get_view("src/auto.rs") is .None
+
+        assert glintdiff.store.save_hunk_review(
+            db_path,
+            sid1,
+            "src/auto.rs",
+            "hunk_hash_2",
+            .Reviewed,
+            all_hunks.view_of(),
+            "auto_net_hash",
+            auto_snap.view_of(),
+            "2026-06-01T10:05:00Z",
+        )
+        let promoted_files = glintdiff.store.load_file_reviews(db_path, sid1)
+        assert promoted_files.get_view("src/auto.rs") is .Some(_)
+        if promoted_files.get_view("src/auto.rs") is .Some(rec) {
+            assert rec.status is .Reviewed
+            assert rec.has_snapshot
+            assert std.text.from_utf8_lossy(rec.last_reviewed_snapshot.view_of()) == "auto promoted snapshot\n"
+        }
+
+        // Comment CRUD, replies, fold override, state reset of fold, glance, and delete
+        let c1 = glintdiff.store.save_comment(
+            db_path,
+            sid1,
+            glintdiff.model.CommentDraft {
+                editing_id: 0i64,
+                path: "src/pricing.rs",
+                anchor_kind: .Line,
+                side: .New,
+                start_line: 14u64,
+                end_line: 14u64,
+                hunk_hash: "hunk_hash_1",
+                label: "blocker",
+                blocking: true,
+                body: "Guard against zero denominator.",
+                snippet: "numerator / denominator",
+            },
+            "2026-06-01T10:06:00Z",
+        )
+        assert c1 > 0i64
+        let c2 = glintdiff.store.save_comment(
+            db_path,
+            sid1,
+            glintdiff.model.CommentDraft {
+                editing_id: 0i64,
+                path: "src/auto.rs",
+                anchor_kind: .File,
+                side: .New,
+                start_line: 1u64,
+                end_line: 1u64,
+                hunk_hash: "",
+                label: "nit",
+                blocking: false,
+                body: "Add doc comment.",
+                snippet: "",
+            },
+            "2026-06-01T10:06:30Z",
+        )
+        assert c2 > 0i64
+
+        let r1 = glintdiff.store.add_comment_reply(
+            db_path,
+            c1,
+            .Agent,
+            "coding-agent",
+            "Added explicit denominator == 0 check.",
+            "2026-06-01T10:07:00Z",
+        )
+        assert r1 > 0i64
+
+        // Hand-fold c1, verify fold=1, then transition state -> Resolved which resets collapsed to NULL (-1)
+        assert glintdiff.store.set_comment_fold(db_path, c1, 1i64)
+        let after_fold = glintdiff.store.load_comments(db_path, sid1)
+        assert after_fold.len() == 2u64
+        assert after_fold[0u64].collapsed == 1i64
+        assert glintdiff.store.is_comment_folded(after_fold[0u64])
+        assert after_fold[0u64].replies.len() == 1u64
+        assert after_fold[0u64].replies[0u64].author_kind is .Agent
+        assert glintdiff.store.has_new_reply(after_fold[0u64])
+
+        assert glintdiff.store.set_comment_state(db_path, c1, .Resolved, "2026-06-01T10:08:00Z")
+        let after_resolve = glintdiff.store.load_comments(db_path, sid1)
+        assert after_resolve[0u64].state is .Resolved
+        assert after_resolve[0u64].collapsed == -1i64
+        assert glintdiff.store.is_comment_folded(after_resolve[0u64])
+
+        // Hand-open a Resolved comment
+        assert glintdiff.store.set_comment_fold(db_path, c1, 0i64)
+        let after_unfold = glintdiff.store.load_comments(db_path, sid1)
+        assert after_unfold[0u64].collapsed == 0i64
+        assert !glintdiff.store.is_comment_folded(after_unfold[0u64])
+
+        // Read-only glance reflects 1 reviewed file, 1 flagged file, 1 open comment (c2)
+        let glance_opt = glintdiff.store.read_review_glance(db_path, "feat/checkout")
+        assert glance_opt is .Some(_)
+        if glance_opt is .Some(g) {
+            assert g.reviewed_files == 1u64
+            assert g.flagged_files == 1u64
+            assert g.open_comments == 1u64
+            assert g.last_opened_head == "head0002"
+        }
+
+        // Delete c1 and verify cascade removes it cleanly
+        assert glintdiff.store.delete_comment(db_path, c1)
+        let remaining = glintdiff.store.load_comments(db_path, sid1)
+        assert remaining.len() == 1u64
+        assert remaining[0u64].id == c2
+    }
+}
+
+// =============================================================================
+// Unit Test 4: File Triage & `.gitattributes` Precedence
+// =============================================================================
+
+test "unit 4: file triage buckets and .gitattributes precedence" {
+    let attrs_text = """
+        # Custom triage overrides
+        *.pb.rs linguist-generated
+        src/handwritten.pb.rs -linguist-generated
+        specs/*.txt linguist-documentation
+        assets/*.dat binary
+        vendor_custom/* linguist-vendored=true
+        """
+    let attrs = glintdiff.classify.parse_gitattributes(attrs_text)
+    assert attrs.rules.len() == 5u64
+
+    // .gitattributes rules & negative override precedence
+    assert glintdiff.classify.classify_path("gen/types.pb.rs", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("src/handwritten.pb.rs", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .Source
+    assert glintdiff.classify.classify_path("specs/protocol.txt", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .Docs
+    assert glintdiff.classify.classify_path("assets/weights.dat", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .GeneratedOrBinary
+    assert glintdiff.classify.classify_path("vendor_custom/lib.rs", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .GeneratedOrBinary
+
+    // Lockfiles, minified bundles, and vendored directories
+    assert glintdiff.classify.is_generated_or_lockfile("Cargo.lock")
+    assert glintdiff.classify.is_generated_or_lockfile("web/package-lock.json")
+    assert glintdiff.classify.is_generated_or_lockfile("pnpm-lock.yaml")
+    assert glintdiff.classify.is_generated_or_lockfile("package.lock")
+    assert glintdiff.classify.is_generated_or_lockfile("vendor/pkg/mod.go")
+    assert glintdiff.classify.is_generated_or_lockfile("dist/bundle.min.js")
+    assert glintdiff.classify.classify_path("Cargo.lock", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .GeneratedOrBinary
+
+    // Submodule always maps to ConfigAndBuild (even if flagged binary or inside vendor/)
+    assert glintdiff.classify.classify_path("vendor/submod", glintdiff.classify.ClassifyFlags { is_binary: true, is_submodule: true }, attrs) is .ConfigAndBuild
+
+    // Tests, Docs, ConfigAndBuild, and Source classification
+    assert glintdiff.classify.classify_path("tests/pricing_test.rs", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .Tests
+    assert glintdiff.classify.classify_path("web/cart.test.ts", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .Tests
+    assert glintdiff.classify.classify_path("README.md", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .Docs
+    assert glintdiff.classify.classify_path("docs/architecture.md", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .Docs
+    assert glintdiff.classify.classify_path("Cargo.toml", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path("package.blood", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path(".github/workflows/ci.yml", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .ConfigAndBuild
+    assert glintdiff.classify.classify_path("src/pricing.rs", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .Source
+    assert glintdiff.classify.classify_path("web/cart.ts", glintdiff.classify.ClassifyFlags { is_binary: false, is_submodule: false }, attrs) is .Source
+
+    // Dynamic StaleOrFlagged elevation via effective_bucket
+    let clean_stat = glintdiff.model.FileChangeStat {
+        path: "src/pricing.rs",
+        base_bucket: .Source,
+        status: .Unreviewed,
+        addressed_comments: 0u64,
+    }
+    assert glintdiff.classify.effective_bucket(clean_stat) is .Source
+
+    let stale_stat = glintdiff.model.FileChangeStat {
+        path: "src/pricing.rs",
+        base_bucket: .Source,
+        status: .Stale,
+    }
+    assert glintdiff.classify.effective_bucket(stale_stat) is .StaleOrFlagged
+
+    let flagged_stat = glintdiff.model.FileChangeStat {
+        path: "src/pricing.rs",
+        base_bucket: .Tests,
+        status: .Flagged,
+    }
+    assert glintdiff.classify.effective_bucket(flagged_stat) is .StaleOrFlagged
+
+    let addressed_stat = glintdiff.model.FileChangeStat {
+        path: "src/pricing.rs",
+        base_bucket: .Docs,
+        status: .Reviewed,
+        addressed_comments: 1u64,
+    }
+    assert glintdiff.classify.effective_bucket(addressed_stat) is .StaleOrFlagged
+}
+
+// =============================================================================
+// Unit Test 5: Comment Labels, Prefix Auto-Detection & Structured Export
+// =============================================================================
+
+test "unit 5: comment labels, prefix auto-detection, and structured exports" {
+    // Label name validation
+    assert glintdiff.store.is_valid_label_name("nit")
+    assert glintdiff.store.is_valid_label_name("blocker")
+    assert glintdiff.store.is_valid_label_name("perf-budget")
+    assert !glintdiff.store.is_valid_label_name("")
+    assert !glintdiff.store.is_valid_label_name("custom")
+    assert !glintdiff.store.is_valid_label_name("Note")
+    assert !glintdiff.store.is_valid_label_name("1digit")
+    assert !glintdiff.store.is_valid_label_name("bad_underscore")
+    assert !glintdiff.store.is_valid_label_name("abcdefghijklmnopqrstuvwxyz")
+
+    let custom: Vec<glintdiff.model.CommentLabelDef> = [
+        glintdiff.model.CommentLabelDef {
+            name: "perf",
+            display: "Perf",
+            blocks_default: false,
+            icon: .Lightbulb,
+            is_system: false,
+        },
+    ]
+
+    // Strict prefix auto-detection
+    let p_nit = glintdiff.store.parse_label_prefix("nit: rename variable", custom.view_of())
+    assert p_nit.matched && p_nit.label == "nit" && !p_nit.blocking && !p_nit.has_blocking_override && p_nit.rest == "rename variable"
+
+    let p_blk = glintdiff.store.parse_label_prefix("blocker: fix divide by zero", custom.view_of())
+    assert p_blk.matched && p_blk.label == "blocker" && p_blk.blocking && !p_blk.has_blocking_override && p_blk.rest == "fix divide by zero"
+
+    let p_chg = glintdiff.store.parse_label_prefix("change (blocking): clamp negative input", custom.view_of())
+    assert p_chg.matched && p_chg.label == "change" && p_chg.blocking && p_chg.has_blocking_override && p_chg.rest == "clamp negative input"
+
+    let p_nb = glintdiff.store.parse_label_prefix("blocker (non-blocking): track follow-up", custom.view_of())
+    assert p_nb.matched && p_nb.label == "blocker" && !p_nb.blocking && p_nb.has_blocking_override && p_nb.rest == "track follow-up"
+
+    let p_cust = glintdiff.store.parse_label_prefix("perf: avoid clone in loop", custom.view_of())
+    assert p_cust.matched && p_cust.label == "perf" && !p_cust.blocking
+
+    // Rejected prefixes
+    assert !glintdiff.store.parse_label_prefix("Note: uppercase prefix", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("https://glintdiff.dev", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("nit:missing-space", custom.view_of()).matched
+    assert !glintdiff.store.parse_label_prefix("unknown: foo", custom.view_of()).matched
+
+    // Canonical written formatting
+    assert glintdiff.store.format_written_comment("comment", false, "Looks good", custom.view_of()) == "Looks good"
+    assert glintdiff.store.format_written_comment("blocker", true, "Must fix", custom.view_of()) == "blocker: Must fix"
+    assert glintdiff.store.format_written_comment("change", true, "Clamp zero", custom.view_of()) == "change (blocking): Clamp zero"
+    assert glintdiff.store.format_written_comment("blocker", false, "Later", custom.view_of()) == "blocker (non-blocking): Later"
+
+    // Structured Export: verify blocker -> change -> question -> nit priority + include_resolved filtering
+    let files: Vec<glintdiff.model.FileChangeStat> = [
+        glintdiff.model.FileChangeStat {
+            path: "src/pricing.rs",
+            kind: .Modified,
+            additions: 12u64,
+            deletions: 3u64,
+            status: .Stale,
+            open_comments: 4u64,
+        },
+    ]
+    let comments: Vec<glintdiff.model.ReviewComment> = [
+        glintdiff.model.ReviewComment {
+            id: 1i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 10u64,
+            label: "nit",
+            blocking: false,
+            state: .Open,
+            body: "NIT_BODY_MARKER",
+        },
+        glintdiff.model.ReviewComment {
+            id: 2i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 20u64,
+            label: "question",
+            blocking: false,
+            state: .Open,
+            body: "QUESTION_BODY_MARKER",
+        },
+        glintdiff.model.ReviewComment {
+            id: 3i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 30u64,
+            label: "change",
+            blocking: false,
+            state: .Open,
+            body: "CHANGE_BODY_MARKER",
+        },
+        glintdiff.model.ReviewComment {
+            id: 4i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 40u64,
+            label: "blocker",
+            blocking: true,
+            state: .Open,
+            body: "BLOCKER_BODY_MARKER",
+        },
+        glintdiff.model.ReviewComment {
+            id: 5i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 50u64,
+            label: "comment",
+            blocking: false,
+            state: .Resolved,
+            body: "RESOLVED_BODY_MARKER",
+        },
+    ]
+
+    let ai_open = glintdiff.export.render_export(
+        glintdiff.export.ExportContext {
+            branch_name: "proj-142-totals",
+            base_ref: "main",
+            head_oid: "abcdef1234567890",
+            merge_base_oid: "1234567890abcdef",
+        },
+        files.view_of(),
+        comments.view_of(),
+        .AiPrompt,
+        false,
+        custom.view_of(),
+    )
+    assert ai_open.contains("# Code Review Feedback")
+    assert !ai_open.contains("RESOLVED_BODY_MARKER")
+    let pos_blk = (try ai_open.find("BLOCKER_BODY_MARKER")).ok() ?? 999999u64
+    let pos_chg = (try ai_open.find("CHANGE_BODY_MARKER")).ok() ?? 999999u64
+    let pos_q = (try ai_open.find("QUESTION_BODY_MARKER")).ok() ?? 999999u64
+    let pos_nit = (try ai_open.find("NIT_BODY_MARKER")).ok() ?? 999999u64
+    assert pos_blk < pos_chg && pos_chg < pos_q && pos_q < pos_nit
+
+    let ai_all = glintdiff.export.render_export(
+        glintdiff.export.ExportContext {
+            branch_name: "proj-142-totals",
+            base_ref: "main",
+            head_oid: "abcdef1234567890",
+            merge_base_oid: "1234567890abcdef",
+        },
+        files.view_of(),
+        comments.view_of(),
+        .AiPrompt,
+        true,
+        custom.view_of(),
+    )
+    assert ai_all.contains("RESOLVED_BODY_MARKER")
+
+    let md_out = glintdiff.export.render_export(
+        glintdiff.export.ExportContext {
+            branch_name: "proj-142-totals",
+            base_ref: "main",
+            head_oid: "abcdef1234567890",
+            merge_base_oid: "1234567890abcdef",
+        },
+        files.view_of(),
+        comments.view_of(),
+        .Markdown,
+        false,
+        custom.view_of(),
+    )
+    assert md_out.contains("# Code Review Report")
+    assert md_out.contains("## File Status Summary")
+    assert md_out.contains("### `src/pricing.rs`")
+    assert !md_out.contains("RESOLVED_BODY_MARKER")
+
+    let json_out = glintdiff.export.render_export(
+        glintdiff.export.ExportContext {
+            branch_name: "proj-142-totals",
+            base_ref: "main",
+            head_oid: "abcdef1234567890",
+            merge_base_oid: "1234567890abcdef",
+        },
+        files.view_of(),
+        comments.view_of(),
+        .Json,
+        false,
+        custom.view_of(),
+    )
+    let json_bytes = std.bytes.of_str(json_out)
+    let cur = std.json.Cursor.new(json_bytes.view_of())
+    assert cur.field("branch")?.as_str()? == "proj-142-totals"
+    let arr = cur.field("comments")?
+    let labels_in_json: Vec<str> = []
+    while arr.next_elem()? is .Some(item) {
+        labels_in_json.push(item.field("label")?.as_str()?)
+    }
+    assert labels_in_json.len() == 4u64
+    assert labels_in_json[0u64] == "blocker"
+    assert labels_in_json[1u64] == "change"
+    assert labels_in_json[2u64] == "question"
+    assert labels_in_json[3u64] == "nit"
+}
+
+// =============================================================================
+// Unit Test 6: AST Symbol Extraction, Changed-Symbol Diffing & `kind:` Filtering
+// =============================================================================
+
+test "unit 6: AST symbol extraction, changed-symbol diffing, kind prefix, and fuzzy match" {
+    // Rust extraction
+    let rs_src = "pub struct Invoice {\n    pub total: i64,\n}\n\npub fn compute_subtotal(x: i64) -> i64 {\n    x\n}\n\n#[test]\nfn basic_invoice_test() {\n    assert_eq!(1, 1);\n}\n"
+    let rs_syms = glintdiff.ast.extract_symbols("src/pricing.rs", rs_src)
+    let found_rs_struct = false
+    let found_rs_fn = false
+    let found_rs_test = false
+    for sym in rs_syms {
+        if sym.name == "Invoice" && (sym.kind is .Struct) { found_rs_struct = true }
+        if sym.name == "compute_subtotal" && (sym.kind is .Function) { found_rs_fn = true }
+        if sym.name == "basic_invoice_test" && (sym.kind is .Test) { found_rs_test = true }
+    }
+    assert found_rs_struct && found_rs_fn && found_rs_test
+
+    // Blood extraction
+    let blood_src = "pub struct ReviewItem {\n    pub id: u64 = 0\n}\n\npub enum Mode {\n    Fast\n    Full\n}\n\npub fn score_item(x: u64) -> u64 {\n    x + 1\n}\n"
+    let blood_syms = glintdiff.ast.extract_symbols("src/score.blood", blood_src)
+    let found_b_struct = false
+    let found_b_enum = false
+    let found_b_fn = false
+    for sym in blood_syms {
+        if sym.name == "ReviewItem" && (sym.kind is .Struct) { found_b_struct = true }
+        if sym.name == "Mode" && (sym.kind is .Enum) { found_b_enum = true }
+        if sym.name == "score_item" && (sym.kind is .Function) { found_b_fn = true }
+    }
+    assert found_b_struct && found_b_enum && found_b_fn
+
+    // TypeScript extraction
+    let ts_src = "export interface CartItem {\n  sku: string;\n}\n\nexport class CartStore {\n  addItem(item: CartItem) {}\n}\n\nexport function formatTotal(cents: number): string {\n  return '';\n}\n"
+    let ts_syms = glintdiff.ast.extract_symbols("web/cart.ts", ts_src)
+    let found_ts_iface = false
+    let found_ts_class = false
+    let found_ts_fn = false
+    for sym in ts_syms {
+        if sym.name == "CartItem" && (sym.kind is .Interface) { found_ts_iface = true }
+        if sym.name == "CartStore" && (sym.kind is .Class) { found_ts_class = true }
+        if sym.name == "formatTotal" && (sym.kind is .Function) { found_ts_fn = true }
+    }
+    assert found_ts_iface && found_ts_class && found_ts_fn
+
+    // Python extraction
+    let py_src = "class Ledger:\n    def reconcile(self, rows):\n        return len(rows)\n\ndef load_rows():\n    return []\n"
+    let py_syms = glintdiff.ast.extract_symbols("scripts/reconcile.py", py_src)
+    let found_py_class = false
+    let found_py_method = false
+    let found_py_fn = false
+    for sym in py_syms {
+        if sym.name == "Ledger" && (sym.kind is .Class) { found_py_class = true }
+        if sym.name == "reconcile" && (sym.kind is .Method) { found_py_method = true }
+        if sym.name == "load_rows" && (sym.kind is .Function) { found_py_fn = true }
+    }
+    assert found_py_class && found_py_method && found_py_fn
+
+    // diff_symbols detects Added (+), Modified (~), Removed (-), and Unchanged
+    let old_rs = "pub fn keep_me() -> i64 {\n    1\n}\n\npub fn modify_me() -> i64 {\n    2\n}\n\npub fn remove_me() -> i64 {\n    3\n}\n"
+    let new_rs = "pub fn keep_me() -> i64 {\n    1\n}\n\npub fn modify_me() -> i64 {\n    42\n}\n\npub fn add_me() -> i64 {\n    99\n}\n"
+    let empty_saved: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    let fd = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/ops.rs",
+            old_path: "",
+            old_text: old_rs.clone(),
+            new_text: new_rs.clone(),
+        },
+        glintdiff.model.DiffOptions {},
+        empty_saved,
+        false,
+    )
+    let diffed = glintdiff.ast.diff_symbols("src/ops.rs", old_rs, new_rs, fd)
+    let saw_keep = false
+    let saw_mod = false
+    let saw_add = false
+    let saw_rem = false
+    for sym in diffed {
+        if sym.name == "keep_me" && (sym.change is .Unchanged) { saw_keep = true }
+        if sym.name == "modify_me" && (sym.change is .Modified) && sym.change.badge() == "~" { saw_mod = true }
+        if sym.name == "add_me" && (sym.change is .Added) && sym.change.badge() == "+" { saw_add = true }
+        if sym.name == "remove_me" && (sym.change is .Removed) && sym.change.badge() == "-" && (sym.side is .Old) { saw_rem = true }
+    }
+    assert saw_keep && saw_mod && saw_add && saw_rem
+
+    // split_kind_prefix + filter_symbols
+    let (k1, q1) = glintdiff.ast.split_kind_prefix("fn:subtotal")
+    assert k1 is .Some(.Function) && q1 == "subtotal"
+    let (k2, q2) = glintdiff.ast.split_kind_prefix("struct:")
+    assert k2 is .Some(.Struct) && q2 == ""
+    let (k3, q3) = glintdiff.ast.split_kind_prefix("pricing")
+    assert k3 is .None && q3 == "pricing"
+
+    let filtered_fn = glintdiff.ast.filter_symbols(rs_syms.view_of(), "fn:subtotal")
+    assert filtered_fn.len() == 1u64
+    assert rs_syms[filtered_fn[0u64]].name == "compute_subtotal"
+
+    let filtered_struct = glintdiff.ast.filter_symbols(rs_syms.view_of(), "struct:")
+    assert filtered_struct.len() == 1u64
+    assert rs_syms[filtered_struct[0u64]].name == "Invoice"
+
+    // fuzzy_match_positions: contiguous substring first, else earliest subsequence
+    let pos_contig = glintdiff.ast.fuzzy_match_positions("compute_subtotal", "sub")
+    assert pos_contig is .Some(_)
+    if pos_contig is .Some(ps) {
+        assert ps.len() == 3u64
+        assert ps[0u64] == 8u64 && ps[1u64] == 9u64 && ps[2u64] == 10u64
+    }
+    let pos_subseq = glintdiff.ast.fuzzy_match_positions("compute_subtotal", "csb")
+    assert pos_subseq is .Some(_)
+    if pos_subseq is .Some(ps) {
+        assert ps.len() == 3u64
+        assert ps[0u64] == 0u64 && ps[1u64] == 8u64 && ps[2u64] == 10u64
+    }
+    assert glintdiff.ast.fuzzy_match_positions("subtotal", "xyz") is .None
+}
+
+// =============================================================================
+// Unit Test 7: Search, In-File Find, Overview Rail & Markdown/Image Previews
+// =============================================================================
+
+test "unit 7: in-file find, overview rail projection, markdown preview, and image pixel diff" {
+    // 1. In-file search: literal, case-insensitive, regex
+    let src_lines: Vec<glintdiff.model.SourceLine> = [
+        glintdiff.model.SourceLine { line_no: 1u64, content: "pub fn ComputeTotal(cents: i64) -> i64 {" },
+        glintdiff.model.SourceLine { line_no: 2u64, content: "    let total_01 = cents + 10;" },
+        glintdiff.model.SourceLine { line_no: 3u64, content: "    let TOTAL_02 = total_01 * 2;" },
+    ]
+    let lit_case = glintdiff.search.search_in_file(src_lines.view_of(), "total", glintdiff.search.SearchOpts { is_regex: false, case_sensitive: true })
+    assert lit_case.len() == 2u64
+    let lit_nocase = glintdiff.search.search_in_file(src_lines.view_of(), "total", glintdiff.search.SearchOpts { is_regex: false, case_sensitive: false })
+    assert lit_nocase.len() == 4u64
+    let rx_hits = glintdiff.search.search_in_file(src_lines.view_of(), "total_[0-9]+", glintdiff.search.SearchOpts { is_regex: true, case_sensitive: false })
+    assert rx_hits.len() == 3u64
+
+    // 2. Overview rail bucket clamping & overlapping hunk/tick merging
+    let marks = glintdiff.model.OverviewMarks {
+        total_rows: 100u64,
+        hunks: [
+            glintdiff.model.HunkBand {
+                start: 10u64,
+                end: 15u64,
+                kind: .Added,
+                reviewed: true,
+                first_line: 10u64,
+                target_row: 10u64,
+            },
+            glintdiff.model.HunkBand {
+                start: 12u64,
+                end: 18u64,
+                kind: .Deleted,
+                reviewed: false,
+                first_line: 12u64,
+                target_row: 12u64,
+            },
+        ],
+        ticks: [
+            glintdiff.model.OverviewTick { pos: 14u64, kind: .Comment, line: 14u64, target_row: 14u64 },
+            glintdiff.model.OverviewTick { pos: 14u64, kind: .FindMatch, line: 14u64, target_row: 14u64 },
+        ],
+    }
+    let clamped_lo = glintdiff.overview_rail.project_overview(marks, 0u64)
+    assert clamped_lo.len() == 1u64
+    let clamped_hi = glintdiff.overview_rail.project_overview(marks, 99999u64)
+    assert clamped_hi.len() == glintdiff.model.MAX_BUCKETS
+
+    let buckets = glintdiff.overview_rail.project_overview(marks, 10u64)
+    assert buckets.len() == 10u64
+    // Rows 10..18 map into bucket 1: Added + Deleted merge -> .Changed, reviewed -> false
+    assert buckets[1u64].has_hunk
+    assert buckets[1u64].hunk_kind is .Changed
+    assert !buckets[1u64].hunk_reviewed
+    assert buckets[1u64].has_comment
+    assert buckets[1u64].has_find
+    assert !buckets[0u64].has_hunk
+
+    // 3. Markdown preview parsing (heading, [!WARNING] alert, code fence, table, mermaid)
+    let md_doc = "# Pricing Guide\n\n> [!WARNING]\n> Never divide by zero.\n\n```rust\nlet x = 1;\n```\n\n| Tier | Discount |\n| --- | --- |\n| Pro | 15% |\n\n```mermaid\nflowchart LR\n    Cart --> Invoice\n```\n"
+    let blocks = glintdiff.preview.parse_markdown_preview(md_doc)
+    let saw_heading = false
+    let saw_warning = false
+    let saw_code = false
+    let saw_table_hdr = false
+    let saw_table_row = false
+    let saw_mermaid = false
+    for b in blocks {
+        match b.kind {
+            .Heading => {
+                if b.level == 1u64 && b.text == "Pricing Guide" { saw_heading = true }
+            }
+            .Alert => {
+                if b.alert_kind is .Warning && b.text.contains("Never divide by zero") { saw_warning = true }
+            }
+            .Code => {
+                if b.lang == "rust" && b.code_lines.len() == 1u64 { saw_code = true }
+            }
+            .TableRow => {
+                if b.level == 1u64 && b.cells.len() == 2u64 { saw_table_hdr = true }
+                if b.level == 0u64 && b.cells.len() == 2u64 && b.cells[0u64] == "Pro" { saw_table_row = true }
+            }
+            .Mermaid => {
+                if b.mermaid_nodes >= 2u64 && b.mermaid_edges >= 1u64 { saw_mermaid = true }
+            }
+            _ => {}
+        }
+    }
+    assert saw_heading && saw_warning && saw_code && saw_table_hdr && saw_table_row && saw_mermaid
+
+    // 4. Synthetic 2x2 PNG image pixel diffing via image.png_encode
+    let same_px = (12u8, 24u8, 36u8, 255u8)
+    let changed_px = (220u8, 80u8, 40u8, 255u8)
+    let old_png = make_solid_2x2_png(same_px, same_px, same_px, same_px)
+    let new_png = make_solid_2x2_png(same_px, same_px, same_px, changed_px)
+    assert old_png.len() > 0u64 && new_png.len() > 0u64
+
+    let preview = glintdiff.preview.build_image_preview("assets/icon.png", old_png.view_of(), new_png.view_of())
+    assert preview.error == ""
+    assert preview.has_old && preview.has_new
+    assert preview.old_w == 2u32 && preview.old_h == 2u32
+    assert preview.new_w == 2u32 && preview.new_h == 2u32
+    assert preview.diff_w == 2u32 && preview.diff_h == 2u32
+    assert preview.total_pixels == 4u64
+    assert preview.diff_pixels == 1u64
+    assert preview.diff_rgba.len() == 16u64
+    // Pixel 3 (offset 12..16) is highlighted bright magenta (236, 56, 152, 255)
+    assert preview.diff_rgba[12u64] == 236u8
+    assert preview.diff_rgba[13u64] == 56u8
+    assert preview.diff_rgba[14u64] == 152u8
+    assert preview.diff_rgba[15u64] == 255u8
+}
+
+// =============================================================================
+// Unit Test 8: End-to-End Real Git Repo + Demo Fixture (SinceLastReview, Blame, Commits, Refs)
+// =============================================================================
+
+test "unit 8: end-to-end demo git repo, stale hunks, SinceLastReview, commits, refs, and blame" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("glintdiff-e2e")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let demo_dir = std.path.join(tmp.path(), "demo-repo")
+        let repo_root = glintdiff.git_ops.create_demo_repo(demo_dir)
+
+        let loaded_msg = glintdiff.git_ops.load_repo_msg(repo_root, .BranchAndWorkingTree, "")
+        let app = glintdiff.state.initial_state(repo_root)
+        let _ = glintdiff.state.reduce(mut app, move loaded_msg)
+
+        assert app.repo_open
+        assert app.branch_name == "proj-142-totals"
+        assert app.base_ref == "main"
+        assert app.session_id > 0i64
+        assert app.comments.len() == 3u64
+        assert app.commits.len() >= 2u64
+        assert app.refs.len() >= 2u64
+
+        // Verify stale hunk on src/pricing.rs (2 hunks stayed Reviewed, hunk #3 became Stale)
+        let pricing_stat_opt = find_stat_by_path(app.changed_files.view_of(), "src/pricing.rs")
+        assert pricing_stat_opt is .Some(_)
+        if pricing_stat_opt is .Some(ps) {
+            assert ps.status is .Stale
+            assert ps.hunk_progress.reviewed_hunks >= 1u64
+            assert ps.hunk_progress.stale_hunks >= 1u64
+            assert ps.open_comments == 1u64
+            assert ps.addressed_comments == 1u64
+        }
+
+        // Load full diff for src/pricing.rs and verify per-hunk Reviewed vs Stale statuses
+        let pricing_diff_msg = glintdiff.git_ops.load_file_diff_msg(app, "src/pricing.rs")
+        let _ = glintdiff.state.reduce(mut app, move pricing_diff_msg)
+        assert app.current_diff.path == "src/pricing.rs"
+        let saw_reviewed_hunk = false
+        let saw_stale_hunk = false
+        for h in app.current_diff.hunks {
+            if h.status is .Reviewed { saw_reviewed_hunk = true }
+            if h.status is .Stale { saw_stale_hunk = true }
+        }
+        assert saw_reviewed_hunk && saw_stale_hunk
+
+        // Verify reviewed files from fixture (src/lib.rs & Cargo.toml) and web/cart.ts presence + comment
+        let lib_stat_opt = find_stat_by_path(app.changed_files.view_of(), "src/lib.rs")
+        assert lib_stat_opt is .Some(_)
+        if lib_stat_opt is .Some(ls) {
+            assert ls.status is .Reviewed
+        }
+        let cart_stat_opt = find_stat_by_path(app.changed_files.view_of(), "web/cart.ts")
+        assert cart_stat_opt is .Some(_)
+        if cart_stat_opt is .Some(cs) {
+            assert cs.open_comments == 1u64
+            // Mark web/cart.ts as Reviewed in .git/glintdiff.db and verify reload preserves .Reviewed
+            let db_path = glintdiff.store.db_path_for(app.git_common_dir)
+            let cart_bytes = std.sys.Fs.read(std.path.join(app.repo_root, "web/cart.ts")) ?? []
+            let empty_h: Vec<str> = []
+            assert glintdiff.store.save_file_review(
+                db_path,
+                app.session_id,
+                "web/cart.ts",
+                .Reviewed,
+                cs.net_diff_hash,
+                cart_bytes.view_of(),
+                true,
+                empty_h.view_of(),
+                glintdiff.git_ops.now_iso_utc(),
+            )
+        }
+
+        // Reload BranchAndWorkingTree to verify web/cart.ts is now .Reviewed
+        let reloaded_msg = glintdiff.git_ops.load_repo_msg(repo_root, .BranchAndWorkingTree, "")
+        let app2 = glintdiff.state.initial_state(repo_root)
+        let _ = glintdiff.state.reduce(mut app2, move reloaded_msg)
+        let cart_after_opt = find_stat_by_path(app2.changed_files.view_of(), "web/cart.ts")
+        assert cart_after_opt is .Some(_)
+        if cart_after_opt is .Some(cs2) {
+            assert cs2.status is .Reviewed
+        }
+
+        // DiffTarget.SinceLastReview shows src/pricing.rs (changed since snapshot) and hides reviewed unchanged files
+        let since_msg = glintdiff.git_ops.load_repo_msg(repo_root, .SinceLastReview, "")
+        let app_since = glintdiff.state.initial_state(repo_root)
+        let _ = glintdiff.state.reduce(mut app_since, move since_msg)
+        assert find_stat_by_path(app_since.changed_files.view_of(), "src/pricing.rs") is .Some(_)
+        assert find_stat_by_path(app_since.changed_files.view_of(), "src/lib.rs") is .None
+        assert find_stat_by_path(app_since.changed_files.view_of(), "web/cart.ts") is .None
+
+        // load_commit_detail_msg parses subject, trailers, and changed files
+        let cdetail_msg = glintdiff.git_ops.load_commit_detail_msg(app.repo_root, app.head_oid)
+        let _ = glintdiff.state.reduce(mut app, move cdetail_msg)
+        assert app.selected_commit.summary.subject.contains("enterprise tier")
+        assert app.selected_commit.trailers.len() >= 2u64
+        assert app.selected_commit.files.len() >= 5u64
+
+        // load_blame_msg returns committed Niklas lines plus uncommitted working-tree lines on src/pricing.rs
+        let blame_msg = glintdiff.git_ops.load_blame_msg(app, "src/pricing.rs", "")
+        let _ = glintdiff.state.reduce(mut app, move blame_msg)
+        assert app.blame_lines.len() > 20u64
+        let saw_committed = false
+        let saw_uncommitted = false
+        for bl in app.blame_lines {
+            if !bl.uncommitted && bl.author == "Niklas" { saw_committed = true }
+            if bl.uncommitted { saw_uncommitted = true }
+        }
+        assert saw_committed && saw_uncommitted
+    }
+}

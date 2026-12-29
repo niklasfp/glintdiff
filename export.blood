@@ -1,0 +1,630 @@
+namespace glintdiff.export
+
+// =============================================================================
+// Review Exporter (AI Prompt, Markdown Report, Pretty JSON)
+// =============================================================================
+
+priv fn short_oid(oid: str) -> str {
+    if oid.len() <= 8 { return oid.clone() }
+    let end = oid.floor_char_boundary(8)
+    let v: view str = oid[0..end]
+    v.to_owned()
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            b.push_byte(c - 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if al < bl { return .Less }
+    if al > bl { return .Greater }
+    .Equal
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+/// Priority ordering for AI prompts: blocking first, then label rank
+/// (`blocker` -> `change` -> `question` -> `nit` -> `comment` -> custom),
+/// then path, start_line, and id.
+priv fn compare_comments_priority(
+    a: glintdiff.model.ReviewComment,
+    b: glintdiff.model.ReviewComment,
+) -> Ordering {
+    let ab: u64 = if a.blocking { 0 } else { 1 }
+    let bb: u64 = if b.blocking { 0 } else { 1 }
+    let cb = cmp_u64(ab, bb)
+    if !(cb is .Equal) { return cb }
+
+    let cr = cmp_u64(glintdiff.store.label_rank(a.label), glintdiff.store.label_rank(b.label))
+    if !(cr is .Equal) { return cr }
+
+    let cp = cmp_str(a.path, b.path)
+    if !(cp is .Equal) { return cp }
+
+    let cl = cmp_u64(a.start_line, b.start_line)
+    if !(cl is .Equal) { return cl }
+
+    cmp_i64(a.id, b.id)
+}
+
+/// File-grouped ordering for Markdown reports: branch-level first, then by path,
+/// then start_line, label rank, and id.
+priv fn compare_comments_by_file(
+    a: glintdiff.model.ReviewComment,
+    b: glintdiff.model.ReviewComment,
+) -> Ordering {
+    let a_branch: u64 = if a.anchor_kind is .Branch || a.path == "" { 0 } else { 1 }
+    let b_branch: u64 = if b.anchor_kind is .Branch || b.path == "" { 0 } else { 1 }
+    let cbr = cmp_u64(a_branch, b_branch)
+    if !(cbr is .Equal) { return cbr }
+
+    let cp = cmp_str(a.path, b.path)
+    if !(cp is .Equal) { return cp }
+
+    let cl = cmp_u64(a.start_line, b.start_line)
+    if !(cl is .Equal) { return cl }
+
+    let cr = cmp_u64(glintdiff.store.label_rank(a.label), glintdiff.store.label_rank(b.label))
+    if !(cr is .Equal) { return cr }
+
+    cmp_i64(a.id, b.id)
+}
+
+priv fn format_anchor(c: glintdiff.model.ReviewComment) -> str {
+    let side_suffix = if c.side is .Old { " (old)" } else { "" }
+    match c.anchor_kind {
+        .Branch => "Branch-level"
+        .File => if c.path != "" { c.path.clone() } else { "Branch-level" }
+        .Hunk => {
+            if c.start_line > 0 {
+                "${c.path}:${c.start_line} (hunk)$side_suffix"
+            } else {
+                "${c.path} (hunk)$side_suffix"
+            }
+        }
+        .Line => {
+            if c.start_line > 0 {
+                "${c.path}:${c.start_line}$side_suffix"
+            } else {
+                "${c.path}$side_suffix"
+            }
+        }
+        .Range => {
+            if c.end_line > c.start_line {
+                "${c.path}:${c.start_line}-${c.end_line}$side_suffix"
+            } else if c.start_line > 0 {
+                "${c.path}:${c.start_line}$side_suffix"
+            } else {
+                "${c.path}$side_suffix"
+            }
+        }
+    }
+}
+
+priv fn escape_md_cell(s: str) -> str {
+    s.replace("|", "\\|")
+}
+
+priv fn filter_comment_indices(
+    comments: [glintdiff.model.ReviewComment],
+    include_resolved: bool,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..comments.len() {
+        if include_resolved || !(comments[i].state is .Resolved) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn write_reply_author(mut out: std.bytes.Bytes, r: glintdiff.model.CommentReply) {
+    if r.author_name != "" {
+        out.push_str(r.author_name)
+    } else {
+        out.push_str(r.author_kind.db_str())
+    }
+}
+
+priv fn write_ai_comment(
+    mut out: std.bytes.Bytes,
+    rank_num: u64,
+    c: glintdiff.model.ReviewComment,
+    custom_labels: [glintdiff.model.CommentLabelDef],
+) {
+    let anchor = format_anchor(c)
+    let written = glintdiff.store.format_written_comment(c.label, c.blocking, c.body, custom_labels)
+    let tag = ascii_upper(c.label)
+
+    out.push_str("### ")
+    out.push_u64(rank_num)
+    out.push_str(". [")
+    out.push_str(tag)
+    if c.blocking && c.label != "blocker" {
+        out.push_str(" · BLOCKING")
+    } else if !c.blocking && c.label == "blocker" {
+        out.push_str(" · NON-BLOCKING")
+    }
+    out.push_str("] `")
+    out.push_str(anchor)
+    out.push_str("` (")
+    out.push_str(c.state.label())
+    out.push_str(")\n\n")
+
+    if c.snippet != "" {
+        out.push_str("```\n")
+        out.push_str(c.snippet)
+        if !c.snippet.ends_with("\n") {
+            out.push_byte('\n')
+        }
+        out.push_str("```\n\n")
+    }
+
+    out.push_str(written)
+    out.push_str("\n\n")
+
+    if c.replies.len() > 0 {
+        out.push_str("**Replies:**\n")
+        for r in c.replies {
+            out.push_str("- **")
+            write_reply_author(mut out, r)
+            out.push_str("** (")
+            out.push_str(r.author_kind.db_str())
+            if r.created_at != "" {
+                out.push_str(", ")
+                out.push_str(r.created_at)
+            }
+            out.push_str("): ")
+            out.push_str(r.body)
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    }
+}
+
+pub struct ExportContext {
+    pub branch_name: str
+    pub base_ref: str
+    pub head_oid: str
+    pub merge_base_oid: str
+}
+
+priv fn render_ai_prompt(
+    ctx: ExportContext,
+    files: [glintdiff.model.FileChangeStat],
+    comments: [glintdiff.model.ReviewComment],
+    include_resolved: bool,
+    custom_labels: [glintdiff.model.CommentLabelDef],
+) -> str {
+    let indices = filter_comment_indices(comments, include_resolved)
+    indices.sort_by { ia, ib => compare_comments_priority(comments[ia], comments[ib]) }
+
+    let reviewed_cnt: u64 = 0
+    let attention_cnt: u64 = 0
+    let unreviewed_cnt: u64 = 0
+    for f in files {
+        match f.status {
+            .Reviewed => reviewed_cnt += 1
+            .Stale | .Flagged | .Question => attention_cnt += 1
+            .Unreviewed => unreviewed_cnt += 1
+        }
+    }
+
+    let blocking_cnt: u64 = 0
+    let open_cnt: u64 = 0
+    let addressed_cnt: u64 = 0
+    let resolved_cnt: u64 = 0
+    for idx in indices {
+        if comments[idx].blocking { blocking_cnt += 1 }
+        match comments[idx].state {
+            .Open => open_cnt += 1
+            .Addressed => addressed_cnt += 1
+            .Resolved => resolved_cnt += 1
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("# Code Review Feedback\n\n")
+    out.push_str("Please address the following code review feedback on branch `")
+    out.push_str(ctx.branch_name)
+    out.push_str("` (base: `")
+    out.push_str(ctx.base_ref)
+    out.push_str("`, head: `")
+    out.push_str(short_oid(ctx.head_oid))
+    out.push_str("`, merge-base: `")
+    out.push_str(short_oid(ctx.merge_base_oid))
+    out.push_str("`).\n\n")
+
+    out.push_str("## Review Summary\n")
+    out.push_str("- Changed files: ")
+    out.push_u64(files.len())
+    out.push_str(" (")
+    out.push_u64(reviewed_cnt)
+    out.push_str(" reviewed, ")
+    out.push_u64(attention_cnt)
+    out.push_str(" needing attention, ")
+    out.push_u64(unreviewed_cnt)
+    out.push_str(" unreviewed)\n")
+
+    out.push_str("- Comments: ")
+    out.push_u64(indices.len())
+    out.push_str(" (")
+    out.push_u64(blocking_cnt)
+    out.push_str(" blocking, ")
+    out.push_u64(open_cnt)
+    out.push_str(" open, ")
+    out.push_u64(addressed_cnt)
+    out.push_str(" addressed")
+    if include_resolved {
+        out.push_str(", ")
+        out.push_u64(resolved_cnt)
+        out.push_str(" resolved")
+    }
+    out.push_str(")\n\n")
+
+    if attention_cnt > 0 {
+        out.push_str("## Files Needing Attention\n")
+        for f in files {
+            if f.status.is_attention_needed() {
+                out.push_str("- `[")
+                out.push_str(f.status.badge())
+                out.push_str("]` `")
+                out.push_str(f.path)
+                out.push_str("` (+")
+                out.push_u64(f.additions)
+                out.push_str("/-")
+                out.push_u64(f.deletions)
+                out.push_str(") — ")
+                out.push_str(f.status.label())
+                out.push_byte('\n')
+            }
+        }
+        out.push_byte('\n')
+    }
+
+    out.push_str("## Prioritized Comments\n\n")
+    if indices.len() == 0 {
+        out.push_str("_No review comments match the current export filter._\n\n")
+    } else {
+        for pos in 0..indices.len() {
+            write_ai_comment(mut out, pos + 1, comments[indices[pos]], custom_labels)
+        }
+    }
+
+    out.push_str("## Instructions\n")
+    out.push_str("Address blocking comments first (`blocker` and blocking overrides), followed by `change`, `question`, and `nit` items. Keep changes focused and preserve passing tests.\n")
+    out.to_str() ?? ""
+}
+
+priv fn comment_group_key(c: glintdiff.model.ReviewComment) -> str {
+    if c.anchor_kind is .Branch || c.path == "" {
+        "Branch-level"
+    } else {
+        c.path.clone()
+    }
+}
+
+priv fn write_md_comment(
+    mut out: std.bytes.Bytes,
+    c: glintdiff.model.ReviewComment,
+    custom_labels: [glintdiff.model.CommentLabelDef],
+) {
+    let anchor = format_anchor(c)
+    let written = glintdiff.store.format_written_comment(c.label, c.blocking, c.body, custom_labels)
+    out.push_str("- **[")
+    out.push_str(c.label)
+    if c.blocking {
+        out.push_str(" · blocking")
+    }
+    out.push_str("]** `")
+    out.push_str(anchor)
+    out.push_str("` _(")
+    out.push_str(c.state.label())
+    out.push_str(")_ — ")
+    out.push_str(written)
+    out.push_byte('\n')
+
+    if c.snippet != "" {
+        out.push_str("\n  ```\n")
+        let slines = c.snippet.lines()
+        for sl in slines {
+            out.push_str("  ")
+            out.push_str(sl)
+            out.push_byte('\n')
+        }
+        out.push_str("  ```\n")
+    }
+
+    for r in c.replies {
+        out.push_str("  - **")
+        write_reply_author(mut out, r)
+        out.push_str("** (")
+        out.push_str(r.author_kind.db_str())
+        if r.created_at != "" {
+            out.push_str(", ")
+            out.push_str(r.created_at)
+        }
+        out.push_str("): ")
+        out.push_str(r.body)
+        out.push_byte('\n')
+    }
+}
+
+priv fn render_markdown(
+    ctx: ExportContext,
+    files: [glintdiff.model.FileChangeStat],
+    comments: [glintdiff.model.ReviewComment],
+    include_resolved: bool,
+    custom_labels: [glintdiff.model.CommentLabelDef],
+) -> str {
+    let indices = filter_comment_indices(comments, include_resolved)
+    indices.sort_by { ia, ib => compare_comments_by_file(comments[ia], comments[ib]) }
+
+    let total_add: u64 = 0
+    let total_del: u64 = 0
+    for f in files {
+        total_add += f.additions
+        total_del += f.deletions
+    }
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("# Code Review Report — `")
+    out.push_str(ctx.branch_name)
+    out.push_str("`\n\n")
+
+    out.push_str("- **Base ref:** `")
+    out.push_str(ctx.base_ref)
+    out.push_str("`\n")
+    out.push_str("- **HEAD:** `")
+    out.push_str(ctx.head_oid)
+    out.push_str("`\n")
+    out.push_str("- **Merge-base:** `")
+    out.push_str(ctx.merge_base_oid)
+    out.push_str("`\n")
+    out.push_str("- **Files changed:** ")
+    out.push_u64(files.len())
+    out.push_str(" (+")
+    out.push_u64(total_add)
+    out.push_str(" / -")
+    out.push_u64(total_del)
+    out.push_str(")\n")
+    out.push_str("- **Comments exported:** ")
+    out.push_u64(indices.len())
+    out.push_str("\n\n")
+
+    out.push_str("## File Status Summary\n\n")
+    if files.len() == 0 {
+        out.push_str("_No changed files._\n\n")
+    } else {
+        out.push_str("| Status | File | Kind | Changes | Comments |\n")
+        out.push_str("| --- | --- | --- | --- | --- |\n")
+        for f in files {
+            out.push_str("| ")
+            out.push_str(f.status.label())
+            out.push_str(" | `")
+            out.push_str(escape_md_cell(f.path))
+            out.push_str("` | ")
+            out.push_str(f.kind.badge(false))
+            out.push_str(" | +")
+            out.push_u64(f.additions)
+            out.push_str(" / -")
+            out.push_u64(f.deletions)
+            out.push_str(" | ")
+            out.push_u64(f.open_comments)
+            if f.addressed_comments > 0 {
+                out.push_str(" open, ")
+                out.push_u64(f.addressed_comments)
+                out.push_str(" addressed")
+            }
+            out.push_str(" |\n")
+        }
+        out.push_byte('\n')
+    }
+
+    out.push_str("## Review Comments\n\n")
+    if indices.len() == 0 {
+        out.push_str("_No comments exported._\n")
+        return out.to_str() ?? ""
+    }
+
+    let cur_group = ""
+    let has_group = false
+    for idx in indices {
+        let group_key = comment_group_key(comments[idx])
+        if !has_group || group_key != cur_group {
+            if has_group {
+                out.push_byte('\n')
+            }
+            out.push_str("### `")
+            out.push_str(group_key)
+            out.push_str("`\n\n")
+            cur_group = move group_key
+            has_group = true
+        }
+        write_md_comment(mut out, comments[idx], custom_labels)
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn write_json_comment(
+    mut w: std.json.Writer,
+    c: glintdiff.model.ReviewComment,
+    custom_labels: [glintdiff.model.CommentLabelDef],
+) {
+    let written = glintdiff.store.format_written_comment(c.label, c.blocking, c.body, custom_labels)
+    w.begin_object()
+    w.field_i64("id", c.id)
+    w.field_str("path", c.path)
+    w.field_str("anchor_kind", c.anchor_kind.db_str())
+    w.field_str("side", c.side.db_str())
+    w.field_u64("start_line", c.start_line)
+    w.field_u64("end_line", c.end_line)
+    w.field_str("hunk_hash", c.hunk_hash)
+    w.field_str("label", c.label)
+    w.field_bool("blocking", c.blocking)
+    w.field_str("state", c.state.db_str())
+    w.field_str("written", written)
+    w.field_str("body", c.body)
+    w.field_str("snippet", c.snippet)
+    w.field_str("created_at", c.created_at)
+    w.field_str("updated_at", c.updated_at)
+
+    w.key("replies")
+    w.begin_array()
+    for r in c.replies {
+        w.begin_object()
+        w.field_i64("id", r.id)
+        w.field_str("author_kind", r.author_kind.db_str())
+        w.field_str("author_name", r.author_name)
+        w.field_str("body", r.body)
+        w.field_str("created_at", r.created_at)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn render_json(
+    ctx: ExportContext,
+    files: [glintdiff.model.FileChangeStat],
+    comments: [glintdiff.model.ReviewComment],
+    include_resolved: bool,
+    custom_labels: [glintdiff.model.CommentLabelDef],
+) -> str {
+    let indices = filter_comment_indices(comments, include_resolved)
+    indices.sort_by { ia, ib => compare_comments_priority(comments[ia], comments[ib]) }
+
+    let reviewed_cnt: u64 = 0
+    let stale_cnt: u64 = 0
+    let flagged_cnt: u64 = 0
+    let question_cnt: u64 = 0
+    let unreviewed_cnt: u64 = 0
+    for f in files {
+        match f.status {
+            .Reviewed => reviewed_cnt += 1
+            .Stale => stale_cnt += 1
+            .Flagged => flagged_cnt += 1
+            .Question => question_cnt += 1
+            .Unreviewed => unreviewed_cnt += 1
+        }
+    }
+
+    let blocking_cnt: u64 = 0
+    for idx in indices {
+        if comments[idx].blocking { blocking_cnt += 1 }
+    }
+
+    let w = std.json.Writer.with_capacity(2048)
+    w.begin_object()
+    w.field_str("branch", ctx.branch_name)
+    w.field_str("base_ref", ctx.base_ref)
+    w.field_str("head_oid", ctx.head_oid)
+    w.field_str("merge_base_oid", ctx.merge_base_oid)
+    w.field_bool("include_resolved", include_resolved)
+
+    w.key("summary")
+    w.begin_object()
+    w.field_u64("total_files", files.len())
+    w.field_u64("reviewed_files", reviewed_cnt)
+    w.field_u64("stale_files", stale_cnt)
+    w.field_u64("flagged_files", flagged_cnt)
+    w.field_u64("question_files", question_cnt)
+    w.field_u64("unreviewed_files", unreviewed_cnt)
+    w.field_u64("total_comments", indices.len())
+    w.field_u64("blocking_comments", blocking_cnt)
+    w.end_object()
+
+    w.key("files")
+    w.begin_array()
+    for f in files {
+        w.begin_object()
+        w.field_str("path", f.path)
+        if f.old_path != "" {
+            w.field_str("old_path", f.old_path)
+        }
+        w.field_str("kind", f.kind.badge(false))
+        w.field_str("status", f.status.label())
+        w.field_u64("additions", f.additions)
+        w.field_u64("deletions", f.deletions)
+        w.field_bool("is_binary", f.is_binary)
+        w.field_str("net_diff_hash", f.net_diff_hash)
+        w.field_u64("open_comments", f.open_comments)
+        w.field_u64("addressed_comments", f.addressed_comments)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("comments")
+    w.begin_array()
+    for idx in indices {
+        write_json_comment(mut w, comments[idx], custom_labels)
+    }
+    w.end_array()
+    w.end_object()
+
+    let compact = std.json.Writer.finish(move w)
+    std.json.format_pretty(compact) ?? compact
+}
+
+/// Renders a code review export in the requested `ExportFormat` (`.AiPrompt`, `.Markdown`, or `.Json`).
+pub fn render_export(
+    ctx: ExportContext,
+    files: [glintdiff.model.FileChangeStat],
+    comments: [glintdiff.model.ReviewComment],
+    format: glintdiff.model.ExportFormat,
+    include_resolved: bool,
+    custom_labels: [glintdiff.model.CommentLabelDef],
+) -> str {
+    match format {
+        .AiPrompt => render_ai_prompt(
+            ctx,
+            files,
+            comments,
+            include_resolved,
+            custom_labels,
+        )
+        .Markdown => render_markdown(
+            ctx,
+            files,
+            comments,
+            include_resolved,
+            custom_labels,
+        )
+        .Json => render_json(
+            ctx,
+            files,
+            comments,
+            include_resolved,
+            custom_labels,
+        )
+    }
+}

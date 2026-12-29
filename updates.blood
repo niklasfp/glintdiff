@@ -1,0 +1,1647 @@
+namespace glintdiff.updates
+
+// =============================================================================
+// Auto-Updater Constants & Platform Target Mapping
+// =============================================================================
+
+pub const APP_NAME: str = "glintdiff"
+pub const ARTIFACT_NAME: str = "glintdiff"
+pub const SIGNING_DOMAIN: str = "rune-update-v1"
+pub const MAX_MANIFEST_BYTES: u64 = 262_144
+pub const DEFAULT_WEB_BASE: str = "https://github.com/niklasfp/glintdiff"
+pub const RELEASES_PAGE_URL: str = "https://github.com/niklasfp/glintdiff/releases/latest"
+
+/// Returns the ordered list of preferred GlintDiff GUI release target keys
+/// for a given operating system name and CPU architecture.
+pub fn preferred_gui_targets(os_name: str, arch: str) -> Vec<str> {
+    let os_low = ascii_lower(os_name.trim())
+    let arch_low = ascii_lower(arch.trim())
+
+    if os_low == "macos" || os_low == "darwin" {
+        if arch_low == "aarch64" || arch_low == "arm64" {
+            return ["darwin-aarch64"]
+        }
+        if arch_low == "x86_64" || arch_low == "amd64" {
+            return ["darwin-x86_64"]
+        }
+        return []
+    }
+
+    if os_low == "linux" {
+        if arch_low == "x86_64" || arch_low == "amd64" {
+            return ["linux-x86_64-zst", "linux-x86_64"]
+        }
+        if arch_low == "aarch64" || arch_low == "arm64" {
+            return ["linux-aarch64-zst", "linux-aarch64"]
+        }
+        return []
+    }
+
+    if os_low == "windows" || os_low == "win32" {
+        if arch_low == "x86_64" || arch_low == "amd64" {
+            return ["windows-x86_64"]
+        }
+        if arch_low == "aarch64" || arch_low == "arm64" {
+            return ["windows-aarch64"]
+        }
+        return []
+    }
+
+    []
+}
+
+/// Returns the ordered list of preferred GlintDiff GUI release target keys for the current host.
+pub fn current_gui_targets() -> Vec<str> {
+    let os_name = current_os_name()
+    let arch_name = match std.os.host_arch_raw() {
+        .Some(.Aarch64) => "aarch64"
+        .Some(.X86_64) => "x86_64"
+        .None => ""
+    }
+    preferred_gui_targets(os_name, arch_name)
+}
+
+priv fn current_os_name() -> str {
+    match std.os.target() {
+        .MacOs => "macos"
+        .Linux => "linux"
+        .Windows => "windows"
+        .Wasm => "wasm"
+    }
+}
+
+priv fn target_key_to_os_name(target_key: str) -> str {
+    if target_key.starts_with("darwin-") { return "macos" }
+    if target_key.starts_with("linux-") { return "linux" }
+    if target_key.starts_with("windows-") { return "windows" }
+    current_os_name()
+}
+
+// =============================================================================
+// SemVer 2.0.0 Parser & Comparator
+// =============================================================================
+
+@derive(Eq, Show)
+pub struct SemVer {
+    pub major: u64 = 0
+    pub minor: u64 = 0
+    pub patch: u64 = 0
+    pub pre: str = ""
+}
+
+/// Parses a SemVer 2.0.0 version string, stripping an optional single leading `v`
+/// and optional `+build` metadata, validating 3 canonical numeric parts and an
+/// optional non-empty `-prerelease` section.
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let n = raw.len()
+    if n == 0 { return .None }
+
+    let start: u64 = if raw.byte(0) == 'v' { 1 } else { 0 }
+    if start >= n { return .None }
+
+    // Locate optional '+' build metadata and validate it strictly.
+    let plus_pos = find_byte_between(raw, start, n, '+')
+    let core_pre_end = match plus_pos {
+        .Some(p) => {
+            if p + 1 >= n { return .None }
+            if !is_valid_build_meta(raw, p + 1, n) { return .None }
+            p
+        }
+        .None => n
+    }
+
+    // Locate optional '-' prerelease separator.
+    let dash_pos = find_byte_between(raw, start, core_pre_end, '-')
+    let core_end = match dash_pos {
+        .Some(d) => d
+        .None => core_pre_end
+    }
+
+    let pre = match dash_pos {
+        .Some(d) => {
+            if d + 1 >= core_pre_end { return .None }
+            if !is_valid_prerelease(raw, d + 1, core_pre_end) { return .None }
+            let pre_view: view str = raw[d + 1..core_pre_end]
+            pre_view.to_owned()
+        }
+        .None => ""
+    }
+
+    // Split core into exactly 3 dot-separated canonical numeric parts.
+    let dot1 = match find_byte_between(raw, start, core_end, '.') {
+        .Some(i) => i
+        .None => return .None
+    }
+    let dot2 = match find_byte_between(raw, dot1 + 1, core_end, '.') {
+        .Some(i) => i
+        .None => return .None
+    }
+    if find_byte_between(raw, dot2 + 1, core_end, '.').is_some() {
+        return .None
+    }
+
+    let .Some(major) = parse_canonical_u64_range(raw, start, dot1) else { return .None }
+    let .Some(minor) = parse_canonical_u64_range(raw, dot1 + 1, dot2) else { return .None }
+    let .Some(patch) = parse_canonical_u64_range(raw, dot2 + 1, core_end) else { return .None }
+
+    .Some(SemVer { major, minor, patch, pre: move pre })
+}
+
+/// Returns true if `raw` parses as valid SemVer 2.0.0 with a non-empty prerelease suffix.
+pub fn is_prerelease(raw: str) -> bool {
+    match parse_semver(raw) {
+        .Some(v) => v.pre != ""
+        .None => false
+    }
+}
+
+/// Compares two SemVer 2.0.0 strings per section 11 of the SemVer 2.0.0 specification.
+/// Returns `.None` if either version string is invalid.
+pub fn compare_semver(a: str, b: str) -> Option<Ordering> {
+    let .Some(va) = parse_semver(a) else { return .None }
+    let .Some(vb) = parse_semver(b) else { return .None }
+
+    if va.major < vb.major { return .Some(.Less) }
+    if va.major > vb.major { return .Some(.Greater) }
+    if va.minor < vb.minor { return .Some(.Less) }
+    if va.minor > vb.minor { return .Some(.Greater) }
+    if va.patch < vb.patch { return .Some(.Less) }
+    if va.patch > vb.patch { return .Some(.Greater) }
+
+    if va.pre == "" && vb.pre == "" { return .Some(.Equal) }
+    if va.pre == "" && vb.pre != "" { return .Some(.Greater) }
+    if va.pre != "" && vb.pre == "" { return .Some(.Less) }
+
+    let pa = va.pre.split(".")
+    let pb = vb.pre.split(".")
+    let common = if pa.len() < pb.len() { pa.len() } else { pb.len() }
+
+    for i in 0u64..common {
+        let ord = compare_pre_ident(pa[i], pb[i])
+        if !(ord is .Equal) {
+            return .Some(ord)
+        }
+    }
+
+    if pa.len() < pb.len() { return .Some(.Less) }
+    if pa.len() > pb.len() { return .Some(.Greater) }
+    .Some(.Equal)
+}
+
+priv fn compare_pre_ident(a: str, b: str) -> Ordering {
+    let a_num = is_all_ascii_digits(a)
+    let b_num = is_all_ascii_digits(b)
+    if a_num && b_num {
+        if a.len() < b.len() { return .Less }
+        if a.len() > b.len() { return .Greater }
+        return std.text.cmp(a, b)
+    }
+    if a_num && !b_num { return .Less }
+    if !a_num && b_num { return .Greater }
+    std.text.cmp(a, b)
+}
+
+priv fn is_valid_prerelease(s: str, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let start = from
+    while start <= to {
+        let dot = find_byte_between(s, start, to, '.')
+        let end = match dot {
+            .Some(d) => d
+            .None => to
+        }
+        let seg_len = end - start
+        if seg_len == 0 { return false }
+        let all_digits = true
+        for i in start..end {
+            let b = s.byte(i)
+            let is_dig = b >= '0' && b <= '9'
+            let is_alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-'
+            if !is_dig && !is_alpha { return false }
+            if !is_dig { all_digits = false }
+        }
+        if all_digits && seg_len > 1 && s.byte(start) == '0' {
+            return false
+        }
+        match dot {
+            .Some(d) => {
+                if d + 1 >= to { return false }
+                start = d + 1
+            }
+            .None => break
+        }
+    }
+    true
+}
+
+priv fn is_valid_build_meta(s: str, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let start = from
+    while start <= to {
+        let dot = find_byte_between(s, start, to, '.')
+        let end = match dot {
+            .Some(d) => d
+            .None => to
+        }
+        if end == start { return false }
+        for i in start..end {
+            let b = s.byte(i)
+            let ok = (b >= '0' && b <= '9')
+                || (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || b == '-'
+            if !ok { return false }
+        }
+        match dot {
+            .Some(d) => {
+                if d + 1 >= to { return false }
+                start = d + 1
+            }
+            .None => break
+        }
+    }
+    true
+}
+
+priv fn parse_canonical_u64_range(s: str, from: u64, to: u64) -> Option<u64> {
+    if from >= to { return .None }
+    let n = to - from
+    if n > 1 && s.byte(from) == '0' { return .None }
+    for i in from..to {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let slice_view: view str = s[from..to]
+    let owned = slice_view.to_owned()
+    let val = try {
+        std.num.parse_u64(owned)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(val)
+}
+
+// =============================================================================
+// Manifest Schema v1, URL Safety & Canonical Signing Payload
+// =============================================================================
+
+@derive(Eq, Show)
+pub struct ManifestTarget {
+    pub target_key: str = ""
+    pub url: str = ""
+    pub size: u64 = 0
+    pub sha256: str = ""
+    pub signature: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ReleaseManifest {
+    pub schema: u64 = 1
+    pub app: str = ""
+    pub artifact: str = ""
+    pub channel: str = ""
+    pub sequence: u64 = 0
+    pub version: str = ""
+    pub rollout_percent: u64 = 100
+    pub required: bool = false
+    pub notes: str = ""
+    pub targets: Vec<ManifestTarget> = []
+}
+
+/// Validates that an update URL is strictly safe:
+/// - Rejects control bytes, whitespace, backslashes, `@`, path `//`, `..`,
+///   and percent-encoded traversal/smuggling tokens (`%2e`, `%2f`, `%5c`,
+///   `%00`, `%0a`, `%0d`, `%25`).
+/// - Allows `https://` URLs with a valid host/optional port.
+/// - Allows `http://` ONLY for loopback hosts (`localhost`, `127.0.0.1`, `[::1]`)
+///   when `allow_loopback_http` is `true`.
+pub fn allowed_update_url(url: str, allow_loopback_http: bool) -> bool {
+    let n = url.len()
+    if n < 8 { return false }
+
+    for i in 0u64..n {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 || b == '\\' || b == '@' {
+            return false
+        }
+    }
+
+    let low = ascii_lower(url)
+    if low.contains("%2e")
+        || low.contains("%2f")
+        || low.contains("%5c")
+        || low.contains("%00")
+        || low.contains("%0a")
+        || low.contains("%0d")
+        || low.contains("%25")
+    {
+        return false
+    }
+
+    let is_https = low.starts_with("https://")
+    let is_http = low.starts_with("http://")
+    if !is_https && !is_http { return false }
+    if is_http && !allow_loopback_http { return false }
+
+    let scheme_len: u64 = if is_https { 8 } else { 7 }
+    if scheme_len >= n { return false }
+
+    // Reject '//' or '..' anywhere after the scheme.
+    if contains_sub_from(url, scheme_len, "//") || contains_sub_from(url, scheme_len, "..") {
+        return false
+    }
+
+    // Split authority from path/query/fragment.
+    let auth_end = find_authority_end_from(url, scheme_len)
+    if auth_end <= scheme_len { return false }
+
+    let .Some(host_low) = extract_valid_host_range(low, scheme_len, auth_end) else { return false }
+    if is_http && !is_loopback_host(host_low) {
+        return false
+    }
+    true
+}
+
+/// Validates that `url` is a safe release asset download URL under
+/// `{web_base}/releases/download/v{version}/{filename}` (or `{version}/{filename}`),
+/// enforcing strict origin matching, version-tag alignment, and a single safe filename segment.
+pub fn validate_release_download_url(
+    url: str,
+    web_base: str,
+    version: str,
+    allow_loopback_http: bool,
+) -> bool {
+    if !allowed_update_url(url, allow_loopback_http) { return false }
+    if !allowed_update_url(web_base, allow_loopback_http) { return false }
+    if parse_semver(version).is_none() { return false }
+
+    let base = trim_trailing_slashes(web_base)
+    let ver_clean = strip_leading_v(version)
+    let prefix_v = "${base}/releases/download/v${ver_clean}/"
+    let prefix_bare = "${base}/releases/download/${ver_clean}/"
+
+    let matched_prefix_len: u64 = if url.starts_with(prefix_v) {
+        prefix_v.len()
+    } else if url.starts_with(prefix_bare) {
+        prefix_bare.len()
+    } else {
+        return false
+    }
+
+    let ulen = url.len()
+    if matched_prefix_len >= ulen { return false }
+    let file_len = ulen - matched_prefix_len
+    if file_len == 0 { return false }
+    if file_len == 1 && url.byte(matched_prefix_len) == '.' { return false }
+
+    for i in matched_prefix_len..ulen {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses and validates a Rune/GlintDiff v1 release manifest from JSON bytes.
+/// Enforces size <= `MAX_MANIFEST_BYTES`, `schema == 1`, `app == "glintdiff"`,
+/// `artifact == "glintdiff"`, valid channel, valid SemVer, `rollout_percent <= 100`,
+/// 64-hex `sha256`, `size > 0`, and safe target URLs.
+pub fn parse_manifest(body: [u8]) -> Result<ReleaseManifest, str> {
+    if body.len() == 0 {
+        return .Err("Release manifest is empty")
+    }
+    if body.len() > MAX_MANIFEST_BYTES {
+        return .Err("Release manifest exceeds maximum size (${MAX_MANIFEST_BYTES} bytes)")
+    }
+    try {
+        parse_manifest_json(body)?
+    } catch {
+        std.json.Bad { .. } => .Err("Malformed release manifest JSON")
+    }
+}
+
+priv fn parse_manifest_json(body: [u8]) -> Result<ReleaseManifest, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(body)
+    if !(cur.kind()? is .Object) {
+        return .Err("Release manifest root must be a JSON object")
+    }
+
+    let seen: Set<str> = Set.new()
+    let has_schema = false
+    let schema: u64 = 0
+    let has_app = false
+    let app: str = ""
+    let has_artifact = false
+    let artifact: str = ""
+    let has_channel = false
+    let channel: str = ""
+    let has_sequence = false
+    let sequence: u64 = 0
+    let has_version = false
+    let version: str = ""
+    let rollout_percent: u64 = 100
+    let required = false
+    let notes: str = ""
+    let has_targets = false
+    let targets: Vec<ManifestTarget> = []
+
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !seen.insert(key.clone()) {
+            return .Err("Duplicate field '$key' in release manifest")
+        }
+        let val = field.value
+        if key == "schema" {
+            schema = val.as_u64()?
+            has_schema = true
+        } else if key == "app" {
+            app = val.as_str()?
+            has_app = true
+        } else if key == "artifact" {
+            artifact = val.as_str()?
+            has_artifact = true
+        } else if key == "channel" {
+            channel = val.as_str()?
+            has_channel = true
+        } else if key == "sequence" {
+            sequence = val.as_u64()?
+            has_sequence = true
+        } else if key == "version" {
+            version = val.as_str()?
+            has_version = true
+        } else if key == "rollout_percent" {
+            rollout_percent = val.as_u64()?
+        } else if key == "required" {
+            required = val.as_bool()?
+        } else if key == "notes" {
+            if val.kind()? is .Null {
+                notes = ""
+            } else {
+                notes = val.as_str()?
+            }
+        } else if key == "targets" {
+            if !(val.kind()? is .Object) {
+                return .Err("Manifest 'targets' must be a JSON object")
+            }
+            let parsed_targets = match parse_manifest_targets(val)? {
+                .Ok(ts) => ts
+                .Err(msg) => return .Err(msg)
+            }
+            targets = move parsed_targets
+            has_targets = true
+        } else {
+            val.skip_value()?
+        }
+    }
+
+    if !only_json_ws_from(body, cur.offset()) {
+        return .Err("Trailing non-whitespace data after release manifest JSON")
+    }
+
+    if !has_schema || schema != 1 {
+        return .Err("Unsupported release manifest schema version (expected 1)")
+    }
+    if !has_app || app != APP_NAME {
+        return .Err("Manifest app mismatch (expected '${APP_NAME}')")
+    }
+    if !has_artifact || artifact != ARTIFACT_NAME {
+        return .Err("Manifest artifact mismatch (expected '${ARTIFACT_NAME}')")
+    }
+    if !has_channel || (channel != "stable" && channel != "prerelease") {
+        return .Err("Invalid manifest channel '${channel}'")
+    }
+    if !has_sequence {
+        return .Err("Manifest missing required 'sequence' field")
+    }
+    if !has_version || has_control_byte(version) || parse_semver(version).is_none() {
+        return .Err("Manifest contains invalid SemVer version '${version}'")
+    }
+    if rollout_percent > 100 {
+        return .Err("Manifest rollout_percent must be <= 100")
+    }
+    if !has_targets {
+        return .Err("Manifest missing required 'targets' object")
+    }
+
+    .Ok(ReleaseManifest {
+        schema
+        app: move app
+        artifact: move artifact
+        channel: move channel
+        sequence
+        version: move version
+        rollout_percent
+        required
+        notes: move notes
+        targets: move targets
+    })
+}
+
+priv fn parse_manifest_targets(
+    obj: std.json.Cursor,
+) -> Result<Vec<ManifestTarget>, str> fails { std.json.Bad } {
+    let cur = obj
+    let out: Vec<ManifestTarget> = []
+    let seen_keys: Set<str> = Set.new()
+
+    while cur.next_field()? is .Some(entry) {
+        let tkey = entry.key_str()?
+        if tkey == "" || has_control_byte(tkey) {
+            return .Err("Invalid target key in release manifest")
+        }
+        if !seen_keys.insert(tkey.clone()) {
+            return .Err("Duplicate target key '$tkey' in release manifest")
+        }
+        let tcur = entry.value
+        if !(tcur.kind()? is .Object) {
+            return .Err("Target '$tkey' must be a JSON object")
+        }
+
+        let seen_fields: Set<str> = Set.new()
+        let has_url = false
+        let url: str = ""
+        let has_size = false
+        let size: u64 = 0
+        let has_sha = false
+        let sha256: str = ""
+        let signature: str = ""
+
+        while tcur.next_field()? is .Some(tf) {
+            let fk = tf.key_str()?
+            if !seen_fields.insert(fk.clone()) {
+                return .Err("Duplicate field '$fk' in target '$tkey'")
+            }
+            let fv = tf.value
+            if fk == "url" {
+                url = fv.as_str()?
+                has_url = true
+            } else if fk == "size" {
+                size = fv.as_u64()?
+                has_size = true
+            } else if fk == "sha256" {
+                sha256 = fv.as_str()?
+                has_sha = true
+            } else if fk == "signature" {
+                if !(fv.kind()? is .Null) {
+                    signature = fv.as_str()?
+                }
+            } else {
+                fv.skip_value()?
+            }
+        }
+
+        if !has_url || !allowed_update_url(url, true) {
+            return .Err("Target '$tkey' has missing or unsafe download URL")
+        }
+        if !has_size || size == 0 {
+            return .Err("Target '$tkey' must specify size > 0")
+        }
+        if !has_sha || !is_valid_sha256_hex(sha256) {
+            return .Err("Target '$tkey' must specify a valid 64-hex sha256 digest")
+        }
+        if has_control_byte(signature) {
+            return .Err("Target '$tkey' signature contains invalid control characters")
+        }
+
+        let sha_low = ascii_lower(sha256)
+        out.push(ManifestTarget {
+            target_key: move tkey
+            url: move url
+            size
+            sha256: move sha_low
+            signature: move signature
+        })
+    }
+
+    .Ok(out)
+}
+
+/// Builds the canonical 10-field NUL-delimited `rune-update-v1` signing payload:
+/// `rune-update-v1\0target\0{app}\0{artifact}\0{channel}\0{sequence}\0{version}\0{target_key}\0{size}\0sha256:{sha256_lower}\0`
+/// Rejects any control bytes (`< 0x20` or `== 0x7f`) or invalid SHA-256 hex.
+pub fn target_signing_message(
+    manifest: ReleaseManifest,
+    target: ManifestTarget,
+) -> Result<Vec<u8>, str> {
+    if manifest.app == "" || has_control_byte(manifest.app) {
+        return .Err("Invalid manifest app in signing payload")
+    }
+    if manifest.artifact == "" || has_control_byte(manifest.artifact) {
+        return .Err("Invalid manifest artifact in signing payload")
+    }
+    if manifest.channel == "" || has_control_byte(manifest.channel) {
+        return .Err("Invalid manifest channel in signing payload")
+    }
+    if manifest.version == "" || has_control_byte(manifest.version) {
+        return .Err("Invalid manifest version in signing payload")
+    }
+    if target.target_key == "" || has_control_byte(target.target_key) {
+        return .Err("Invalid target key in signing payload")
+    }
+    if target.size == 0 {
+        return .Err("Target size must be > 0 in signing payload")
+    }
+    if !is_valid_sha256_hex(target.sha256) {
+        return .Err("Invalid 64-hex sha256 digest in signing payload")
+    }
+
+    let sha_low = ascii_lower(target.sha256)
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str(SIGNING_DOMAIN)
+    buf.push_byte(0u8)
+    buf.push_str("target")
+    buf.push_byte(0u8)
+    buf.push_str(manifest.app)
+    buf.push_byte(0u8)
+    buf.push_str(manifest.artifact)
+    buf.push_byte(0u8)
+    buf.push_str(manifest.channel)
+    buf.push_byte(0u8)
+    buf.push_u64(manifest.sequence)
+    buf.push_byte(0u8)
+    buf.push_str(manifest.version)
+    buf.push_byte(0u8)
+    buf.push_str(target.target_key)
+    buf.push_byte(0u8)
+    buf.push_u64(target.size)
+    buf.push_byte(0u8)
+    buf.push_str("sha256:")
+    buf.push_str(sha_low)
+    buf.push_byte(0u8)
+
+    .Ok(std.bytes.Bytes.into_vec(move buf))
+}
+
+// =============================================================================
+// Ed25519 Verification & Monotonic Sequence Anti-Rollback (`updates.json`)
+// =============================================================================
+
+/// Verifies a target's Ed25519 signature against the canonical `rune-update-v1`
+/// signing payload using one or more base64-encoded 32-byte Ed25519 public keys.
+/// Strictly fail-closed: rejects empty key sets, invalid base64, wrong key/signature
+/// lengths, or invalid cryptographic signatures.
+pub fn verify_target_signature(
+    manifest: ReleaseManifest,
+    target: ManifestTarget,
+    public_keys_b64: [str],
+) -> Result<(), str> {
+    if public_keys_b64.len() == 0 {
+        return .Err("No update signing public keys configured")
+    }
+
+    let msg = match target_signing_message(manifest, target) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+
+    let sig_trim = target.signature.trim()
+    if sig_trim == "" {
+        return .Err("Target signature is missing")
+    }
+
+    let sig_raw = std.bytes.of_str(sig_trim)
+    let sig_bytes = try {
+        std.enc.base64_decode_vec(sig_raw.view_of(), .Standard)?
+    } catch {
+        std.Malformed { .. } => return .Err("Invalid base64 target signature")
+    }
+    if sig_bytes.len() != 64 {
+        return .Err("Invalid Ed25519 signature length (expected 64 bytes)")
+    }
+
+    let valid_keys: u64 = 0
+    let last_key_err: str = ""
+    for raw_key in public_keys_b64 {
+        let k_trim = raw_key.trim()
+        if k_trim == "" {
+            last_key_err = "Empty Ed25519 public key"
+            continue
+        }
+        let key_raw = std.bytes.of_str(k_trim)
+        let key_vec = try {
+            std.enc.base64_decode_vec(key_raw.view_of(), .Standard)?
+        } catch {
+            std.Malformed { .. } => {
+                last_key_err = "Invalid base64 Ed25519 public key"
+                continue
+            }
+        }
+        if key_vec.len() != 32 {
+            last_key_err = "Invalid Ed25519 public key length (expected 32 bytes)"
+            continue
+        }
+        valid_keys += 1
+        let pk: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            pk[i] = key_vec[i]
+        }
+        if std.crypto.ed25519_verify_bytes(pk, msg.view_of(), sig_bytes.view_of()) is .Valid {
+            return .Ok(())
+        }
+    }
+
+    if valid_keys == 0 {
+        if last_key_err != "" { return .Err(last_key_err) }
+        return .Err("No valid Ed25519 public keys configured")
+    }
+    .Err("Ed25519 signature verification failed")
+}
+
+@derive(Eq, Show)
+pub struct SequenceRecord {
+    pub last_sequence: u64 = 0
+    pub last_digest: str = ""
+}
+
+@derive(Eq, Show)
+pub struct UpdateStateFile {
+    pub schema: u64 = 1
+    pub sequences: Map<str, SequenceRecord> = Map.new()
+}
+
+/// Enforces strictly monotonic manifest sequence progression and anti-equivocation:
+/// - Rejects downgrade (`offered_sequence < prev.last_sequence`)
+/// - Rejects equivocation (`offered_sequence == prev.last_sequence && digest differs`)
+pub fn check_monotonic_sequence(
+    prev: Option<SequenceRecord>,
+    offered_sequence: u64,
+    offered_sha256: str,
+) -> Result<SequenceRecord, str> {
+    if !is_valid_sha256_hex(offered_sha256) {
+        return .Err("Invalid offered SHA-256 digest")
+    }
+    let norm_sha = ascii_lower(offered_sha256)
+    match prev {
+        .None => .Ok(SequenceRecord {
+            last_sequence: offered_sequence
+            last_digest: move norm_sha
+        })
+        .Some(rec) => {
+            if offered_sequence < rec.last_sequence {
+                return .Err("Update rollback rejected: offered sequence ${offered_sequence} < recorded ${rec.last_sequence}")
+            }
+            if offered_sequence == rec.last_sequence {
+                if rec.last_digest != "" && ascii_lower(rec.last_digest) != norm_sha {
+                    return .Err("Update equivocation rejected: sequence ${offered_sequence} digest mismatch")
+                }
+            }
+            .Ok(SequenceRecord {
+                last_sequence: offered_sequence
+                last_digest: move norm_sha
+            })
+        }
+    }
+}
+
+/// Returns the platform-appropriate path for `updates.json`:
+/// - Windows: `%LOCALAPPDATA%\glintdiff\updates.json`
+/// - POSIX: `$XDG_STATE_HOME/glintdiff/updates.json` (fallback `$HOME/.local/state/glintdiff/updates.json`)
+pub fn state_file_path() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        let local_app = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        if local_app != "" {
+            let dir = std.path.join(local_app, APP_NAME)
+            return std.path.join(dir, "updates.json")
+        }
+        let profile = std.sys.Env.var("USERPROFILE") ?? ""
+        if profile != "" {
+            let loc = std.path.join(profile, ".local")
+            let st = std.path.join(loc, "state")
+            let dir = std.path.join(st, APP_NAME)
+            return std.path.join(dir, "updates.json")
+        }
+        return ".local/state/glintdiff/updates.json"
+    }
+
+    let xdg_state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if xdg_state != "" {
+        let dir = std.path.join(xdg_state, APP_NAME)
+        return std.path.join(dir, "updates.json")
+    }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home != "" {
+        let loc = std.path.join(home, ".local")
+        let st = std.path.join(loc, "state")
+        let dir = std.path.join(st, APP_NAME)
+        return std.path.join(dir, "updates.json")
+    }
+
+    ".local/state/glintdiff/updates.json"
+}
+
+/// Loads persisted monotonic update sequence records from `path`,
+/// returning a fresh schema-v1 `UpdateStateFile` if absent or unreadable.
+pub fn load_state_file(path: str) -> UpdateStateFile needs { std.sys.Fs } {
+    if path.trim() == "" { return UpdateStateFile {} }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return UpdateStateFile {}
+    }
+    let bytes = std.sys.Fs.read(path) ?? []
+    if bytes.len() == 0 { return UpdateStateFile {} }
+    parse_state_file_json(bytes) ?? UpdateStateFile {}
+}
+
+priv fn parse_state_file_json(bytes: [u8]) -> UpdateStateFile fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    if !(cur.kind()? is .Object) { return UpdateStateFile {} }
+
+    let schema: u64 = 1
+    let seqs: Map<str, SequenceRecord> = Map.new()
+
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        let val = field.value
+        if key == "schema" {
+            schema = val.as_u64()?
+        } else if key == "sequences" {
+            if val.kind()? is .Object {
+                let s_cur = val
+                while s_cur.next_field()? is .Some(entry) {
+                    let ch = entry.key_str()?
+                    let rec_cur = entry.value
+                    if !(rec_cur.kind()? is .Object) { continue }
+                    let last_seq: u64 = 0
+                    let last_dig: str = ""
+                    while rec_cur.next_field()? is .Some(rf) {
+                        let rk = rf.key_str()?
+                        let rv = rf.value
+                        if rk == "last_sequence" {
+                            last_seq = rv.as_u64()?
+                        } else if rk == "last_digest" {
+                            last_dig = rv.as_str()?
+                        } else {
+                            rv.skip_value()?
+                        }
+                    }
+                    seqs.insert(move ch, SequenceRecord {
+                        last_sequence: last_seq
+                        last_digest: move last_dig
+                    })
+                }
+            }
+        } else {
+            val.skip_value()?
+        }
+    }
+
+    if schema != 1 { return UpdateStateFile {} }
+    UpdateStateFile {
+        schema: 1
+        sequences: move seqs
+    }
+}
+
+/// Atomically persists `st` as pretty-printed JSON to `path`, creating parent directories as needed.
+pub fn save_state_file(path: str, st: UpdateStateFile) -> Result<(), str> needs { std.sys.Fs } {
+    if path.trim() == "" {
+        return .Err("Update state file path is empty")
+    }
+    let parent = std.path.parent(path) ?? ""
+    if parent != "" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { kind, path: p } => {
+                return .Err("Failed to create update state directory '$p': ${kind}")
+            }
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_u64("schema", if st.schema == 0 { 1 } else { st.schema })
+    w.key("sequences")
+    w.begin_object()
+    for ch in st.sequences.keys_view() {
+        if st.sequences.get_view(ch) is .Some(rec) {
+            w.key(ch)
+            w.begin_object()
+            w.field_u64("last_sequence", rec.last_sequence)
+            w.field_str("last_digest", rec.last_digest)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.end_object()
+
+    let compact = std.json.Writer.finish(move w)
+    let pretty = std.json.format_pretty(compact) ?? compact
+    try {
+        std.sys.Fs.write_atomic(path, pretty)?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            return .Err("Failed to write update state file '$p': ${kind}")
+        }
+    }
+    .Ok(())
+}
+
+// =============================================================================
+// Status Text, Auto-Check Gate, Capability & Live Manifest Check
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AutoCheckInputs {
+    pub mode: glintdiff.model.UpdateCheckMode = .Manual
+    pub headless: bool = false
+    pub ci: bool = false
+    pub debug_build: bool = false
+}
+
+/// Returns `true` only when automatic background update checks are enabled and
+/// none of headless, CI, or debug-build guards are active.
+pub fn should_auto_check(inp: AutoCheckInputs) -> bool {
+    (inp.mode is .Auto) && !inp.headless && !inp.ci && !inp.debug_build
+}
+
+/// Detects common CI/CD environments via standard environment variables.
+pub fn ci_environment_detected() -> bool needs { std.sys.Env } {
+    let vars: Vec<str> = [
+        "CI",
+        "GITHUB_ACTIONS",
+        "GITLAB_CI",
+        "CIRCLECI",
+        "TRAVIS",
+        "JENKINS_URL",
+        "BUILDKITE",
+        "TF_BUILD",
+    ]
+    for name in vars {
+        if std.sys.Env.var(name) is .Some(val) {
+            let norm = ascii_lower(val.trim())
+            if norm != "" && norm != "0" && norm != "false" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns a platform-tailored upgrade instruction string.
+pub fn upgrade_hint(os_name: str, can_self_update: bool) -> str {
+    if can_self_update {
+        return "Click Update & Restart to install automatically."
+    }
+    let os_low = ascii_lower(os_name.trim())
+    if os_low == "macos" || os_low == "darwin" {
+        return "Download the latest release from GitHub or run: brew upgrade --cask glintdiff"
+    }
+    if os_low == "linux" {
+        return "Download the latest Linux archive from GitHub Releases and replace the glintdiff binary."
+    }
+    if os_low == "windows" || os_low == "win32" {
+        return "Download the latest Windows installer or archive from GitHub Releases."
+    }
+    "Download the latest release from ${RELEASES_PAGE_URL}."
+}
+
+/// Formats the primary one-line status string for an `UpdateStatus`.
+pub fn status_line(st: glintdiff.model.UpdateStatus, current_version: str) -> str {
+    match st {
+        .Idle => {
+            if current_version == "" {
+                "Updates idle"
+            } else {
+                "Current version v${strip_leading_v(current_version)}"
+            }
+        }
+        .Checking => "Checking for updates..."
+        .UpToDate { current_version: v } => {
+            let ver = if v != "" { v } else { current_version }
+            "Up to date (v${strip_leading_v(ver)})"
+        }
+        .Available { update } => "Update available: v${strip_leading_v(update.version)}"
+        .NoStableRelease { current_version: v } => {
+            let ver = if v != "" { v } else { current_version }
+            "No stable release published yet (running v${strip_leading_v(ver)})"
+        }
+        .Downloading { version, downloaded, total } => {
+            let ver = strip_leading_v(version)
+            if total > 0 {
+                let pct = if downloaded >= total { 100u64 } else { (downloaded * 100u64) / total }
+                "Downloading v${ver} (${pct}%)..."
+            } else {
+                "Downloading v${ver}..."
+            }
+        }
+        .Verifying { version } => "Verifying v${strip_leading_v(version)}..."
+        .ReadyToRestart { version, release_url: _ } => {
+            "v${strip_leading_v(version)} ready — restart to apply"
+        }
+        .Restarting { version } => "Restarting into v${strip_leading_v(version)}..."
+        .Error { message } => "Update check failed: ${message}"
+    }
+}
+
+/// Formats the secondary detail/guidance line for an `UpdateStatus`.
+pub fn detail_line(st: glintdiff.model.UpdateStatus) -> str {
+    match st {
+        .Idle => "Click Check for Updates to query GitHub Releases."
+        .Checking => "Fetching signed release manifest..."
+        .UpToDate { current_version: _ } => "You are running the latest version on this channel."
+        .Available { update } => {
+            if update.upgrade_hint != "" {
+                update.upgrade_hint.clone()
+            } else {
+                "Channel: ${update.channel} · Target: ${update.target_key}"
+            }
+        }
+        .NoStableRelease { current_version: _ } => {
+            "Switch to the Prerelease channel to test preview builds."
+        }
+        .Downloading { version: _, downloaded, total } => {
+            if total > 0 {
+                "${format_byte_count(downloaded)} / ${format_byte_count(total)}"
+            } else {
+                "${format_byte_count(downloaded)} downloaded"
+            }
+        }
+        .Verifying { version: _ } => "Checking SHA-256 digest and Ed25519 signature..."
+        .ReadyToRestart { version: _, release_url: _ } => {
+            "Verified and staged. Restart GlintDiff to finish upgrading."
+        }
+        .Restarting { version: _ } => "Launching updated GlintDiff binary..."
+        .Error { message } => message.clone()
+    }
+}
+
+/// Returns the user-facing privacy explanation for the configured update check mode.
+pub fn privacy_note(mode: glintdiff.model.UpdateCheckMode) -> str {
+    match mode {
+        .Manual => {
+            "Manual mode: GlintDiff never contacts the network unless you explicitly check for updates."
+        }
+        .Auto => {
+            "Automatic mode: GlintDiff checks GitHub Releases on startup (disabled in headless, CI, and debug builds). No telemetry or personal data is sent."
+        }
+    }
+}
+
+/// Formats the compact diagnostics value shown in About -> Diagnostics.
+pub fn diagnostics_value(
+    cfg: glintdiff.model.UpdatesConfig,
+    cap: glintdiff.model.InstallCapability,
+) -> str {
+    "${cfg.check.label()} / ${cfg.channel.label()} (${cap.label()})"
+}
+
+@derive(Copy, Eq)
+priv struct EvalPolicy {
+    priv allow_loopback_http: bool = false
+    priv require_signature: bool = true
+}
+
+/// Evaluates a parsed release manifest against the running version, requested channel,
+/// preferred target keys, trusted Ed25519 public keys, and persistent monotonic sequence state.
+/// Runs channel validation, target selection, fail-closed Ed25519 verification,
+/// download URL validation, monotonic sequence anti-rollback/anti-equivocation checks,
+/// and SemVer 2.0.0 comparison.
+pub fn evaluate_manifest_for_update(
+    manifest: ReleaseManifest,
+    current_version: str,
+    channel: glintdiff.model.UpdateChannel,
+    preferred_targets: [str],
+    public_keys_b64: [str],
+    mut state_file: UpdateStateFile,
+    allow_loopback_http: bool,
+) -> glintdiff.model.UpdateStatus {
+    evaluate_manifest_inner(
+        manifest,
+        current_version,
+        channel,
+        preferred_targets,
+        public_keys_b64,
+        mut state_file,
+        EvalPolicy {
+            allow_loopback_http
+            require_signature: true
+        },
+    )
+}
+
+priv fn evaluate_manifest_inner(
+    manifest: ReleaseManifest,
+    current_version: str,
+    channel: glintdiff.model.UpdateChannel,
+    preferred_targets: [str],
+    public_keys_b64: [str],
+    mut state_file: UpdateStateFile,
+    policy: EvalPolicy,
+) -> glintdiff.model.UpdateStatus {
+    if manifest.schema != 1 {
+        return .Error { message: "Unsupported release manifest schema version" }
+    }
+    if manifest.app != APP_NAME || manifest.artifact != ARTIFACT_NAME {
+        return .Error { message: "Manifest application identity mismatch" }
+    }
+    if manifest.rollout_percent > 100 {
+        return .Error { message: "Manifest rollout_percent out of range" }
+    }
+
+    let want_channel = channel.key()
+    if manifest.channel != want_channel {
+        return .Error {
+            message: "Manifest channel '${manifest.channel}' does not match requested channel '${want_channel}'"
+        }
+    }
+    if parse_semver(manifest.version).is_none() {
+        return .Error { message: "Manifest version '${manifest.version}' is not valid SemVer" }
+    }
+    if parse_semver(current_version).is_none() {
+        return .Error { message: "Current version '${current_version}' is not valid SemVer" }
+    }
+    if (channel is .Stable) && is_prerelease(manifest.version) {
+        return .Error {
+            message: "Stable channel manifest offered prerelease version '${manifest.version}'"
+        }
+    }
+
+    // Select first matching target in preferred platform order.
+    let .Some(chosen_idx) = select_target_index(manifest.targets, preferred_targets) else {
+        return .Error { message: "No release artifact available for this platform" }
+    }
+    if manifest.targets[chosen_idx].size == 0 || !is_valid_sha256_hex(manifest.targets[chosen_idx].sha256) {
+        return .Error { message: "Selected release target has invalid size or SHA-256 digest" }
+    }
+
+    // Verify Ed25519 signature fail-closed when required.
+    if policy.require_signature {
+        match verify_target_signature(manifest, manifest.targets[chosen_idx], public_keys_b64) {
+            .Ok(_) => {}
+            .Err(sig_err) => return .Error { message: sig_err }
+        }
+    }
+
+    // Validate download URL safety & release origin/version binding.
+    let chosen_url = manifest.targets[chosen_idx].url.clone()
+    if !allowed_update_url(chosen_url, policy.allow_loopback_http) {
+        return .Error { message: "Selected release download URL failed safety policy" }
+    }
+    let expected_base = resolve_expected_download_base(chosen_url, policy.allow_loopback_http)
+    if !validate_release_download_url(
+        chosen_url,
+        expected_base,
+        manifest.version,
+        policy.allow_loopback_http,
+    ) {
+        return .Error { message: "Selected release download URL does not match release origin or version" }
+    }
+
+    // Enforce monotonic sequence anti-rollback and anti-equivocation.
+    let prev: Option<SequenceRecord> = match state_file.sequences.get_view(want_channel) {
+        .Some(r) => .Some(SequenceRecord {
+            last_sequence: r.last_sequence
+            last_digest: r.last_digest.clone()
+        })
+        .None => .None
+    }
+    let next_rec = match check_monotonic_sequence(
+        prev,
+        manifest.sequence,
+        manifest.targets[chosen_idx].sha256,
+    ) {
+        .Ok(rec) => rec
+        .Err(seq_err) => return .Error { message: seq_err }
+    }
+    state_file.sequences.insert(want_channel.clone(), move next_rec)
+
+    // Compare manifest SemVer against currently running version.
+    match compare_semver(manifest.version, current_version) {
+        .Some(.Greater) => {
+            let ver_clean = strip_leading_v(manifest.version)
+            let release_url = "${DEFAULT_WEB_BASE}/releases/tag/v${ver_clean}"
+            let chosen_key = manifest.targets[chosen_idx].target_key.clone()
+            let os_name = target_key_to_os_name(chosen_key)
+            .Available {
+                update: glintdiff.model.AvailableUpdate {
+                    version: manifest.version.clone()
+                    channel: manifest.channel.clone()
+                    sequence: manifest.sequence
+                    target_key: move chosen_key
+                    download_url: move chosen_url
+                    release_url
+                    size: manifest.targets[chosen_idx].size
+                    sha256: ascii_lower(manifest.targets[chosen_idx].sha256)
+                    upgrade_hint: upgrade_hint(os_name, false)
+                }
+            }
+        }
+        .Some(.Equal) | .Some(.Less) => {
+            .UpToDate { current_version: current_version.clone() }
+        }
+        .None => .Error { message: "Failed to compare release versions" }
+    }
+}
+
+/// Performs a live update check by fetching `latest.json` via `curl -fsSL -w "\n%{http_code}"`.
+/// Maps HTTP 404 on the `Stable` channel to `.NoStableRelease { current_version }`,
+/// verifies Ed25519 signatures when `GLINTDIFF_UPDATE_PUBLIC_KEYS` is configured,
+/// persists monotonic sequence state on success, and reports offline/network failures cleanly.
+pub fn check_for_updates_live(
+    channel: glintdiff.model.UpdateChannel,
+    current_version: str,
+) -> glintdiff.model.UpdateStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let allow_loopback = env_flag_enabled("GLINTDIFF_UPDATE_ALLOW_LOOPBACK")
+    let manifest_url = resolve_manifest_url(channel)
+    if !allowed_update_url(manifest_url, allow_loopback) {
+        return .Error { message: "Rejected unsafe update manifest URL" }
+    }
+
+    let cmd = std.sys.command("curl")
+    let args: Vec<str> = ["-fsSL", "--max-time", "15"]
+    if !allow_loopback {
+        args.push("--proto")
+        args.push("=https")
+        args.push("--proto-redir")
+        args.push("=https")
+    }
+    args.push("-w")
+    args.push("\n%{http_code}")
+    args.push(manifest_url.clone())
+    cmd.args = move args
+    cmd.timeout_ns = 20_000_000_000u64
+
+    let capture_limit = MAX_MANIFEST_BYTES + 1_024u64
+    let out = try {
+        std.sys.run_bytes(cmd, capture_limit)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            return .Error { message: "Network check failed (${kind}) invoking ${path}" }
+        }
+    }
+
+    if out.spawn is .Some(err) {
+        return .Error { message: "Unable to spawn curl for update check (${err.kind})" }
+    }
+    if out.timed_out {
+        return .Error { message: "Update check timed out" }
+    }
+    if out.truncated {
+        return .Error { message: "Release manifest exceeds maximum size (${MAX_MANIFEST_BYTES} bytes)" }
+    }
+
+    let stdout_bytes = out.stdout.view_of()
+    let split = split_curl_body_and_status(stdout_bytes)
+    let http_code = split.status_code
+
+    if http_code == 404u64 {
+        if channel is .Stable {
+            return .NoStableRelease { current_version: current_version.clone() }
+        }
+        return .Error { message: "No prerelease manifest published (HTTP 404)" }
+    }
+
+    if !(out.status is .Code { code: 0u8 }) || http_code < 200u64 || http_code >= 300u64 {
+        let stderr_msg = std.text.from_utf8_lossy(out.stderr.view_of()).trim()
+        if http_code == 0u64 {
+            return .Error { message: "Unable to reach update server (offline or network error)" }
+        }
+        if stderr_msg != "" {
+            return .Error { message: "Update fetch failed (HTTP ${http_code}): ${stderr_msg}" }
+        }
+        return .Error { message: "Update fetch failed (HTTP ${http_code})" }
+    }
+
+    let body_slice = stdout_bytes[0..split.body_len]
+    let manifest = match parse_manifest(body_slice) {
+        .Ok(m) => m
+        .Err(err_msg) => return .Error { message: err_msg }
+    }
+
+    let st_path = state_file_path()
+    let state_file = load_state_file(st_path)
+    let keys = configured_public_keys()
+    let targets = current_gui_targets()
+    let require_sig = keys.len() > 0
+
+    let status = if require_sig {
+        evaluate_manifest_for_update(
+            manifest,
+            current_version,
+            channel,
+            targets.view_of(),
+            keys.view_of(),
+            mut state_file,
+            allow_loopback,
+        )
+    } else {
+        evaluate_manifest_inner(
+            manifest,
+            current_version,
+            channel,
+            targets.view_of(),
+            keys.view_of(),
+            mut state_file,
+            EvalPolicy {
+                allow_loopback_http: allow_loopback
+                require_signature: false
+            },
+        )
+    }
+
+    match status {
+        .Available { .. } | .UpToDate { .. } => {
+            let _ = save_state_file(st_path, state_file)
+        }
+        _ => {}
+    }
+
+    status
+}
+
+// =============================================================================
+// Internal Helpers
+// =============================================================================
+
+@derive(Copy, Eq)
+priv struct CurlSplit {
+    priv body_len: u64 = 0
+    priv status_code: u64 = 0
+}
+
+priv fn split_curl_body_and_status(raw: [u8]) -> CurlSplit {
+    let n = raw.len()
+    if n == 0 { return CurlSplit {} }
+
+    let end = n
+    while end > 0 && (raw[end - 1] == '\n' || raw[end - 1] == '\r') {
+        end -= 1
+    }
+    if end == 0 { return CurlSplit {} }
+
+    let nl_pos = end
+    let found_nl = false
+    let i = end
+    while i > 0 {
+        i -= 1
+        if raw[i] == '\n' {
+            nl_pos = i
+            found_nl = true
+            break
+        }
+    }
+
+    let code_start: u64 = if found_nl { nl_pos + 1 } else { 0 }
+    let code_str = std.text.from_utf8_lossy(raw[code_start..end]).trim()
+    let code: u64 = try {
+        std.num.parse_u64(code_str)?
+    } catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+
+    CurlSplit {
+        body_len: if found_nl { nl_pos } else { 0 }
+        status_code: code
+    }
+}
+
+priv fn resolve_manifest_url(channel: glintdiff.model.UpdateChannel) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("GLINTDIFF_UPDATE_MANIFEST_URL") is .Some(override_url) {
+        let trimmed = override_url.trim()
+        if trimmed != "" { return trimmed }
+    }
+    match channel {
+        .Stable => "${DEFAULT_WEB_BASE}/releases/latest/download/latest.json"
+        .Prerelease => "${DEFAULT_WEB_BASE}/releases/download/prerelease/latest.json"
+    }
+}
+
+priv fn configured_public_keys() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("GLINTDIFF_UPDATE_PUBLIC_KEYS") is .Some(raw) {
+        for part in raw.split(",") {
+            let t = part.trim()
+            if t != "" {
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+priv fn env_flag_enabled(name: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(val) {
+        let low = ascii_lower(val.trim())
+        return low == "1" || low == "true" || low == "yes"
+    }
+    false
+}
+
+priv fn select_target_index(targets: [ManifestTarget], preferred: [str]) -> Option<u64> {
+    for pref in preferred {
+        for i in 0u64..targets.len() {
+            if targets[i].target_key == pref {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_expected_download_base(url: str, allow_loopback_http: bool) -> str {
+    if allow_loopback_http {
+        let low = ascii_lower(url)
+        if low.starts_with("http://") {
+            let auth_end = find_authority_end_from(url, 7)
+            if auth_end > 7 {
+                let origin: view str = url[0..auth_end]
+                return origin.to_owned()
+            }
+        }
+    }
+    DEFAULT_WEB_BASE
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return "" }
+    let has_upper = for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { break true }
+    } else {
+        false
+    }
+    if !has_upper { return s.clone() }
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move buf) ?? s.clone()
+}
+
+priv fn strip_leading_v(raw: str) -> str {
+    if raw.len() > 0 && raw.byte(0) == 'v' {
+        let v: view str = raw[1..raw.len()]
+        return v.to_owned()
+    }
+    raw.clone()
+}
+
+priv fn trim_trailing_slashes(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let v: view str = raw[0..end]
+    v.to_owned()
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn find_byte_between(s: str, from: u64, to: u64, target: u8) -> Option<u64> {
+    for i in from..to {
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn contains_sub_from(hay: str, from: u64, needle: str) -> bool {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0 { return true }
+    if from + nn > hn { return false }
+    let limit = hn - nn + 1
+    for i in from..limit {
+        let matched = for j in 0u64..nn {
+            if hay.byte(i + j) != needle.byte(j) { break false }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn find_authority_end_from(url: str, from: u64) -> u64 {
+    let n = url.len()
+    for i in from..n {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            return i
+        }
+    }
+    n
+}
+
+priv fn extract_valid_host_range(low: str, from: u64, to: u64) -> Option<str> {
+    if from >= to { return .None }
+
+    if low.byte(from) == '[' {
+        let close = match find_byte_between(low, from + 1, to, ']') {
+            .Some(i) => i
+            .None => return .None
+        }
+        if close <= from + 1 { return .None }
+        for i in (from + 1)..close {
+            let b = low.byte(i)
+            let ok = (b >= '0' && b <= '9')
+                || (b >= 'a' && b <= 'f')
+                || b == ':'
+            if !ok { return .None }
+        }
+        if close + 1 < to {
+            if low.byte(close + 1) != ':' { return .None }
+            if !is_valid_port_range(low, close + 2, to) { return .None }
+        }
+        let host_view: view str = low[from + 1..close]
+        return .Some(host_view.to_owned())
+    }
+
+    let colon = find_byte_between(low, from, to, ':')
+    let host_end = match colon {
+        .Some(c) => {
+            if !is_valid_port_range(low, c + 1, to) { return .None }
+            c
+        }
+        .None => to
+    }
+
+    if host_end <= from { return .None }
+    if low.byte(from) == '.' || low.byte(host_end - 1) == '.' {
+        return .None
+    }
+    for i in from..host_end {
+        let b = low.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+        if !ok { return .None }
+    }
+    let host_view: view str = low[from..host_end]
+    .Some(host_view.to_owned())
+}
+
+priv fn is_valid_port_range(s: str, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let n = to - from
+    if n > 5 { return false }
+    let .Some(val) = parse_canonical_u64_range(s, from, to) else { return false }
+    val >= 1 && val <= 65_535
+}
+
+priv fn is_loopback_host(host_low: str) -> bool {
+    host_low == "localhost" || host_low == "127.0.0.1" || host_low == "::1"
+}
+
+priv fn only_json_ws_from(body: [u8], offset: u64) -> bool {
+    for i in offset..body.len() {
+        let b = body[i]
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn format_byte_count(bytes: u64) -> str {
+    if bytes < 1_024u64 {
+        return "${bytes} B"
+    }
+    if bytes < 1_048_576u64 {
+        let kb = bytes / 1_024u64
+        return "${kb} KB"
+    }
+    let mb_tenths = (bytes * 10u64) / 1_048_576u64
+    let whole = mb_tenths / 10u64
+    let frac = mb_tenths % 10u64
+    "${whole}.${frac} MB"
+}

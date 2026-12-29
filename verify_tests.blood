@@ -1,0 +1,862 @@
+namespace glintdiff.verify_tests
+
+// =============================================================================
+// Formal BFS Model Checking & Temporal Liveness Specification (`pkg/verify`)
+// =============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AbsView {
+    Review
+    Repo
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AbsMainMode {
+    Diff
+    Source
+    CommitInspector
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AbsFocus {
+    Navigator
+    Main
+    SidePanel
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AbsModal {
+    None
+    CommandPalette
+    ThemeStudio
+    CommentComposer
+    RepoSearch
+    WorktreeSwitcher
+    ExportReview
+    Settings
+    About
+}
+
+/// Finite abstract state of GlintDiff's workspace state machine.
+@derive(Copy, Eq, Hash, Show)
+pub struct WorkspaceState {
+    pub view: AbsView
+    pub main_mode: AbsMainMode
+    pub focus: AbsFocus
+    pub show_nav: bool
+    pub show_side: bool
+    pub modal: AbsModal
+}
+
+/// Abstract workspace actions verified across 100% of reachable states.
+@derive(Copy, Eq, Hash, Show)
+pub enum WorkspaceAct {
+    ToggleView
+    ToggleSourceDiff
+    ToggleNav
+    ToggleSide
+    FocusNext
+    FocusPrev
+    OpenPalette
+    OpenThemeStudio
+    OpenComment
+    OpenSearch
+    OpenWorktrees
+    OpenExport
+    OpenSettings
+    OpenAbout
+    CloseModal
+}
+
+/// Formal specification of GlintDiff's workspace framing, focus, and modal state machine.
+/// When `plant_stuck_modal_bug` is true, omits Esc dismissal on `Settings` (mutation gate).
+@derive(Copy)
+pub struct WorkspaceModel {
+    pub plant_stuck_modal_bug: bool = false
+}
+
+priv fn abs_focus_next(p: AbsFocus, show_nav: bool, show_side: bool) -> AbsFocus {
+    match p {
+        .Navigator => .Main
+        .Main => if show_side { .SidePanel } else if show_nav { .Navigator } else { .Main }
+        .SidePanel => if show_nav { .Navigator } else { .Main }
+    }
+}
+
+priv fn abs_focus_prev(p: AbsFocus, show_nav: bool, show_side: bool) -> AbsFocus {
+    match p {
+        .Navigator => if show_side { .SidePanel } else { .Main }
+        .Main => if show_nav { .Navigator } else if show_side { .SidePanel } else { .Main }
+        .SidePanel => .Main
+    }
+}
+
+impl verify.Named<WorkspaceAct> for WorkspaceModel {
+    fn action_name(_m: WorkspaceModel, a: WorkspaceAct) -> str {
+        match a {
+            .ToggleView => "toggle_view"
+            .ToggleSourceDiff => "toggle_source_diff"
+            .ToggleNav => "toggle_nav"
+            .ToggleSide => "toggle_side"
+            .FocusNext => "focus_next"
+            .FocusPrev => "focus_prev"
+            .OpenPalette => "open_palette"
+            .OpenThemeStudio => "open_theme_studio"
+            .OpenComment => "open_comment"
+            .OpenSearch => "open_search"
+            .OpenWorktrees => "open_worktrees"
+            .OpenExport => "open_export"
+            .OpenSettings => "open_settings"
+            .OpenAbout => "open_about"
+            .CloseModal => "close_modal"
+        }
+    }
+}
+
+impl verify.Model<WorkspaceState, WorkspaceAct> for WorkspaceModel {
+    fn init(_m: WorkspaceModel, mut out: Vec<WorkspaceState>) {
+        out.push(WorkspaceState {
+            view: .Review,
+            main_mode: .Diff,
+            focus: .Main,
+            show_nav: true,
+            show_side: true,
+            modal: .None,
+        })
+    }
+
+    fn actions(m: WorkspaceModel, s: WorkspaceState, mut out: Vec<WorkspaceAct>) {
+        if !(s.modal is .None) {
+            if m.plant_stuck_modal_bug && (s.modal is .Settings) {
+                return
+            }
+            out.push(.CloseModal)
+            return
+        }
+        out.push(.ToggleView)
+        out.push(.ToggleSourceDiff)
+        out.push(.ToggleNav)
+        out.push(.ToggleSide)
+        out.push(.FocusNext)
+        out.push(.FocusPrev)
+        out.push(.OpenPalette)
+        out.push(.OpenThemeStudio)
+        out.push(.OpenComment)
+        out.push(.OpenSearch)
+        out.push(.OpenWorktrees)
+        out.push(.OpenExport)
+        out.push(.OpenSettings)
+        out.push(.OpenAbout)
+    }
+
+    fn step(m: WorkspaceModel, s: WorkspaceState, a: WorkspaceAct) -> Option<WorkspaceState> {
+        if !(s.modal is .None) {
+            if m.plant_stuck_modal_bug && (s.modal is .Settings) {
+                return .None
+            }
+            if a is .CloseModal {
+                return .Some(WorkspaceState { modal: .None, ..s })
+            }
+            return .None
+        }
+        match a {
+            .ToggleView => {
+                let next_view: AbsView = if s.view is .Review { .Repo } else { .Review }
+                let next_mode: AbsMainMode = if (next_view is .Review) && (s.main_mode is .CommitInspector) {
+                    .Diff
+                } else {
+                    s.main_mode
+                }
+                .Some(WorkspaceState { view: next_view, main_mode: next_mode, ..s })
+            }
+            .ToggleSourceDiff => {
+                let next_mode: AbsMainMode = if s.main_mode is .Source { .Diff } else { .Source }
+                .Some(WorkspaceState { main_mode: next_mode, focus: .Main, ..s })
+            }
+            .ToggleNav => {
+                let next_nav = !s.show_nav
+                let next_focus: AbsFocus = if !next_nav && (s.focus is .Navigator) { .Main } else { s.focus }
+                .Some(WorkspaceState { show_nav: next_nav, focus: next_focus, ..s })
+            }
+            .ToggleSide => {
+                let next_side = !s.show_side
+                let next_focus: AbsFocus = if !next_side && (s.focus is .SidePanel) { .Main } else { s.focus }
+                .Some(WorkspaceState { show_side: next_side, focus: next_focus, ..s })
+            }
+            .FocusNext => .Some(WorkspaceState { focus: abs_focus_next(s.focus, s.show_nav, s.show_side), ..s })
+            .FocusPrev => .Some(WorkspaceState { focus: abs_focus_prev(s.focus, s.show_nav, s.show_side), ..s })
+            .OpenPalette => .Some(WorkspaceState { modal: .CommandPalette, ..s })
+            .OpenThemeStudio => .Some(WorkspaceState { modal: .ThemeStudio, ..s })
+            .OpenComment => .Some(WorkspaceState { modal: .CommentComposer, ..s })
+            .OpenSearch => .Some(WorkspaceState { modal: .RepoSearch, ..s })
+            .OpenWorktrees => .Some(WorkspaceState { modal: .WorktreeSwitcher, ..s })
+            .OpenExport => .Some(WorkspaceState { modal: .ExportReview, ..s })
+            .OpenSettings => .Some(WorkspaceState { modal: .Settings, ..s })
+            .OpenAbout => .Some(WorkspaceState { modal: .About, ..s })
+            .CloseModal => .Some(WorkspaceState { modal: .None, ..s })
+        }
+    }
+
+    fn check(_m: WorkspaceModel, s: WorkspaceState, mut broken: Vec<verify.FailureId>) {
+        // Safety invariant 1: focus pane is always valid for currently visible panes.
+        if !s.show_nav && (s.focus is .Navigator) {
+            broken.push(verify.FailureId.invariant("workspace", .Custom("focus_hidden_nav")))
+        }
+        if !s.show_side && (s.focus is .SidePanel) {
+            broken.push(verify.FailureId.invariant("workspace", .Custom("focus_hidden_side")))
+        }
+        // Safety invariant 2: CommitInspector never remains active in Review view.
+        if (s.view is .Review) && (s.main_mode is .CommitInspector) {
+            broken.push(verify.FailureId.invariant("workspace", .Custom("commit_inspector_in_review")))
+        }
+    }
+}
+
+/// Temporal predicates and fairness laws for Tarjan SCC liveness checking.
+@derive(Copy, Eq, Hash, Show)
+pub enum WorkspacePred {
+    ModalOpen
+    ModalClosed
+    InReview
+    InRepo
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WorkspaceLaw {
+    DismissModal
+    SwitchWorkspace
+}
+
+impl verify.Temporal<WorkspaceState, WorkspaceAct, WorkspacePred, WorkspaceLaw> for WorkspaceModel {
+    fn holds(_m: WorkspaceModel, p: WorkspacePred, s: WorkspaceState) -> bool {
+        match p {
+            .ModalOpen => !(s.modal is .None)
+            .ModalClosed => s.modal is .None
+            .InReview => s.view is .Review
+            .InRepo => s.view is .Repo
+        }
+    }
+
+    fn law(_m: WorkspaceModel, a: WorkspaceAct) -> Option<WorkspaceLaw> {
+        match a {
+            .CloseModal => .Some(.DismissModal)
+            .ToggleView => .Some(.SwitchWorkspace)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: WorkspaceModel, l: WorkspaceLaw) -> u8 {
+        match l {
+            .DismissModal => 0u8
+            .SwitchWorkspace => 1u8
+        }
+    }
+
+    fn properties(
+        _m: WorkspaceModel,
+        mut props: Vec<verify.Property<WorkspacePred>>,
+        mut fair: Vec<verify.Fairness<WorkspaceLaw>>,
+    ) {
+        // Every modal can always return to ActiveModal.None (Esc / DismissModal).
+        props.push(.LeadsTo { trigger: .ModalOpen, response: .ModalClosed })
+        // Every state in Review can reach Repo and every state in Repo can reach Review.
+        props.push(.LeadsTo { trigger: .InReview, response: .InRepo })
+        props.push(.LeadsTo { trigger: .InRepo, response: .InReview })
+        fair.push(.Weak { law: .DismissModal })
+        fair.push(.Strong { law: .SwitchWorkspace })
+    }
+}
+
+// =============================================================================
+// Concrete SUT Adapter Binding REAL `glintdiff.state.reduce` to `WorkspaceModel`
+// =============================================================================
+
+pub struct RealWorkspaceSut {
+    pub app: glintdiff.model.AppState
+}
+
+priv fn project_view(v: glintdiff.model.WorkspaceView) -> AbsView {
+    match v {
+        .Review => .Review
+        .Repo => .Repo
+    }
+}
+
+priv fn project_main_mode(m: glintdiff.model.MainViewMode) -> AbsMainMode {
+    match m {
+        .Diff | .Preview => .Diff
+        .Source => .Source
+        .CommitInspector => .CommitInspector
+    }
+}
+
+priv fn project_focus(f: glintdiff.model.FocusPane) -> AbsFocus {
+    match f {
+        .Navigator => .Navigator
+        .Main => .Main
+        .SidePanel => .SidePanel
+    }
+}
+
+priv fn project_modal(m: glintdiff.model.ActiveModal) -> AbsModal {
+    match m {
+        .None => .None
+        .CommandPalette => .CommandPalette
+        .ThemeStudio => .ThemeStudio
+        .CommentComposer => .CommentComposer
+        .RepoSearch => .RepoSearch
+        .WorktreeSwitcher => .WorktreeSwitcher
+        .ExportReview => .ExportReview
+        .Settings => .Settings
+        .About => .About
+        .PeekDefinition | .UnsavedConfirm | .OpenPullRequest | .PublishReview | .ThreadAction | .SnoozePrompt => .None
+    }
+}
+
+impl verify.Sut<WorkspaceState, WorkspaceAct> for RealWorkspaceSut {
+    fn reset(mut sut: RealWorkspaceSut) {
+        sut.app = glintdiff.state.initial_state("/verify-glintdiff")
+    }
+
+    fn apply(mut sut: RealWorkspaceSut, a: WorkspaceAct) fails { verify.Refused } {
+        if !(sut.app.modal is .None) {
+            if a is .CloseModal {
+                let _ = glintdiff.state.reduce(mut sut.app, .CloseModal)
+                return
+            }
+            fail verify.Refused {}
+        }
+        match a {
+            .ToggleView => { let _ = glintdiff.state.reduce(mut sut.app, .ToggleWorkspaceView) }
+            .ToggleSourceDiff => { let _ = glintdiff.state.reduce(mut sut.app, .ToggleSourceDiff) }
+            .ToggleNav => { let _ = glintdiff.state.reduce(mut sut.app, .ToggleNavPane) }
+            .ToggleSide => { let _ = glintdiff.state.reduce(mut sut.app, .ToggleSidePane) }
+            .FocusNext => { let _ = glintdiff.state.reduce(mut sut.app, .FocusNextPane) }
+            .FocusPrev => { let _ = glintdiff.state.reduce(mut sut.app, .FocusPrevPane) }
+            .OpenPalette => { let _ = glintdiff.state.reduce(mut sut.app, .OpenCommandPalette) }
+            .OpenThemeStudio => { let _ = glintdiff.state.reduce(mut sut.app, .OpenThemeStudio) }
+            .OpenComment => {
+                let _ = glintdiff.state.reduce(
+                    mut sut.app,
+                    .OpenCommentComposer { kind: .Line, line: 1u64, side: .New, hunk_hash: "" },
+                )
+            }
+            .OpenSearch => { let _ = glintdiff.state.reduce(mut sut.app, .OpenRepoSearch) }
+            .OpenWorktrees => { let _ = glintdiff.state.reduce(mut sut.app, .OpenWorktreeSwitcher) }
+            .OpenExport => { let _ = glintdiff.state.reduce(mut sut.app, .OpenExportModal) }
+            .OpenSettings => { let _ = glintdiff.state.reduce(mut sut.app, .OpenSettings) }
+            .OpenAbout => { let _ = glintdiff.state.reduce(mut sut.app, .OpenAbout) }
+            .CloseModal => { let _ = glintdiff.state.reduce(mut sut.app, .CloseModal) }
+        }
+    }
+
+    fn observe(sut: RealWorkspaceSut) -> WorkspaceState {
+        WorkspaceState {
+            view: project_view(sut.app.workspace_view),
+            main_mode: project_main_mode(sut.app.main_mode),
+            focus: project_focus(sut.app.focus_pane),
+            show_nav: sut.app.show_nav,
+            show_side: sut.app.show_side,
+            modal: project_modal(sut.app.modal),
+        }
+    }
+}
+
+// =============================================================================
+// Formal BFS Model Checking for ThemeMode (4) x AccentPreset (8) = 32 States
+// =============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ThemeAccentState {
+    pub theme_idx: u8
+    pub accent_idx: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ThemeAccentAct {
+    CycleTheme
+    CycleAccent
+}
+
+@derive(Copy)
+pub struct ThemeAccentModel {}
+
+priv fn theme_to_idx(m: glintdiff.model.ThemeMode) -> u8 {
+    let modes = glintdiff.model.ThemeMode.all()
+    for i in 0u64..modes.len() {
+        if modes[i] == m { return i.to_u8() }
+    }
+    0u8
+}
+
+priv fn accent_to_idx(a: glintdiff.model.AccentPreset) -> u8 {
+    match a {
+        .Indigo => 0u8
+        .Blue => 1u8
+        .Emerald => 2u8
+        .Crimson => 3u8
+        .Amber => 4u8
+        .Cyan => 5u8
+        .Rose => 6u8
+        .Violet => 7u8
+    }
+}
+
+impl verify.Named<ThemeAccentAct> for ThemeAccentModel {
+    fn action_name(_m: ThemeAccentModel, a: ThemeAccentAct) -> str {
+        match a {
+            .CycleTheme => "cycle_theme"
+            .CycleAccent => "cycle_accent"
+        }
+    }
+}
+
+impl verify.Model<ThemeAccentState, ThemeAccentAct> for ThemeAccentModel {
+    fn init(_m: ThemeAccentModel, mut out: Vec<ThemeAccentState>) {
+        out.push(ThemeAccentState { theme_idx: 0u8, accent_idx: 0u8 })
+    }
+
+    fn actions(_m: ThemeAccentModel, _s: ThemeAccentState, mut out: Vec<ThemeAccentAct>) {
+        out.push(.CycleTheme)
+        out.push(.CycleAccent)
+    }
+
+    fn step(_m: ThemeAccentModel, s: ThemeAccentState, a: ThemeAccentAct) -> Option<ThemeAccentState> {
+        match a {
+            .CycleTheme => .Some(ThemeAccentState { theme_idx: (s.theme_idx + 1u8) % 21u8, ..s })
+            .CycleAccent => .Some(ThemeAccentState { accent_idx: (s.accent_idx + 1u8) % 8u8, ..s })
+        }
+    }
+
+    fn check(_m: ThemeAccentModel, s: ThemeAccentState, mut broken: Vec<verify.FailureId>) {
+        if s.theme_idx >= 21u8 || s.accent_idx >= 8u8 {
+            broken.push(verify.FailureId.invariant("theme", .Custom("theme_or_accent_oob")))
+        }
+    }
+}
+
+pub struct RealThemeAccentSut {
+    pub app: glintdiff.model.AppState
+}
+
+impl verify.Sut<ThemeAccentState, ThemeAccentAct> for RealThemeAccentSut {
+    fn reset(mut sut: RealThemeAccentSut) {
+        sut.app = glintdiff.state.initial_state("/verify-theme")
+    }
+
+    fn apply(mut sut: RealThemeAccentSut, a: ThemeAccentAct) fails { verify.Refused } {
+        match a {
+            .CycleTheme => { let _ = glintdiff.state.reduce(mut sut.app, .CycleThemeMode) }
+            .CycleAccent => { let _ = glintdiff.state.reduce(mut sut.app, .CycleAccent) }
+        }
+    }
+
+    fn observe(sut: RealThemeAccentSut) -> ThemeAccentState {
+        ThemeAccentState {
+            theme_idx: theme_to_idx(sut.app.theme_mode),
+            accent_idx: accent_to_idx(sut.app.accent),
+        }
+    }
+}
+
+test "formal model check proves workspace safety, deadlock freedom, liveness, and reducer conformance" {
+    let sp = verify.spec<WorkspaceModel, WorkspaceState, WorkspaceAct>(WorkspaceModel {})
+
+    // 1. Exhaustive BFS over 100% of reachable workspace states (2 views x 2 modes x 8 focus/pane x 9 modals = 288).
+    let space = sp.explore(verify.ExploreOptions { name: "glintdiff_workspace", deadlock: true })
+    assert space.states_len() == 288u64
+
+    // 2. Temporal liveness via Tarjan SCCs: every modal returns to .None and every state reaches Review & Repo.
+    sp.liveness(space, verify.LivenessOptions { name: "glintdiff_liveness" })
+
+    // 3. Conformance proof: replay EVERY reachable edge against the REAL `glintdiff.state.reduce`.
+    let sut = RealWorkspaceSut { app: glintdiff.state.initial_state("/verify-glintdiff") }
+    sp.conform(space, mut sut, verify.ConformOptions { name: "glintdiff_reducer_conform" })
+}
+
+test "formal model check proves theme and accent cycles reach all 21x8 = 168 states cleanly" {
+    let sp = verify.spec<ThemeAccentModel, ThemeAccentState, ThemeAccentAct>(ThemeAccentModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "glintdiff_theme_accent", deadlock: true })
+    assert space.states_len() == 168u64
+
+    let sut = RealThemeAccentSut { app: glintdiff.state.initial_state("/verify-theme") }
+    sp.conform(space, mut sut, verify.ConformOptions { name: "glintdiff_theme_conform" })
+}
+
+test "mutation gate confirms formal spec catches stuck modal deadlock" {
+    let mutant = verify.spec<WorkspaceModel, WorkspaceState, WorkspaceAct>(
+        WorkspaceModel { plant_stuck_modal_bug: true },
+    )
+    let explored = mutant.try_explore(verify.ExploreOptions { name: "glintdiff_stuck_modal", deadlock: true })
+    verify.assert_all_break([
+        verify.breaks(
+            "settings_modal_missing_esc_dismiss",
+            explored.verdict,
+            verify.BreakOptions {
+                op: .None,
+                kind: .Some(.Deadlock),
+            },
+        ),
+    ])
+}
+
+// =============================================================================
+// Real Reducer Conformance Walkthrough (Full Review & Repo Action Sequence)
+// =============================================================================
+
+priv fn check_app_invariants(s: glintdiff.model.AppState) -> bool {
+    (s.show_nav || !(s.focus_pane is .Navigator))
+        && (s.show_side || !(s.focus_pane is .SidePanel))
+        && !(s.workspace_view is .Review && (s.main_mode is .CommitInspector))
+        && s.nav_width_pct >= 14u64
+        && s.nav_width_pct <= 38u64
+        && s.side_width_pct >= 16u64
+        && s.side_width_pct <= 42u64
+}
+
+test "real reducer conformance across full review and repo action workflow" {
+    let s = glintdiff.state.initial_state("/demo/checkout")
+    assert check_app_invariants(s)
+
+    let loaded = glintdiff.model.Msg.RepoLoaded {
+        repo_root: "/demo/checkout",
+        repo_name: "checkout",
+        git_common_dir: "/demo/checkout/.git",
+        branch_name: "proj-142-totals",
+        base_ref: "main",
+        head_oid: "1111222233334444",
+        merge_base_oid: "aaaa1111bbbb2222",
+        session_id: 7i64,
+        changed_files: [
+            glintdiff.model.FileChangeStat {
+                path: "src/pricing.rs",
+                kind: .Modified,
+                additions: 10u64,
+                deletions: 4u64,
+                status: .Stale,
+                hunk_progress: glintdiff.model.FileHunkProgress {
+                    total_hunks: 2u64,
+                    reviewed_hunks: 1u64,
+                    stale_hunks: 1u64,
+                },
+            },
+        ],
+        repo_files: [
+            glintdiff.model.RepoFileEntry { path: "src/pricing.rs", language: "Rust", is_changed: true },
+        ],
+        comments: [],
+        commits: [],
+        refs: [],
+        worktrees: [],
+    }
+    let effs0 = glintdiff.state.reduce(mut s, move loaded)
+    assert s.repo_open
+    assert s.selected_file_path == "src/pricing.rs"
+    assert effs0.len() >= 1u64
+    assert check_app_invariants(s)
+
+    // Load a 2-hunk FileDiff into state
+    let empty_saved: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    let fd = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/pricing.rs",
+            old_path: "",
+            old_text: "a\nb\nold1\nc\nd\ne\nf\ng\nh\nold2\ni\n",
+            new_text: "a\nb\nnew1\nc\nd\ne\nf\ng\nh\nnew2\ni\n",
+        },
+        glintdiff.model.DiffOptions { context_lines: 1u64 },
+        empty_saved,
+        false,
+    )
+    let _ = glintdiff.state.reduce(
+        mut s,
+        .FileDiffLoaded {
+            diff: fd,
+            source_lines: [glintdiff.model.SourceLine { line_no: 3u64, content: "new1" }],
+            symbols: [],
+            overview: glintdiff.model.OverviewMarks {},
+            dossier: glintdiff.model.FileDossier {},
+            md_preview: [],
+            md_images: [],
+            image_preview: glintdiff.model.ImagePreviewData {},
+        },
+    )
+    assert s.current_diff.hunks.len() == 2u64
+    assert check_app_invariants(s)
+
+    // Switch views & layouts & cycle theme + accent
+    let _ = glintdiff.state.reduce(mut s, .ToggleWorkspaceView)
+    assert s.workspace_view is .Repo
+    assert check_app_invariants(s)
+    let _ = glintdiff.state.reduce(mut s, .ToggleWorkspaceView)
+    assert s.workspace_view is .Review
+    let _ = glintdiff.state.reduce(mut s, .ToggleDiffLayout)
+    assert s.diff_layout is .Unified
+    let _ = glintdiff.state.reduce(mut s, .ToggleDiffLayout)
+    assert s.diff_layout is .Split
+    let _ = glintdiff.state.reduce(mut s, .CycleThemeMode)
+    assert s.theme_mode is .CrystalDark
+    let _ = glintdiff.state.reduce(mut s, .CycleAccent)
+    assert s.accent is .Blue
+    assert check_app_invariants(s)
+
+    // Open comment composer, type `nit: ` prefix, verify auto-detection and submit effect
+    let _ = glintdiff.state.reduce(
+        mut s,
+        .OpenCommentComposer { kind: .Line, line: 3u64, side: .New, hunk_hash: "" },
+    )
+    assert s.modal is .CommentComposer
+    let _ = glintdiff.state.reduce(mut s, .CommentBodyChanged { body: "nit: extract rounding helper" })
+    assert s.comment_draft.label == "nit"
+    assert !s.comment_draft.blocking
+    assert glintdiff.state.has_unsaved_drafts(s)
+
+    let submit_effs = glintdiff.state.reduce(mut s, .SubmitComment)
+    assert s.modal is .None
+    assert !glintdiff.state.has_unsaved_drafts(s)
+    assert submit_effs.len() == 1u64
+    assert submit_effs[0u64] is .SaveComment { .. }
+    if submit_effs[0u64] is .SaveComment { draft } {
+        assert draft.label == "nit"
+        assert draft.body == "extract rounding helper"
+        assert !draft.blocking
+    }
+    assert check_app_invariants(s)
+
+    // Toggle hunk review & file review
+    let hunk_effs = glintdiff.state.reduce(mut s, .ToggleHunkReviewed { hunk_index: 0u64 })
+    assert s.current_diff.hunks[0u64].status is .Reviewed
+    assert hunk_effs.len() == 1u64 && (hunk_effs[0u64] is .MarkHunk { .. })
+
+    let file_effs = glintdiff.state.reduce(mut s, .ToggleFileReviewed)
+    assert s.changed_files[0u64].status is .Reviewed
+    assert file_effs.len() == 1u64 && (file_effs[0u64] is .MarkFile { .. })
+    assert check_app_invariants(s)
+
+    // Command palette + Export modal lifecycle
+    let _ = glintdiff.state.reduce(mut s, .OpenCommandPalette)
+    assert s.modal is .CommandPalette
+    let _ = glintdiff.state.reduce(mut s, .PaletteQueryChanged { query: "Export Review" })
+    let pal_effs = glintdiff.state.reduce(mut s, .PaletteAccept)
+    assert s.modal is .ExportReview
+    assert pal_effs.len() == 1u64 && (pal_effs[0u64] is .RenderExport { .. })
+
+    let fmt_effs = glintdiff.state.reduce(mut s, .SetExportFormat { format: .Json })
+    assert s.export_format is .Json
+    assert fmt_effs.len() == 1u64 && (fmt_effs[0u64] is .RenderExport { .. })
+
+    let _ = glintdiff.state.reduce(mut s, .CloseModal)
+    assert s.modal is .None
+    assert check_app_invariants(s)
+}
+
+// =============================================================================
+// Property-Based Tests (`pkg/verify`)
+// =============================================================================
+
+test "property: hunk hash is invariant to arbitrary line shifts above and below" {
+    verify.property(verify.TrialOptions { seed: 101, trials: 80, name: "hunk_hash_shift_invariance" }) { mut t =>
+        let vocab: [str; 5] = [
+            "let x = 1;"
+            "let y = 2;"
+            "return x + y;"
+            "// spacer"
+            "assert!(x > 0);"
+        ]
+        let pad_a = t.uint_span(0u64, 8u64)
+        let pad_b = t.uint_span(0u64, 12u64)
+        let old_mid = vocab[t.pick(5u64)]
+        let new_mid = "changed_${t.uint_span(1u64, 999u64)}"
+
+        let base_a = ""
+        let mod_a = ""
+        for i in 0u64..pad_a {
+            let ln = "ctx_a_${i}\n"
+            base_a.push(ln)
+            mod_a.push(ln)
+        }
+        base_a.push("$old_mid\n")
+        mod_a.push("$new_mid\n")
+        base_a.push("tail_line\n")
+        mod_a.push("tail_line\n")
+
+        let base_b = ""
+        let mod_b = ""
+        for i in 0u64..pad_b {
+            let ln = "ctx_b_${i}\n"
+            base_b.push(ln)
+            mod_b.push(ln)
+        }
+        base_b.push("$old_mid\n")
+        mod_b.push("$new_mid\n")
+        base_b.push("tail_line\n")
+        mod_b.push("tail_line\n")
+
+        let empty_saved: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+        let da = glintdiff.diff_engine.compute_file_diff(
+            glintdiff.diff_engine.FileDiffInput {
+                path: "src/prop.rs",
+                old_path: "",
+                old_text: base_a,
+                new_text: mod_a,
+            },
+            glintdiff.model.DiffOptions { context_lines: 1u64 },
+            empty_saved,
+            false,
+        )
+        let db = glintdiff.diff_engine.compute_file_diff(
+            glintdiff.diff_engine.FileDiffInput {
+                path: "src/prop.rs",
+                old_path: "",
+                old_text: base_b,
+                new_text: mod_b,
+            },
+            glintdiff.model.DiffOptions { context_lines: 1u64 },
+            empty_saved,
+            false,
+        )
+        da.hunks.len() == 1u64
+            && db.hunks.len() == 1u64
+            && da.hunks[0u64].hunk_hash == db.hunks[0u64].hunk_hash
+    }
+}
+
+test "property: overview_rail.project_overview obeys bucket clamping and target_row bounds" {
+    verify.property(verify.TrialOptions { seed: 202, trials: 120, name: "overview_rail_bounds" }) { mut t =>
+        let total_rows = t.uint_span(0u64, 500u64)
+        let req_buckets = t.uint_span(0u64, 5000u64)
+        let hunk_count = t.uint_span(0u64, 6u64)
+        let hunks: Vec<glintdiff.model.HunkBand> = []
+        for _ in 0u64..hunk_count {
+            let s = if total_rows > 0u64 { t.pick(total_rows) } else { 0u64 }
+            let span = t.uint_span(1u64, 20u64)
+            let k: glintdiff.model.HunkMarkKind = match t.pick(3u64) {
+                0u64 => .Added
+                1u64 => .Deleted
+                _ => .Changed
+            }
+            hunks.push(glintdiff.model.HunkBand {
+                start: s,
+                end: s + span,
+                kind: k,
+                reviewed: t.bool(),
+                first_line: s + 1u64,
+                target_row: s,
+            })
+        }
+        let ticks: Vec<glintdiff.model.OverviewTick> = []
+        let tick_count = t.uint_span(0u64, 6u64)
+        for _ in 0u64..tick_count {
+            let p = if total_rows > 0u64 { t.pick(total_rows) } else { 0u64 }
+            let tk: glintdiff.model.TickKind = if t.bool() { .Comment } else { .FindMatch }
+            ticks.push(glintdiff.model.OverviewTick { pos: p, kind: tk, line: p + 1u64, target_row: p })
+        }
+
+        let marks = glintdiff.model.OverviewMarks {
+            total_rows,
+            hunks: move hunks,
+            ticks: move ticks,
+        }
+        let buckets = glintdiff.overview_rail.project_overview(marks, req_buckets)
+        let expected_len = std.num.clamp<u64>(req_buckets, 1u64, glintdiff.model.MAX_BUCKETS)
+        let ok = buckets.len() == expected_len
+        for b in buckets {
+            if total_rows == 0u64 {
+                if b.target_row != 0u64 || b.has_hunk || b.has_comment || b.has_find { ok = false }
+            } else {
+                if b.target_row >= total_rows { ok = false }
+            }
+        }
+        ok
+    }
+}
+
+test "property: FocusPane.next and FocusPane.prev are exact inverses across all pane configurations" {
+    verify.property(verify.TrialOptions { seed: 303, trials: 150, name: "focus_pane_roundtrip" }) { mut t =>
+        let show_nav = t.bool()
+        let show_side = t.bool()
+        let raw_pane: glintdiff.model.FocusPane = match t.pick(3u64) {
+            0u64 => .Navigator
+            1u64 => .Main
+            _ => .SidePanel
+        }
+        // Start from a valid visible pane
+        let p: glintdiff.model.FocusPane = if !show_nav && (raw_pane is .Navigator) {
+            .Main
+        } else if !show_side && (raw_pane is .SidePanel) {
+            .Main
+        } else {
+            raw_pane
+        }
+
+        let fwd = p.next(glintdiff.model.PaneVisibility { show_nav, show_side })
+        let back = fwd.prev(glintdiff.model.PaneVisibility { show_nav, show_side })
+        let bwd = p.prev(glintdiff.model.PaneVisibility { show_nav, show_side })
+        let back2 = bwd.next(glintdiff.model.PaneVisibility { show_nav, show_side })
+
+        let fwd_valid = (show_nav || !(fwd is .Navigator)) && (show_side || !(fwd is .SidePanel))
+        let bwd_valid = (show_nav || !(bwd is .Navigator)) && (show_side || !(bwd is .SidePanel))
+
+        fwd_valid && bwd_valid && back == p && back2 == p
+    }
+}
+
+// =============================================================================
+// Zero-Allocation Proof (`@budget(max_heap_allocs: 0)`)
+// =============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_hot_helpers() -> bool {
+    let ok = true
+
+    // 1. DerivedStatus.sort_rank (strictly ordered 0..=4)
+    let r0 = glintdiff.model.DerivedStatus.Stale.sort_rank()
+    let r1 = glintdiff.model.DerivedStatus.Flagged.sort_rank()
+    let r2 = glintdiff.model.DerivedStatus.Question.sort_rank()
+    let r3 = glintdiff.model.DerivedStatus.Unreviewed.sort_rank()
+    let r4 = glintdiff.model.DerivedStatus.Reviewed.sort_rank()
+    if !(r0 < r1 && r1 < r2 && r2 < r3 && r3 < r4) { ok = false }
+
+    // 2. TriageBucket.rank (strictly ordered 0..=5)
+    let b0 = glintdiff.model.TriageBucket.StaleOrFlagged.rank()
+    let b1 = glintdiff.model.TriageBucket.Source.rank()
+    let b2 = glintdiff.model.TriageBucket.Tests.rank()
+    let b3 = glintdiff.model.TriageBucket.ConfigAndBuild.rank()
+    let b4 = glintdiff.model.TriageBucket.Docs.rank()
+    let b5 = glintdiff.model.TriageBucket.GeneratedOrBinary.rank()
+    if !(b0 < b1 && b1 < b2 && b2 < b3 && b3 < b4 && b4 < b5) { ok = false }
+
+    // 3. ThemeMode.next cycles through all 4 modes back to .Dark
+    let tm: glintdiff.model.ThemeMode = .Dark
+    for _ in 0u64..21u64 {
+        tm = tm.next()
+    }
+    if !(tm is .Dark) { ok = false }
+
+    // 4. AccentPreset.next cycles through all 8 presets back to .Indigo
+    let ac: glintdiff.model.AccentPreset = .Indigo
+    for _ in 0u64..8u64 {
+        ac = ac.next()
+    }
+    if !(ac is .Indigo) { ok = false }
+
+    // 5. FocusPane.next + prev roundtrip across visibility combinations
+    let fp: glintdiff.model.FocusPane = .Main
+    let fp1 = fp.next(glintdiff.model.PaneVisibility { show_nav: true, show_side: true })
+    let fp2 = fp1.next(glintdiff.model.PaneVisibility { show_nav: true, show_side: true })
+    let fp3 = fp2.next(glintdiff.model.PaneVisibility { show_nav: true, show_side: true })
+    if !(fp3 == .Main) { ok = false }
+    if !(fp.next(glintdiff.model.PaneVisibility { show_nav: false, show_side: false }) == .Main) { ok = false }
+
+    // 6. overview_rail.merge_hunk_kind
+    let mk1 = glintdiff.overview_rail.merge_hunk_kind(.Added, .Added)
+    let mk2 = glintdiff.overview_rail.merge_hunk_kind(.Added, .Deleted)
+    let mk3 = glintdiff.overview_rail.merge_hunk_kind(.Deleted, .Deleted)
+    if !(mk1 is .Added && mk2 is .Changed && mk3 is .Deleted) { ok = false }
+
+    ok
+}
+
+test "zero-allocation budget contract holds on GlintDiff hot-path helpers" {
+    assert check_zero_alloc_hot_helpers()
+}

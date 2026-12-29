@@ -1,0 +1,1402 @@
+namespace glintdiff.preview
+
+// =============================================================================
+// Path Classification Helpers
+// =============================================================================
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn to_lower_byte(b: u8) -> u8 {
+    if is_ascii_upper(b) { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        buf.push_byte(to_lower_byte(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn safe_slice(s: str, from: u64, to: u64) -> str {
+    let n = s.len()
+    let a = if from > n { n } else { s.floor_char_boundary(from) }
+    let b = if to > n { n } else { s.floor_char_boundary(to) }
+    if b <= a {
+        return ""
+    }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+priv fn lower_extension(path: str) -> str {
+    let n = path.len()
+    let slash: u64 = 0
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            slash = i + 1
+        }
+    }
+    let i = n
+    while i > slash {
+        i -= 1
+        if path.byte(i) == '.' {
+            if i + 1 < n {
+                return ascii_lower(safe_slice(path, i + 1, n))
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+/// Returns true for Markdown document paths (`.md`, `.markdown`, `.mdx`).
+pub fn is_markdown_path(path: str) -> bool {
+    let ext = lower_extension(path)
+    ext == "md" || ext == "markdown" || ext == "mdx"
+}
+
+/// Returns true for supported image paths (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.ico`).
+pub fn is_image_path(path: str) -> bool {
+    let ext = lower_extension(path)
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif"
+        || ext == "webp" || ext == "bmp" || ext == "ico"
+}
+
+/// Returns true if the file supports rendered Preview mode (Markdown or Image).
+pub fn is_previewable_path(path: str) -> bool {
+    is_markdown_path(path) || is_image_path(path)
+}
+
+// =============================================================================
+// Markdown + GitHub Alerts + GFM Tables + Mermaid Preview Parser
+// =============================================================================
+
+priv struct FenceOpen {
+    ch: u8 = '`'
+    count: u64 = 3
+    lang: str = ""
+}
+
+priv struct ParsedHeading {
+    level: u64 = 1
+    text: str = ""
+}
+
+priv struct ParsedListItem {
+    level: u64 = 0
+    text: str = ""
+}
+
+priv fn is_horizontal_rule(trimmed: str) -> bool {
+    if trimmed.len() < 3 {
+        return false
+    }
+    let marker: u8 = 0
+    let count: u64 = 0
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' {
+            continue
+        }
+        if b == '-' || b == '*' || b == '_' {
+            if marker == 0 {
+                marker = b
+            } else if marker != b {
+                return false
+            }
+            count += 1
+        } else {
+            return false
+        }
+    }
+    count >= 3
+}
+
+priv fn parse_fence_open(trimmed: str) -> Option<FenceOpen> {
+    if trimmed.len() < 3 {
+        return .None
+    }
+    let ch = trimmed.byte(0)
+    if ch != '`' && ch != '~' {
+        return .None
+    }
+    let count: u64 = 0
+    while count < trimmed.len() && trimmed.byte(count) == ch {
+        count += 1
+    }
+    if count < 3 {
+        return .None
+    }
+    let info = safe_slice(trimmed, count, trimmed.len()).trim()
+    if ch == '`' && info.contains("`") {
+        return .None
+    }
+    let end = info.len()
+    for i in 0u64..info.len() {
+        let b = info.byte(i)
+        if b == ' ' || b == '\t' || b == '{' {
+            end = i
+            break
+        }
+    }
+    let lang = safe_slice(info, 0, end)
+    .Some(FenceOpen { ch, count, lang: move lang })
+}
+
+priv fn is_fence_close(trimmed: str, ch: u8, min_count: u64) -> bool {
+    let count: u64 = 0
+    while count < trimmed.len() && trimmed.byte(count) == ch {
+        count += 1
+    }
+    if count < min_count {
+        return false
+    }
+    for i in count..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b != ' ' && b != '\t' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_heading(trimmed: str) -> Option<ParsedHeading> {
+    let level: u64 = 0
+    while level < trimmed.len() && level < 6 && trimmed.byte(level) == '#' {
+        level += 1
+    }
+    if level == 0 {
+        return .None
+    }
+    if level < trimmed.len() && trimmed.byte(level) != ' ' && trimmed.byte(level) != '\t' {
+        return .None
+    }
+    let body = safe_slice(trimmed, level, trimmed.len()).trim()
+    let end = body.len()
+    while end > 0 && body.byte(end - 1) == '#' {
+        end -= 1
+    }
+    if end < body.len() && (end == 0 || body.byte(end - 1) == ' ') {
+        body = safe_slice(body, 0, end).trim_end()
+    }
+    .Some(ParsedHeading { level, text: move body })
+}
+
+/// Matches only standalone GitHub alert markers (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`,
+/// `[!WARNING]`, `[!CAUTION]`), case-insensitive, with nothing else on the marker line.
+priv fn parse_alert_header(quote_body: str) -> Option<glintdiff.model.AlertKind> {
+    let t = ascii_lower(quote_body.trim())
+    if t == "[!note]" { return .Some(.Note) }
+    if t == "[!tip]" { return .Some(.Tip) }
+    if t == "[!important]" { return .Some(.Important) }
+    if t == "[!warning]" { return .Some(.Warning) }
+    if t == "[!caution]" { return .Some(.Caution) }
+    .None
+}
+
+/// Strips up to 3 leading spaces, one `>`, and one optional following space while preserving
+/// inner indentation so nested lists, paragraphs, and fenced code blocks stay valid Markdown.
+priv fn strip_one_quote_level(raw: str) -> str {
+    let n = raw.len()
+    let i: u64 = 0u64
+    let sp: u64 = 0u64
+    while i < n && sp < 3u64 && raw.byte(i) == ' ' {
+        i += 1u64
+        sp += 1u64
+    }
+    if i < n && raw.byte(i) == '>' {
+        i += 1u64
+        if i < n && raw.byte(i) == ' ' {
+            i += 1u64
+        }
+        return safe_slice(raw, i, n)
+    }
+    raw.clone()
+}
+
+priv fn strip_quote_prefix(trimmed: str) -> (u64, str) {
+    let depth: u64 = 0
+    let i: u64 = 0
+    let n = trimmed.len()
+    while i < n {
+        if trimmed.byte(i) == '>' {
+            depth += 1
+            i += 1
+            if i < n && trimmed.byte(i) == ' ' {
+                i += 1
+            }
+        } else {
+            break
+        }
+    }
+    (depth, safe_slice(trimmed, i, n))
+}
+
+priv fn is_table_delimiter_row(trimmed: str) -> bool {
+    let has_dash = false
+    let has_pipe = false
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '-' {
+            has_dash = true
+        } else if b == '|' {
+            has_pipe = true
+        } else if b != ':' && b != ' ' && b != '\t' {
+            return false
+        }
+    }
+    has_dash && has_pipe
+}
+
+priv fn unescape_table_cell(raw: str) -> str {
+    let n = raw.len()
+    let out = ""
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i < n {
+        if raw.byte(i) == '\\' && i + 1u64 < n && raw.byte(i + 1u64) == '|' {
+            if i > seg_start {
+                out.push(safe_slice(raw, seg_start, i))
+            }
+            out.push("|")
+            i += 2u64
+            seg_start = i
+            continue
+        }
+        i += 1u64
+    }
+    if seg_start == 0u64 {
+        return raw.clone()
+    }
+    if n > seg_start {
+        out.push(safe_slice(raw, seg_start, n))
+    }
+    out
+}
+
+priv fn parse_table_alignments(delim_trimmed: str) -> Vec<u8> {
+    let cells = split_table_cells(delim_trimmed)
+    let aligns: Vec<u8> = []
+    for c in cells {
+        let t = c.trim()
+        let left = t.starts_with(":")
+        let right = t.ends_with(":")
+        if left && right {
+            aligns.push(1u8)
+        } else if right {
+            aligns.push(2u8)
+        } else {
+            aligns.push(0u8)
+        }
+    }
+    move aligns
+}
+
+priv fn split_table_cells(trimmed: str) -> Vec<str> {
+    let s = trimmed.trim()
+    let start: u64 = if s.starts_with("|") { 1u64 } else { 0u64 }
+    let end: u64 = if s.len() > start && s.ends_with("|") { s.len() - 1 } else { s.len() }
+    let cells: Vec<str> = []
+    let cur = start
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < end {
+            i += 2
+            continue
+        }
+        if b == '|' {
+            cells.push(unescape_table_cell(safe_slice(s, cur, i).trim()))
+            cur = i + 1
+        }
+        i += 1
+    }
+    cells.push(unescape_table_cell(safe_slice(s, cur, end).trim()))
+    move cells
+}
+
+priv fn parse_list_item(raw: str) -> Option<ParsedListItem> {
+    let cols: u64 = 0
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let b = raw.byte(pos)
+        if b == ' ' {
+            cols += 1
+            pos += 1
+        } else if b == '\t' {
+            cols += 4
+            pos += 1
+        } else {
+            break
+        }
+    }
+    let rest = safe_slice(raw, pos, raw.len())
+    let level = cols / 2
+
+    if rest.len() >= 2 {
+        let b0 = rest.byte(0)
+        let b1 = rest.byte(1)
+        if (b0 == '-' || b0 == '*' || b0 == '+') && (b1 == ' ' || b1 == '\t') {
+            let item_text = safe_slice(rest, 2, rest.len()).trim_start()
+            if item_text.starts_with("[x] ") || item_text.starts_with("[X] ") {
+                let tail = safe_slice(item_text, 4, item_text.len())
+                return .Some(ParsedListItem { level, text: "[x] $tail" })
+            }
+            if item_text.starts_with("[ ] ") {
+                let tail = safe_slice(item_text, 4, item_text.len())
+                return .Some(ParsedListItem { level, text: "[ ] $tail" })
+            }
+            return .Some(ParsedListItem { level, text: move item_text })
+        }
+    }
+
+    let d: u64 = 0
+    while d < rest.len() && rest.byte(d) >= '0' && rest.byte(d) <= '9' {
+        d += 1
+    }
+    if d > 0 && d + 1 < rest.len() {
+        let sep = rest.byte(d)
+        let sp = rest.byte(d + 1)
+        if (sep == '.' || sep == ')') && (sp == ' ' || sp == '\t') {
+            let num = safe_slice(rest, 0, d)
+            let item_text = safe_slice(rest, d + 2, rest.len()).trim_start()
+            return .Some(ParsedListItem { level, text: "$num. $item_text" })
+        }
+    }
+
+    .None
+}
+
+priv fn build_mermaid_block(move code_lines: Vec<str>) -> glintdiff.model.MdPreviewBlock {
+    let src = std.text.join(code_lines, "\n")
+    let trimmed = src.trim()
+    if trimmed.is_empty() {
+        return glintdiff.model.MdPreviewBlock {
+            kind: .Mermaid
+            lang: "mermaid"
+            text: "Empty Mermaid diagram"
+            code_lines: move code_lines
+            mermaid_nodes: 0
+            mermaid_edges: 0
+        }
+    }
+    let st = mermaid.Style.dark()
+    try {
+        let diagram = mermaid.parse(trimmed)?
+        let scene = mermaid.layout(diagram, st)?
+        let nc = scene.nodes.len()
+        let ec = scene.edges.len()
+        glintdiff.model.MdPreviewBlock {
+            kind: .Mermaid
+            lang: "mermaid"
+            text: "Mermaid diagram (${nc} nodes, ${ec} edges)"
+            code_lines: move code_lines
+            mermaid_nodes: nc
+            mermaid_edges: ec
+        }
+    } catch {
+        e => glintdiff.model.MdPreviewBlock {
+            kind: .Mermaid
+            lang: "mermaid"
+            text: "Mermaid syntax error at line ${e.line()}:${e.col()}"
+            code_lines: move code_lines
+            mermaid_nodes: 0
+            mermaid_edges: 0
+        }
+    }
+}
+
+priv fn strip_image_title(raw_dest: str) -> str {
+    let t = raw_dest.trim()
+    if t.starts_with("<") {
+        for i in 1u64..t.len() {
+            if t.byte(i) == '>' {
+                return safe_slice(t, 1u64, i).trim()
+            }
+        }
+    }
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' {
+            return safe_slice(t, 0u64, i).trim()
+        }
+    }
+    t.clone()
+}
+
+priv fn parse_standalone_image(trimmed: str) -> Option<(str, str)> {
+    if !trimmed.starts_with("![") {
+        return .None
+    }
+    match parse_inline_link(trimmed, 1u64) {
+        .Some((alt, raw_src, next_i)) => {
+            if next_i == trimmed.len() {
+                let src = strip_image_title(raw_src)
+                if src != "" {
+                    return .Some((alt, src))
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// Safely resolves a Markdown-relative image path inside the repository root.
+/// Rejects remote URLs, data URIs, anchors, absolute paths, and `..` escapes above root.
+pub fn resolve_repo_relative_path(md_file_path: str, raw_src: str) -> Option<str> {
+    let s = raw_src.trim()
+    if s == "" || s.starts_with("/") || s.starts_with("#") {
+        return .None
+    }
+    let low = ascii_lower(s)
+    if low.starts_with("http://") || low.starts_with("https://")
+        || low.starts_with("data:") || low.starts_with("mailto:") {
+        return .None
+    }
+    let cut = s.len()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '?' || b == '#' {
+            cut = i
+            break
+        }
+    }
+    let clean = safe_slice(s, 0u64, cut).trim()
+    if clean == "" {
+        return .None
+    }
+    let segs: Vec<str> = []
+    let last_slash: i64 = -1i64
+    for i in 0u64..md_file_path.len() {
+        let b = md_file_path.byte(i)
+        if b == '/' || b == '\\' {
+            last_slash = i.to_i64()
+        }
+    }
+    if last_slash > 0i64 {
+        let dir_part = safe_slice(md_file_path, 0u64, last_slash.to_u64())
+        let ds: u64 = 0u64
+        for i in 0u64..(dir_part.len() + 1u64) {
+            let at_end = i == dir_part.len()
+            let is_sep = !at_end && (dir_part.byte(i) == '/' || dir_part.byte(i) == '\\')
+            if at_end || is_sep {
+                if i > ds {
+                    let seg = safe_slice(dir_part, ds, i)
+                    if seg != "." && seg != "" {
+                        segs.push(move seg)
+                    }
+                }
+                ds = i + 1u64
+            }
+        }
+    }
+    let ps: u64 = 0u64
+    for i in 0u64..(clean.len() + 1u64) {
+        let at_end = i == clean.len()
+        let is_sep = !at_end && (clean.byte(i) == '/' || clean.byte(i) == '\\')
+        if at_end || is_sep {
+            if i > ps {
+                let seg = safe_slice(clean, ps, i)
+                if seg == "." || seg == "" {
+                    // skip
+                } else if seg == ".." {
+                    if segs.len() == 0u64 {
+                        return .None
+                    }
+                    segs.truncate(segs.len() - 1u64)
+                } else {
+                    segs.push(move seg)
+                }
+            }
+            ps = i + 1u64
+        }
+    }
+    if segs.len() == 0u64 {
+        return .None
+    }
+    .Some(std.text.join(segs, "/"))
+}
+
+/// Decodes a single Markdown-embedded image into tightly packed RGBA8 bytes for GPU upload.
+pub fn decode_markdown_image(src: str, bytes: [u8]) -> Option<glintdiff.model.MdDecodedImage> {
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    try {
+        let img = image.decode(bytes, image.Caps {})?
+        if img.w == 0u32 || img.h == 0u32 {
+            return .None
+        }
+        let rgba = pack_rgba8(move img.pixels, img.w, img.h)
+        .Some(glintdiff.model.MdDecodedImage {
+            src: src.clone()
+            w: img.w
+            h: img.h
+            rgba: move rgba
+        })
+    } catch {
+        image.Error.Malformed => .None
+        image.Error.Unsupported => .None
+        image.Error.PixelLimit { .. } => .None
+    }
+}
+
+priv fn starts_special_block(lines: [str], idx: u64) -> bool {
+    let trimmed = lines[idx].trim()
+    if trimmed.is_empty() { return true }
+    if parse_heading(trimmed) is .Some(_) { return true }
+    if parse_fence_open(trimmed) is .Some(_) { return true }
+    if is_horizontal_rule(trimmed) { return true }
+    if trimmed.starts_with(">") { return true }
+    if parse_standalone_image(trimmed) is .Some(_) { return true }
+    if parse_list_item(lines[idx]) is .Some(_) { return true }
+    if trimmed.contains("|") && idx + 1 < lines.len() && is_table_delimiter_row(lines[idx + 1].trim()) {
+        return true
+    }
+    false
+}
+
+priv fn parse_markdown_inner(
+    text: str,
+    allow_alerts: bool,
+    allow_front_matter: bool,
+) -> Vec<glintdiff.model.MdPreviewBlock> {
+    if text.is_empty() {
+        return []
+    }
+    let lines = text.lines()
+    let total = lines.len()
+    let blocks: Vec<glintdiff.model.MdPreviewBlock> = []
+    let i: u64 = 0
+
+    // Optional leading YAML front matter (file previews only)
+    if allow_front_matter && total >= 3u64 && lines[0u64].trim() == "---" {
+        let close_i: i64 = -1i64
+        for j in 1u64..total {
+            let t = lines[j].trim()
+            if t == "---" || t == "..." {
+                close_i = j.to_i64()
+                break
+            }
+        }
+        if close_i > 1i64 {
+            let fm_lines: Vec<str> = []
+            for j in 1u64..close_i.to_u64() {
+                let lt = lines[j].trim()
+                if lt != "" {
+                    fm_lines.push(move lt)
+                }
+            }
+            if fm_lines.len() > 0u64 {
+                blocks.push(glintdiff.model.MdPreviewBlock {
+                    kind: .FrontMatter
+                    code_lines: move fm_lines
+                })
+                i = close_i.to_u64() + 1u64
+            }
+        }
+    }
+
+    while i < total {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            i += 1
+            continue
+        }
+
+        // 1. Fenced code block (including Mermaid)
+        if parse_fence_open(trimmed) is .Some(fence) {
+            let fence_ch = fence.ch
+            let fence_len = fence.count
+            let lang = fence.lang.clone()
+            i += 1
+            let code_lines: Vec<str> = []
+            while i < total {
+                if is_fence_close(lines[i].trim(), fence_ch, fence_len) {
+                    i += 1
+                    break
+                }
+                code_lines.push(lines[i].clone())
+                i += 1
+            }
+            let lower_lang = ascii_lower(lang)
+            if lower_lang == "mermaid" {
+                blocks.push(build_mermaid_block(move code_lines))
+            } else {
+                let joined = std.text.join(code_lines, "\n")
+                blocks.push(glintdiff.model.MdPreviewBlock {
+                    kind: .Code
+                    lang: move lang
+                    text: move joined
+                    code_lines: move code_lines
+                })
+            }
+            continue
+        }
+
+        // 2. ATX Heading (`#`..`######`)
+        if parse_heading(trimmed) is .Some(h) {
+            blocks.push(glintdiff.model.MdPreviewBlock {
+                kind: .Heading
+                level: h.level
+                text: h.text.clone()
+            })
+            i += 1
+            continue
+        }
+
+        // 3. Horizontal Rule
+        if is_horizontal_rule(trimmed) {
+            blocks.push(glintdiff.model.MdPreviewBlock {
+                kind: .Rule
+            })
+            i += 1
+            continue
+        }
+
+        // 4. GitHub Alert Callout (top-level only) or Blockquote (preserving nested Markdown)
+        if trimmed.starts_with(">") {
+            let (first_depth, first_body) = strip_quote_prefix(trimmed)
+            if allow_alerts && first_depth == 1u64 && parse_alert_header(first_body) is .Some(akind) {
+                let body_parts: Vec<str> = []
+                i += 1
+                while i < total && lines[i].trim().starts_with(">") {
+                    body_parts.push(strip_one_quote_level(lines[i]))
+                    i += 1
+                }
+                let alert_text = std.text.join(body_parts, "\n")
+                blocks.push(glintdiff.model.MdPreviewBlock {
+                    kind: .Alert
+                    alert_kind: akind
+                    text: move alert_text
+                })
+            } else {
+                let quote_parts: Vec<str> = []
+                quote_parts.push(strip_one_quote_level(lines[i]))
+                i += 1
+                while i < total && lines[i].trim().starts_with(">") {
+                    quote_parts.push(strip_one_quote_level(lines[i]))
+                    i += 1
+                }
+                let qtext = std.text.join(quote_parts, "\n")
+                blocks.push(glintdiff.model.MdPreviewBlock {
+                    kind: .Quote
+                    level: first_depth
+                    text: move qtext
+                })
+            }
+            continue
+        }
+
+        // 5. GFM Table
+        if trimmed.contains("|") && i + 1 < total && is_table_delimiter_row(lines[i + 1].trim()) {
+            let header_cells = split_table_cells(trimmed)
+            let col_aligns = parse_table_alignments(lines[i + 1].trim())
+            let header_summary = std.text.join(header_cells, " | ")
+            blocks.push(glintdiff.model.MdPreviewBlock {
+                kind: .TableRow
+                level: 1
+                text: move header_summary
+                cells: move header_cells
+                col_aligns: move col_aligns
+            })
+            i += 2
+            while i < total {
+                let row_trimmed = lines[i].trim()
+                if row_trimmed.is_empty() || !row_trimmed.contains("|") {
+                    break
+                }
+                let row_cells = split_table_cells(row_trimmed)
+                let row_summary = std.text.join(row_cells, " | ")
+                blocks.push(glintdiff.model.MdPreviewBlock {
+                    kind: .TableRow
+                    level: 0
+                    text: move row_summary
+                    cells: move row_cells
+                })
+                i += 1
+            }
+            continue
+        }
+
+        // 5b. Standalone Markdown Image (`![alt](src)`)
+        if parse_standalone_image(trimmed) is .Some((alt, src)) {
+            blocks.push(glintdiff.model.MdPreviewBlock {
+                kind: .Image
+                text: move alt
+                lang: move src
+            })
+            i += 1
+            continue
+        }
+
+        // 6. List / Task Item
+        if parse_list_item(lines[i]) is .Some(item) {
+            blocks.push(glintdiff.model.MdPreviewBlock {
+                kind: .ListItem
+                level: item.level
+                text: item.text.clone()
+            })
+            i += 1
+            continue
+        }
+
+        // 7. Paragraph (accumulate contiguous plain lines)
+        let para_parts: Vec<str> = [trimmed.clone()]
+        i += 1
+        while i < total && !starts_special_block(lines.view_of(), i) {
+            para_parts.push(lines[i].trim())
+            i += 1
+        }
+        let para_text = std.text.join(para_parts, " ")
+        blocks.push(glintdiff.model.MdPreviewBlock {
+            kind: .Paragraph
+            text: move para_text
+        })
+    }
+
+    move blocks
+}
+
+/// Parses Markdown text (PR descriptions, comments, review threads) with top-level GitHub alerts.
+/// Leading `---` stays a horizontal rule.
+pub fn parse_markdown_preview(text: str) -> Vec<glintdiff.model.MdPreviewBlock> {
+    parse_markdown_inner(text, true, false)
+}
+
+/// Parses a Markdown file with optional leading YAML front matter and top-level GitHub alerts.
+pub fn parse_markdown_file_preview(text: str) -> Vec<glintdiff.model.MdPreviewBlock> {
+    parse_markdown_inner(text, true, true)
+}
+
+/// Parses nested Markdown blocks inside an Alert or Blockquote (alerts are top-level only).
+pub fn parse_markdown_blocks_no_alerts(text: str) -> Vec<glintdiff.model.MdPreviewBlock> {
+    parse_markdown_inner(text, false, false)
+}
+
+// =============================================================================
+// Image Decode & Pixel-by-Pixel RGBA Difference Preview
+// =============================================================================
+
+priv fn pack_rgba8(move pixels: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
+    let expected = w.to_u64() * h.to_u64() * 4u64
+    let cur = pixels.len()
+    if cur == expected {
+        return move pixels
+    }
+    if cur > expected {
+        pixels.truncate(expected)
+        return move pixels
+    }
+    let out: Vec<u8> = Vec.with_capacity(expected)
+    for i in 0u64..cur {
+        out.push(pixels[i])
+    }
+    for _i in cur..expected {
+        out.push(0u8)
+    }
+    move out
+}
+
+/// Decodes old and new image bytes via `pkg/image`, builds a crisp pixel-exact RGBA8 diff buffer
+/// (faded grayscale base on unchanged pixels + bright magenta `(236, 56, 152, 255)` on changed pixels),
+/// ensures tightly packed `w * h * 4` RGBA8 buffers ready for GPU upload, and handles decode failures gracefully via `.error`.
+pub fn build_image_preview(
+    path: str,
+    old_bytes: [u8],
+    new_bytes: [u8],
+) -> glintdiff.model.ImagePreviewData {
+    let has_old = false
+    let old_w: u32 = 0
+    let old_h: u32 = 0
+    let old_rgba: Vec<u8> = []
+    let has_new = false
+    let new_w: u32 = 0
+    let new_h: u32 = 0
+    let new_rgba: Vec<u8> = []
+    let err_msg = ""
+
+    if old_bytes.len() > 0 {
+        try {
+            let img = image.decode(old_bytes, image.Caps {})?
+            has_old = true
+            old_w = img.w
+            old_h = img.h
+            old_rgba = pack_rgba8(move img.pixels, old_w, old_h)
+        } catch {
+            e => {
+                err_msg = "Failed to decode old image: ${std.text.show(e)}"
+            }
+        }
+    }
+
+    if new_bytes.len() > 0 {
+        try {
+            let img = image.decode(new_bytes, image.Caps {})?
+            has_new = true
+            new_w = img.w
+            new_h = img.h
+            new_rgba = pack_rgba8(move img.pixels, new_w, new_h)
+        } catch {
+            e => {
+                let m = "Failed to decode new image: ${std.text.show(e)}"
+                if err_msg.is_empty() {
+                    err_msg = move m
+                } else {
+                    err_msg.push("; ")
+                    err_msg.push(m)
+                }
+            }
+        }
+    }
+
+    if !has_old && !has_new {
+        if err_msg.is_empty() {
+            err_msg = "No image data to preview"
+        }
+        return glintdiff.model.ImagePreviewData {
+            path: path.clone()
+            error: move err_msg
+        }
+    }
+
+    let diff_w: u32 = if old_w >= new_w { old_w } else { new_w }
+    let diff_h: u32 = if old_h >= new_h { old_h } else { new_h }
+    let total_pixels: u64 = diff_w.to_u64() * diff_h.to_u64()
+    let diff_pixels: u64 = 0
+    let diff_rgba: Vec<u8> = Vec.with_capacity(total_pixels * 4u64)
+
+    if has_old && has_new {
+        let ow64 = old_w.to_u64()
+        let nw64 = new_w.to_u64()
+        let old_len = old_rgba.len()
+        let new_len = new_rgba.len()
+        for y in 0u32..diff_h {
+            let y64 = y.to_u64()
+            for x in 0u32..diff_w {
+                let x64 = x.to_u64()
+                let in_old = x < old_w && y < old_h
+                let in_new = x < new_w && y < new_h
+                let or: u8 = 0
+                let og: u8 = 0
+                let ob: u8 = 0
+                let oa: u8 = 0
+                if in_old {
+                    let oi = (y64 * ow64 + x64) * 4u64
+                    if oi + 3u64 < old_len {
+                        or = old_rgba[oi]
+                        og = old_rgba[oi + 1u64]
+                        ob = old_rgba[oi + 2u64]
+                        oa = old_rgba[oi + 3u64]
+                    }
+                }
+                let nr: u8 = 0
+                let ng: u8 = 0
+                let nb: u8 = 0
+                let na: u8 = 0
+                if in_new {
+                    let ni = (y64 * nw64 + x64) * 4u64
+                    if ni + 3u64 < new_len {
+                        nr = new_rgba[ni]
+                        ng = new_rgba[ni + 1u64]
+                        nb = new_rgba[ni + 2u64]
+                        na = new_rgba[ni + 3u64]
+                    }
+                }
+                let same = in_old && in_new && or == nr && og == ng && ob == nb && oa == na
+                if same {
+                    // Crisp faded grayscale base matching Rust glintdiff-gui Difference mode
+                    let luma: u32 = (nr.to_u32() * 77u32 + ng.to_u32() * 150u32 + nb.to_u32() * 29u32) >> 8u32
+                    let faded: u8 = ((luma * 45u32) / 100u32 + 18u32).to_u8()
+                    let alpha: u8 = if na == 255u8 { 255u8 } else { ((na.to_u32() + 1u32) / 2u32).to_u8() }
+                    diff_rgba.push(faded)
+                    diff_rgba.push(faded)
+                    diff_rgba.push(faded)
+                    diff_rgba.push(alpha)
+                } else {
+                    diff_pixels += 1u64
+                    diff_rgba.push(236u8)
+                    diff_rgba.push(56u8)
+                    diff_rgba.push(152u8)
+                    diff_rgba.push(255u8)
+                }
+            }
+        }
+    } else {
+        diff_pixels = total_pixels
+        for _p in 0u64..total_pixels {
+            diff_rgba.push(236u8)
+            diff_rgba.push(56u8)
+            diff_rgba.push(152u8)
+            diff_rgba.push(255u8)
+        }
+    }
+
+    glintdiff.model.ImagePreviewData {
+        path: path.clone()
+        has_old
+        old_w
+        old_h
+        old_rgba: move old_rgba
+        has_new
+        new_w
+        new_h
+        new_rgba: move new_rgba
+        diff_w
+        diff_h
+        diff_rgba: move diff_rgba
+        diff_pixels
+        total_pixels
+        error: move err_msg
+    }
+}
+
+// =============================================================================
+// Inline Markdown Parser (bold, italic, code, strikethrough, links, escapes)
+// =============================================================================
+
+pub struct MdInlineRun {
+    pub text: str = ""
+    pub bold: bool = false
+    pub italic: bool = false
+    pub code: bool = false
+    pub strike: bool = false
+    pub link: bool = false
+    pub link_url: str = ""
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn push_inline_run(
+    mut out: Vec<MdInlineRun>,
+    text: str,
+    bold: bool,
+    italic: bool,
+    code: bool,
+    strike: bool,
+    link: bool,
+    link_url: str,
+) {
+    if text.len() == 0u64 {
+        return
+    }
+    let n = out.len()
+    if n > 0u64 && !code {
+        let prev = out[n - 1u64].clone()
+        if prev.bold == bold && prev.italic == italic && !prev.code && prev.strike == strike && prev.link == link && prev.link_url == link_url {
+            let merged = prev.text.clone()
+            merged.push(text)
+            out[n - 1u64] = MdInlineRun {
+                text: move merged
+                bold
+                italic
+                code
+                strike
+                link
+                link_url: prev.link_url
+            }
+            return
+        }
+    }
+    out.push(MdInlineRun {
+        text: text.clone()
+        bold
+        italic
+        code
+        strike
+        link
+        link_url: link_url.clone()
+    })
+}
+
+priv fn find_closing_ticks(s: str, start: u64, tick_count: u64) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if s.byte(i) == '`' {
+            let j = i
+            while j < n && s.byte(j) == '`' {
+                j += 1u64
+            }
+            if (j - i) == tick_count {
+                return .Some(i)
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn find_delim_close(s: str, start: u64, ch: u8, dlen: u64, word_bounded: bool) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    while i + dlen <= n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == '`' {
+            let tc: u64 = 0u64
+            while i + tc < n && s.byte(i + tc) == '`' {
+                tc += 1u64
+            }
+            if find_closing_ticks(s, i + tc, tc) is .Some(end_t) {
+                i = end_t + tc
+                continue
+            }
+        }
+        let ok = for k in 0u64..dlen {
+            if s.byte(i + k) != ch {
+                break false
+            }
+        } else { true }
+        if ok {
+            let prev_is_space = i == start || s.byte(i - 1u64) == ' ' || s.byte(i - 1u64) == '\t'
+            let after_ok = if word_bounded && (i + dlen < n) {
+                !is_ascii_alnum(s.byte(i + dlen))
+            } else {
+                true
+            }
+            // Avoid matching inside a longer run (e.g. '**' when closing '*')
+            let not_longer_after = (i + dlen >= n) || (s.byte(i + dlen) != ch)
+            let not_longer_before = (i == start) || (s.byte(i - 1u64) != ch)
+            if !prev_is_space && after_ok && not_longer_after && (dlen > 1u64 || not_longer_before) {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_inline_link(s: str, pos: u64) -> Option<(str, str, u64)> {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != '[' {
+        return .None
+    }
+    let depth: u64 = 1u64
+    let i = pos + 1u64
+    let close_br: i64 = -1i64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == '[' {
+            depth += 1u64
+        } else if b == ']' {
+            depth -= 1u64
+            if depth == 0u64 {
+                close_br = i.to_i64()
+                break
+            }
+        }
+        i += 1u64
+    }
+    if close_br < 0i64 {
+        return .None
+    }
+    let cb = close_br.to_u64()
+    if cb + 1u64 >= n || s.byte(cb + 1u64) != '(' {
+        return .None
+    }
+    let p_depth: u64 = 1u64
+    let j = cb + 2u64
+    while j < n {
+        let b = s.byte(j)
+        if b == '(' {
+            p_depth += 1u64
+        } else if b == ')' {
+            p_depth -= 1u64
+            if p_depth == 0u64 {
+                let lbl = safe_slice(s, pos + 1u64, cb)
+                let url = safe_slice(s, cb + 2u64, j).trim()
+                return .Some((lbl, url, j + 1u64))
+            }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv struct InlineFlags {
+    bold: bool = false
+    italic: bool = false
+    strike: bool = false
+    link: bool = false
+    link_url: str = ""
+}
+
+priv fn parse_bare_url(s: str, pos: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if pos + 7u64 >= n { return .None }
+    let tail = safe_slice(s, pos, n)
+    if !tail.starts_with("https://") && !tail.starts_with("http://") {
+        return .None
+    }
+    if pos > 0u64 && is_ascii_alnum(s.byte(pos - 1u64)) {
+        return .None
+    }
+    let j = pos
+    while j < n {
+        let b = s.byte(j)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '<' || b == '>' || b == '"' || b == '\'' {
+            break
+        }
+        j += 1u64
+    }
+    let end_u = j
+    while end_u > pos {
+        let lb = s.byte(end_u - 1u64)
+        if lb == '.' || lb == ',' || lb == ';' || lb == ':' || lb == '!' || lb == '?' {
+            end_u -= 1u64
+            continue
+        }
+        if lb == ')' || lb == ']' {
+            let open_ch: u8 = if lb == ')' { '(' } else { '[' }
+            let oc: u64 = 0u64
+            let cc: u64 = 0u64
+            for k in pos..end_u {
+                let kb = s.byte(k)
+                if kb == open_ch { oc += 1u64 } else if kb == lb { cc += 1u64 }
+            }
+            if cc > oc {
+                end_u -= 1u64
+                continue
+            }
+        }
+        break
+    }
+    if end_u <= pos + 8u64 {
+        return .None
+    }
+    let url = safe_slice(s, pos, end_u)
+    .Some((move url, end_u))
+}
+
+priv fn parse_inline_rec(s: str, fl: InlineFlags, mut out: Vec<MdInlineRun>, depth: u64) {
+    if depth > 6u64 {
+        push_inline_run(mut out, s, fl.bold, fl.italic, false, fl.strike, fl.link, fl.link_url)
+        return
+    }
+    let n = s.len()
+    let i: u64 = 0u64
+    let plain_buf = ""
+
+    while i < n {
+        let b = s.byte(i)
+
+        // Backslash escape
+        if b == '\\' && i + 1u64 < n {
+            let nb = s.byte(i + 1u64)
+            if nb == '*' || nb == '_' || nb == '`' || nb == '~' || nb == '[' || nb == ']' || nb == '(' || nb == ')' || nb == '\\' {
+                plain_buf.push(safe_slice(s, i + 1u64, i + 2u64))
+                i += 2u64
+                continue
+            }
+        }
+
+        // Inline code span: `...` or ``...``
+        if b == '`' {
+            let tc: u64 = 0u64
+            while i + tc < n && s.byte(i + tc) == '`' {
+                tc += 1u64
+            }
+            if find_closing_ticks(s, i + tc, tc) is .Some(end_t) {
+                if plain_buf.len() > 0u64 {
+                    push_inline_run(mut out, plain_buf, fl.bold, fl.italic, false, fl.strike, fl.link, fl.link_url)
+                    plain_buf = ""
+                }
+                let inner = safe_slice(s, i + tc, end_t)
+                if inner.len() >= 2u64 && inner.byte(0u64) == ' ' && inner.byte(inner.len() - 1u64) == ' ' {
+                    inner = safe_slice(inner, 1u64, inner.len() - 1u64)
+                }
+                push_inline_run(mut out, inner, fl.bold, fl.italic, true, fl.strike, fl.link, fl.link_url)
+                i = end_t + tc
+                continue
+            }
+        }
+
+        // Inline image: ![alt](src) — emit clean placeholder instead of leaking `!` + broken link
+        if b == '!' && i + 1u64 < n && s.byte(i + 1u64) == '[' {
+            if parse_inline_link(s, i + 1u64) is .Some((alt, _url, next_i)) {
+                if plain_buf.len() > 0u64 {
+                    push_inline_run(mut out, plain_buf, fl.bold, fl.italic, false, fl.strike, fl.link, fl.link_url)
+                    plain_buf = ""
+                }
+                if fl.link {
+                    let lbl = if alt != "" { alt } else { "[image]" }
+                    push_inline_run(mut out, lbl, fl.bold, fl.italic, false, fl.strike, true, fl.link_url)
+                } else {
+                    let lbl = if alt != "" { "[image: ${alt}]" } else { "[image]" }
+                    push_inline_run(mut out, lbl, fl.bold, true, false, fl.strike, false, "")
+                }
+                i = next_i
+                continue
+            }
+        }
+
+        // Inline link: [label](url)
+        if b == '[' && !fl.link {
+            if parse_inline_link(s, i) is .Some((lbl, url, next_i)) {
+                if plain_buf.len() > 0u64 {
+                    push_inline_run(mut out, plain_buf, fl.bold, fl.italic, false, fl.strike, fl.link, fl.link_url)
+                    plain_buf = ""
+                }
+                let link_fl = InlineFlags {
+                    bold: fl.bold
+                    italic: fl.italic
+                    strike: fl.strike
+                    link: true
+                    link_url: move url
+                }
+                parse_inline_rec(lbl, link_fl, mut out, depth + 1u64)
+                i = next_i
+                continue
+            }
+        }
+
+        // Strikethrough: ~~...~~
+        if b == '~' && i + 1u64 < n && s.byte(i + 1u64) == '~' && i + 2u64 < n && s.byte(i + 2u64) != ' ' {
+            if find_delim_close(s, i + 2u64, '~', 2u64, false) is .Some(end_d) {
+                if plain_buf.len() > 0u64 {
+                    push_inline_run(mut out, plain_buf, fl.bold, fl.italic, false, fl.strike, fl.link, fl.link_url)
+                    plain_buf = ""
+                }
+                let inner = safe_slice(s, i + 2u64, end_d)
+                let st_fl = InlineFlags {
+                    bold: fl.bold
+                    italic: fl.italic
+                    strike: true
+                    link: fl.link
+                    link_url: fl.link_url.clone()
+                }
+                parse_inline_rec(inner, st_fl, mut out, depth + 1u64)
+                i = end_d + 2u64
+                continue
+            }
+        }
+
+        // Bare URL autolink: https://... or http://...
+        if b == 'h' && !fl.link {
+            if parse_bare_url(s, i) is .Some((url, next_i)) {
+                if plain_buf.len() > 0u64 {
+                    push_inline_run(mut out, plain_buf, fl.bold, fl.italic, false, fl.strike, fl.link, fl.link_url)
+                    plain_buf = ""
+                }
+                push_inline_run(mut out, url, fl.bold, fl.italic, false, fl.strike, true, url)
+                i = next_i
+                continue
+            }
+        }
+
+        // Bold/Italic: ***, **, *, ___, __, _
+        if b == '*' || b == '_' {
+            let word_b = b == '_'
+            let prev_alnum = word_b && i > 0u64 && is_ascii_alnum(s.byte(i - 1u64))
+            if !prev_alnum {
+                let dlen: u64 = 0u64
+                while i + dlen < n && s.byte(i + dlen) == b {
+                    dlen += 1u64
+                }
+                if dlen >= 3u64 && i + 3u64 < n && s.byte(i + 3u64) != ' ' {
+                    if find_delim_close(s, i + 3u64, b, 3u64, word_b) is .Some(end_d) {
+                        if plain_buf.len() > 0u64 {
+                            push_inline_run(mut out, plain_buf, fl.bold, fl.italic, false, fl.strike, fl.link, fl.link_url)
+                            plain_buf = ""
+                        }
+                        let inner = safe_slice(s, i + 3u64, end_d)
+                        let bi_fl = InlineFlags {
+                            bold: true
+                            italic: true
+                            strike: fl.strike
+                            link: fl.link
+                            link_url: fl.link_url.clone()
+                        }
+                        parse_inline_rec(inner, bi_fl, mut out, depth + 1u64)
+                        i = end_d + 3u64
+                        continue
+                    }
+                }
+                if dlen >= 2u64 && i + 2u64 < n && s.byte(i + 2u64) != ' ' {
+                    if find_delim_close(s, i + 2u64, b, 2u64, word_b) is .Some(end_d) {
+                        if plain_buf.len() > 0u64 {
+                            push_inline_run(mut out, plain_buf, fl.bold, fl.italic, false, fl.strike, fl.link, fl.link_url)
+                            plain_buf = ""
+                        }
+                        let inner = safe_slice(s, i + 2u64, end_d)
+                        let b_fl = InlineFlags {
+                            bold: true
+                            italic: fl.italic
+                            strike: fl.strike
+                            link: fl.link
+                            link_url: fl.link_url.clone()
+                        }
+                        parse_inline_rec(inner, b_fl, mut out, depth + 1u64)
+                        i = end_d + 2u64
+                        continue
+                    }
+                }
+                if dlen == 1u64 && i + 1u64 < n && s.byte(i + 1u64) != ' ' && s.byte(i + 1u64) != '\t' {
+                    if find_delim_close(s, i + 1u64, b, 1u64, word_b) is .Some(end_d) {
+                        if plain_buf.len() > 0u64 {
+                            push_inline_run(mut out, plain_buf, fl.bold, fl.italic, false, fl.strike, fl.link, fl.link_url)
+                            plain_buf = ""
+                        }
+                        let inner = safe_slice(s, i + 1u64, end_d)
+                        let i_fl = InlineFlags {
+                            bold: fl.bold
+                            italic: true
+                            strike: fl.strike
+                            link: fl.link
+                            link_url: fl.link_url.clone()
+                        }
+                        parse_inline_rec(inner, i_fl, mut out, depth + 1u64)
+                        i = end_d + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Advance one UTF-8 scalar safely
+        let step: u64 = 1u64
+        if (b & 0xE0u8) == 0xC0u8 {
+            step = 2u64
+        } else if (b & 0xF0u8) == 0xE0u8 {
+            step = 3u64
+        } else if (b & 0xF8u8) == 0xF0u8 {
+            step = 4u64
+        }
+        let next_i = if i + step <= n { i + step } else { n }
+        plain_buf.push(safe_slice(s, i, next_i))
+        i = next_i
+    }
+
+    if plain_buf.len() > 0u64 {
+        push_inline_run(mut out, plain_buf, fl.bold, fl.italic, false, fl.strike, fl.link, fl.link_url)
+    }
+}
+
+/// Parses CommonMark/GFM inline Markdown spans (`**bold**`, `*italic*`, `` `code` ``,
+/// `~~strike~~`, `[label](url)`, and backslash escapes) while keeping `snake_case` plain.
+pub fn parse_inline_markdown(text: str) -> Vec<MdInlineRun> {
+    let out: Vec<MdInlineRun> = []
+    if text.len() == 0u64 {
+        return out
+    }
+    parse_inline_rec(text, InlineFlags {}, mut out, 0u64)
+    out
+}

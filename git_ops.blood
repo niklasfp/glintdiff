@@ -1,0 +1,2960 @@
+namespace glintdiff.git_ops
+
+// =============================================================================
+// Read-Only Git Execution & Time Helpers
+// =============================================================================
+
+/// Runs a strictly read-only `git` command in `repo_root`, returning raw UTF-8 stdout.
+pub fn run_git_ro(repo_root: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = repo_root.clone()
+    cmd.args = args.clone()
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("I/O error (${kind}) running git on $path")
+        std.sys.Nonzero { output } => {
+            let err_msg = output.stderr.trim()
+            let fallback = output.stdout.trim()
+            let detail = if err_msg != "" { err_msg } else if fallback != "" { fallback } else { "git command failed" }
+            return .Err(detail)
+        }
+    }
+    .Ok(out.stdout)
+}
+
+/// Runs a `git` command in `repo_root` and captures exact stdout bytes (no UTF-8 coercion).
+pub fn run_git_bytes(repo_root: str, args: Vec<str>) -> Result<Vec<u8>, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = repo_root.clone()
+    cmd.args = args.clone()
+    let limit: u64 = 16_777_216u64
+    let out = try {
+        std.sys.run_bytes(cmd, limit)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("I/O error (${kind}) running git on $path")
+    }
+    if out.spawn is .Some(err) {
+        return .Err("Failed to spawn git: ${err.kind}")
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        let err_txt = std.text.from_utf8_lossy(out.stderr.view_of()).trim()
+        let detail = if err_txt != "" { err_txt } else { "git command exited nonzero" }
+        return .Err(detail)
+    }
+    .Ok(out.stdout)
+}
+
+/// Current UTC wall time formatted as RFC 3339 (falls back to a stable epoch string under a zeroed test clock).
+pub fn now_iso_utc() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 {
+        return "2026-01-01T00:00:00Z"
+    }
+    std.time.format_rfc3339(ts)
+}
+
+priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 {
+        return 1_767_225_600i64
+    }
+    ts.ns / 1_000_000_000i64
+}
+
+/// Formats a Unix timestamp relative to `now_ts` (`just now`, `Nm ago`, `Nh ago`, `Nd ago`, `Nmo ago`, `Ny ago`).
+pub fn format_relative_age(ts: i64, now_ts: i64) -> str {
+    if ts <= 0i64 { return "" }
+    let diff = if now_ts > ts { now_ts - ts } else { 0i64 }
+    if diff < 60i64 { return "just now" }
+    if diff < 3_600i64 { return "${diff / 60i64}m ago" }
+    if diff < 86_400i64 { return "${diff / 3_600i64}h ago" }
+    if diff < 2_592_000i64 { return "${diff / 86_400i64}d ago" }
+    if diff < 31_536_000i64 { return "${diff / 2_592_000i64}mo ago" }
+    "${diff / 31_536_000i64}y ago"
+}
+
+// =============================================================================
+// Internal Path, String & Git Parsing Helpers
+// =============================================================================
+
+priv fn is_path_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    if p.is_empty() { return false }
+    if p.byte(0u64) == '/' || p.byte(0u64) == '\\' { return true }
+    p.len() >= 2u64 && p.byte(1u64) == ':'
+}
+
+priv fn base_name(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed == "" || trimmed == "/" || trimmed == "\\" { return trimmed }
+    let end = trimmed.len()
+    while end > 1u64 && is_path_sep(trimmed.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    let pos = end
+    while pos > 0u64 {
+        if is_path_sep(trimmed.byte(pos - 1u64)) {
+            let tail: view str = trimmed[pos..end]
+            return tail.to_owned()
+        }
+        pos -= 1u64
+    }
+    let whole: view str = trimmed[0u64..end]
+    whole.to_owned()
+}
+
+priv fn short_oid(oid: str) -> str {
+    if oid.len() <= 8u64 { return oid.clone() }
+    let end = oid.floor_char_boundary(8u64)
+    let sub: view str = oid[0u64..end]
+    sub.to_owned()
+}
+
+priv fn resolve_git_subpath(repo_root: str, raw: str) -> str {
+    let t = raw.trim().replace("\\", "/")
+    let root = repo_root.trim().replace("\\", "/")
+    if t == "" { return std.path.normalize(std.path.join(root, ".git")) }
+    if is_abs_path(t) { return std.path.normalize(t) }
+    std.path.normalize(std.path.join(root, t))
+}
+
+priv fn is_binary_bytes(bs: [u8]) -> bool {
+    let limit = if bs.len() < 8_000u64 { bs.len() } else { 8_000u64 }
+    for i in 0u64..limit {
+        if bs[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn split_unit_sep(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let n = line.len()
+    for i in 0u64..n {
+        if line.byte(i) == 31u8 {
+            let part: view str = line[start..i]
+            out.push(part.to_owned())
+            start = i + 1u64
+        }
+    }
+    let tail: view str = line[start..n]
+    out.push(tail.to_owned())
+    out
+}
+
+priv fn split_tabs(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let n = line.len()
+    for i in 0u64..n {
+        if line.byte(i) == '\t' {
+            let part: view str = line[start..i]
+            out.push(part.to_owned())
+            start = i + 1u64
+        }
+    }
+    let tail: view str = line[start..n]
+    out.push(tail.to_owned())
+    out
+}
+
+priv fn split_spaces_nonempty(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1u64
+        }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' {
+            i += 1u64
+        }
+        if i > start {
+            let tok: view str = s[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+priv fn split_refs_decoration(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    for p in parts {
+        let t = p.trim()
+        if t == "" { continue }
+        if t.starts_with("HEAD -> ") {
+            let rest: view str = t[8u64..t.len()]
+            out.push("HEAD")
+            let branch = rest.to_owned().trim()
+            if branch != "" { out.push(branch) }
+        } else if t.starts_with("tag: ") {
+            let rest: view str = t[5u64..t.len()]
+            let tag = rest.to_owned().trim()
+            if tag != "" { out.push("tag:$tag") }
+        } else {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn unquote_git_path(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == '"' && t.byte(t.len() - 1u64) == '"' {
+        let inner: view str = t[1u64..(t.len() - 1u64)]
+        return inner.to_owned().replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    t
+}
+
+priv fn read_worktree_bytes(repo_root: str, rel_path: str) -> Vec<u8> needs { std.sys.Fs } {
+    if rel_path == "" { return [] }
+    let full = std.path.join(repo_root, rel_path)
+    match try std.sys.Fs.read(full) {
+        .Ok(bs) => bs
+        .Err(_) => []
+    }
+}
+
+priv fn read_git_blob_bytes(repo_root: str, rev: str, rel_path: str) -> Vec<u8> needs { std.sys.Process } {
+    if rev == "" || rel_path == "" { return [] }
+    match run_git_bytes(repo_root, ["show", "$rev:$rel_path"]) {
+        .Ok(bs) => bs
+        .Err(_) => []
+    }
+}
+
+priv fn verify_git_rev(repo_root: str, rev: str) -> str needs { std.sys.Process } {
+    if rev == "" { return "" }
+    match run_git_ro(repo_root, ["rev-parse", "--verify", "--quiet", "$rev^{commit}"]) {
+        .Ok(out) => out.trim()
+        .Err(_) => ""
+    }
+}
+
+priv fn compute_merge_base(repo_root: str, a: str, b: str) -> str needs { std.sys.Process } {
+    if a == "" || b == "" { return "" }
+    match run_git_ro(repo_root, ["merge-base", a.clone(), b.clone()]) {
+        .Ok(out) => out.trim()
+        .Err(_) => verify_git_rev(repo_root, a)
+    }
+}
+
+priv fn resolve_base_ref(repo_root: str, base_override: str) -> str needs { std.sys.Process } {
+    if base_override != "" {
+        return base_override.clone()
+    }
+    let candidates: Vec<str> = ["main", "master", "origin/main", "origin/master", "HEAD~1"]
+    for cand in candidates {
+        if verify_git_rev(repo_root, cand) != "" {
+            return cand.clone()
+        }
+    }
+    "HEAD"
+}
+
+priv struct RawDelta {
+    path: str = ""
+    old_path: str = ""
+    kind: glintdiff.model.FileChangeKind = .Modified
+}
+
+priv fn parse_name_status_lines(raw: str) -> Vec<RawDelta> {
+    let out: Vec<RawDelta> = []
+    let lines = raw.lines()
+    for line in lines {
+        if line.trim() == "" { continue }
+        let cols = split_tabs(line)
+        if cols.len() < 2u64 { continue }
+        let code = cols[0u64].trim()
+        if code == "" { continue }
+        let c0 = code.byte(0u64)
+        if (c0 == 'R' || c0 == 'C') && cols.len() >= 3u64 {
+            let old_p = unquote_git_path(cols[1u64])
+            let new_p = unquote_git_path(cols[2u64])
+            out.push(RawDelta { path: new_p, old_path: old_p, kind: .Renamed })
+        } else {
+            let p = unquote_git_path(cols[1u64])
+            let kind: glintdiff.model.FileChangeKind = if c0 == 'A' {
+                .Added
+            } else if c0 == 'D' {
+                .Deleted
+            } else if c0 == 'T' {
+                .TypeChanged
+            } else {
+                .Modified
+            }
+            out.push(RawDelta { path: p, old_path: "", kind })
+        }
+    }
+    out
+}
+
+priv fn list_untracked_files(repo_root: str) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    match run_git_ro(repo_root, ["ls-files", "--others", "--exclude-standard"]) {
+        .Ok(raw) => {
+            for line in raw.lines() {
+                let p = unquote_git_path(line)
+                if p != "" { out.push(p) }
+            }
+        }
+        .Err(_) => {}
+    }
+    out
+}
+
+priv fn load_submodule_paths(repo_root: str) -> Set<str> needs { std.sys.Fs, std.sys.Process } {
+    let subs: Set<str> = Set.new()
+    let gm_path = std.path.join(repo_root, ".gitmodules")
+    if !(std.sys.Fs.exists(gm_path) ?? false) {
+        return subs
+    }
+    match run_git_ro(repo_root, ["ls-files", "--stage"]) {
+        .Ok(raw) => {
+            for line in raw.lines() {
+                if line.starts_with("160000 ") {
+                    let cols = split_tabs(line)
+                    if cols.len() >= 2u64 {
+                        let p = unquote_git_path(cols[1u64])
+                        if p != "" { let _ = subs.insert(p) }
+                    }
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    subs
+}
+
+@derive(Copy)
+priv struct NumstatEntry {
+    additions: u64 = 0
+    deletions: u64 = 0
+    is_binary: bool = false
+}
+
+pub struct RepoDiffCtx {
+    pub repo_root: str = ""
+    pub git_common_dir: str = ""
+    pub head_oid: str = ""
+    pub merge_base_oid: str = ""
+    pub base_ref: str = ""
+    pub session_id: i64 = 0
+}
+
+priv fn resolve_numstat_path(raw: str) -> str {
+    let p = unquote_git_path(raw)
+    let arrow_opt: Option<u64> = try { .Some(p.find(" => ")?) } catch { NotFound {} => .None }
+    let .Some(arrow) = arrow_opt else { return p }
+    let lbrace: i64 = -1i64
+    let i = arrow
+    while i > 0u64 {
+        i -= 1u64
+        if p.byte(i) == '{' {
+            lbrace = i.to_i64()
+            break
+        }
+    }
+    if lbrace >= 0i64 {
+        let lb = lbrace.to_u64()
+        let rbrace: i64 = -1i64
+        for j in (arrow + 4u64)..p.len() {
+            if p.byte(j) == '}' {
+                rbrace = j.to_i64()
+                break
+            }
+        }
+        if rbrace >= 0i64 {
+            let rb = rbrace.to_u64()
+            let pre_v: view str = p[0u64..lb]
+            let mid_v: view str = p[(arrow + 4u64)..rb]
+            let suf_v: view str = p[(rb + 1u64)..p.len()]
+            let joined = "${pre_v.to_owned()}${mid_v.to_owned()}${suf_v.to_owned()}"
+            let cleaned = joined.replace("//", "/")
+            if cleaned.starts_with("/") && !p.starts_with("/") {
+                let tail: view str = cleaned[1u64..cleaned.len()]
+                return tail.to_owned()
+            }
+            return cleaned
+        }
+    }
+    let rhs_v: view str = p[(arrow + 4u64)..p.len()]
+    unquote_git_path(rhs_v.to_owned())
+}
+
+priv fn parse_numstat_lines(raw: str) -> Map<str, NumstatEntry> {
+    let out: Map<str, NumstatEntry> = Map.new()
+    for line in raw.lines() {
+        if line.trim() == "" { continue }
+        let parts = split_tabs(line)
+        if parts.len() < 3u64 { continue }
+        let is_bin = parts[0u64].trim() == "-" || parts[1u64].trim() == "-"
+        let adds = if is_bin { 0u64 } else { std.num.parse_u64(parts[0u64].trim()) ?? 0u64 }
+        let dels = if is_bin { 0u64 } else { std.num.parse_u64(parts[1u64].trim()) ?? 0u64 }
+        let p = resolve_numstat_path(parts[2u64])
+        if p != "" {
+            out.insert(p, NumstatEntry { additions: adds, deletions: dels, is_binary: is_bin })
+        }
+    }
+    out
+}
+
+priv fn count_lines_fast(bs: [u8]) -> u64 {
+    let n = bs.len()
+    if n == 0u64 { return 0u64 }
+    let lines: u64 = 0u64
+    for i in 0u64..n {
+        if bs[i] == '\n' {
+            lines += 1u64
+        }
+    }
+    if bs[n - 1u64] != '\n' {
+        lines += 1u64
+    }
+    lines
+}
+
+priv fn resolve_pair_revs(
+    repo_root: str,
+    target: glintdiff.model.DiffTarget,
+    merge_base_oid: str,
+    base_ref: str,
+) -> (str, str, bool) needs { std.sys.Process } {
+    // Returns (old_rev, new_rev, read_new_from_worktree)
+    let fallback_base = if merge_base_oid != "" { merge_base_oid.clone() } else { base_ref.clone() }
+    match target {
+        .BranchAndWorkingTree => (fallback_base, "", true)
+        .CommittedOnly => (fallback_base, "HEAD", false)
+        .UncommittedOnly => ("HEAD", "", true)
+        .SinceLastReview => (fallback_base, "", true)
+        .SingleCommit { rev } => {
+            let parent = verify_git_rev(repo_root, "$rev^")
+            (parent, rev.clone(), false)
+        }
+        .Range { base, head, .. } => {
+            let mb = compute_merge_base(repo_root, base, head)
+            let old_r = if mb != "" { mb } else { base.clone() }
+            (old_r, head.clone(), false)
+        }
+    }
+}
+
+priv fn build_comment_counts(comments: [glintdiff.model.ReviewComment]) -> (Map<str, u64>, Map<str, u64>) {
+    let open_map: Map<str, u64> = Map.new()
+    let addr_map: Map<str, u64> = Map.new()
+    for c in comments {
+        if c.path == "" { continue }
+        if c.state is .Open {
+            let prev = open_map.lookup(c.path) ?? 0u64
+            open_map.insert(c.path.clone(), prev + 1u64)
+        } else if c.state is .Addressed {
+            let prev = addr_map.lookup(c.path) ?? 0u64
+            addr_map.insert(c.path.clone(), prev + 1u64)
+        }
+    }
+    (open_map, addr_map)
+}
+
+priv fn derive_effective_file_status(
+    base_status: glintdiff.model.DerivedStatus,
+    prog: glintdiff.model.FileHunkProgress,
+) -> glintdiff.model.DerivedStatus {
+    if prog.stale_hunks > 0u64 { return .Stale }
+    if prog.flagged_hunks > 0u64 { return .Flagged }
+    if prog.question_hunks > 0u64 { return .Question }
+    if prog.total_hunks > 0u64 && prog.reviewed_hunks == prog.total_hunks {
+        if base_status is .Stale { return .Stale }
+        return .Reviewed
+    }
+    base_status
+}
+
+priv fn collect_changed_deltas(
+    repo_root: str,
+    target: glintdiff.model.DiffTarget,
+    old_rev: str,
+    new_rev: str,
+    use_wt: bool,
+    saved_files: Map<str, glintdiff.model.FileReviewRecord>,
+) -> Vec<RawDelta> needs { std.sys.Process } {
+    let raw_out = match target {
+        .BranchAndWorkingTree | .SinceLastReview => {
+            if old_rev != "" {
+                match run_git_ro(repo_root, ["diff", "--name-status", "-M", old_rev.clone()]) {
+                    .Ok(s) => s
+                    .Err(_) => ""
+                }
+            } else {
+                ""
+            }
+        }
+        .CommittedOnly => {
+            if old_rev != "" {
+                match run_git_ro(repo_root, ["diff", "--name-status", "-M", old_rev.clone(), "HEAD"]) {
+                    .Ok(s) => s
+                    .Err(_) => ""
+                }
+            } else {
+                ""
+            }
+        }
+        .UncommittedOnly => {
+            match run_git_ro(repo_root, ["diff", "--name-status", "-M", "HEAD"]) {
+                .Ok(s) => s
+                .Err(_) => ""
+            }
+        }
+        .SingleCommit { rev } => {
+            match run_git_ro(repo_root, ["diff-tree", "--no-commit-id", "--name-status", "-r", "-M", "--root", rev.clone()]) {
+                .Ok(s) => s
+                .Err(_) => ""
+            }
+        }
+        .Range { .. } => {
+            if old_rev != "" && new_rev != "" {
+                match run_git_ro(repo_root, ["diff", "--name-status", "-M", old_rev.clone(), new_rev.clone()]) {
+                    .Ok(s) => s
+                    .Err(_) => ""
+                }
+            } else {
+                ""
+            }
+        }
+    }
+
+    let deltas = parse_name_status_lines(raw_out)
+    let seen: Set<str> = Set.new()
+    for d in deltas {
+        let _ = seen.insert(d.path.clone())
+    }
+
+    if use_wt {
+        let untracked = list_untracked_files(repo_root)
+        for u in untracked {
+            if !seen.contains(u) {
+                let _ = seen.insert(u.clone())
+                deltas.push(RawDelta { path: u.clone(), old_path: "", kind: .Untracked })
+            }
+        }
+    }
+
+    if target is .SinceLastReview {
+        let keys = saved_files.keys_view()
+        for i in 0u64..keys.len() {
+            let p = keys[i]
+            if !seen.contains(p) {
+                if saved_files.get_view(p) is .Some(rec) {
+                    if rec.has_snapshot {
+                        let _ = seen.insert(p.clone())
+                        deltas.push(RawDelta { path: p.clone(), old_path: "", kind: .Modified })
+                    }
+                }
+            }
+        }
+    }
+
+    deltas
+}
+
+priv fn collect_numstat_map(
+    repo_root: str,
+    target: glintdiff.model.DiffTarget,
+    old_rev: str,
+    new_rev: str,
+) -> Map<str, NumstatEntry> needs { std.sys.Process } {
+    let raw_out = match target {
+        .BranchAndWorkingTree | .SinceLastReview => {
+            if old_rev != "" {
+                match run_git_ro(repo_root, ["diff", "--numstat", "-M", old_rev.clone()]) {
+                    .Ok(s) => s
+                    .Err(_) => ""
+                }
+            } else {
+                ""
+            }
+        }
+        .CommittedOnly => {
+            if old_rev != "" {
+                match run_git_ro(repo_root, ["diff", "--numstat", "-M", old_rev.clone(), "HEAD"]) {
+                    .Ok(s) => s
+                    .Err(_) => ""
+                }
+            } else {
+                ""
+            }
+        }
+        .UncommittedOnly => {
+            match run_git_ro(repo_root, ["diff", "--numstat", "-M", "HEAD"]) {
+                .Ok(s) => s
+                .Err(_) => ""
+            }
+        }
+        .SingleCommit { rev } => {
+            match run_git_ro(repo_root, ["diff-tree", "--no-commit-id", "--numstat", "-r", "-M", "--root", rev.clone()]) {
+                .Ok(s) => s
+                .Err(_) => ""
+            }
+        }
+        .Range { .. } => {
+            if old_rev != "" && new_rev != "" {
+                match run_git_ro(repo_root, ["diff", "--numstat", "-M", old_rev.clone(), new_rev.clone()]) {
+                    .Ok(s) => s
+                    .Err(_) => ""
+                }
+            } else {
+                ""
+            }
+        }
+    }
+    parse_numstat_lines(raw_out)
+}
+
+/// Fast changed-file collector: runs ONE `--name-status` + ONE `--numstat` + fast disk scan for untracked files,
+/// and ONLY reads blobs / invokes `compute_file_diff` for files with saved SQLite review records.
+priv fn collect_fast_changed_files(
+    ctx: RepoDiffCtx,
+    target: glintdiff.model.DiffTarget,
+    all_comments: [glintdiff.model.ReviewComment],
+) -> Vec<glintdiff.model.FileChangeStat> needs { std.sys.Fs, std.sys.Process } {
+    let repo_root = ctx.repo_root
+    let git_common_dir = ctx.git_common_dir
+    let head_oid = ctx.head_oid
+    let merge_base_oid = ctx.merge_base_oid
+    let base_ref = ctx.base_ref
+    let session_id = ctx.session_id
+    let db_path = glintdiff.store.db_path_for(git_common_dir)
+    let saved_files = glintdiff.store.load_file_reviews(db_path, session_id)
+    let saved_all_hunks = glintdiff.store.load_all_hunk_reviews(db_path, session_id)
+    let (open_counts, addr_counts) = build_comment_counts(all_comments)
+
+    let attrs = glintdiff.classify.load_gitattributes(repo_root, git_common_dir)
+    let submodules = load_submodule_paths(repo_root)
+    let (old_rev, new_rev, use_wt) = resolve_pair_revs(repo_root, target, merge_base_oid, base_ref)
+    let eff_new_rev = if new_rev != "" { new_rev.clone() } else if !use_wt && head_oid != "" { head_oid.clone() } else { new_rev.clone() }
+
+    let deltas = collect_changed_deltas(repo_root, target, old_rev, eff_new_rev, use_wt, saved_files)
+    let numstats = collect_numstat_map(repo_root, target, old_rev, eff_new_rev)
+    let default_opts = glintdiff.model.DiffOptions {}
+
+    let changed_files: Vec<glintdiff.model.FileChangeStat> = []
+    for d in deltas {
+        let is_sub = submodules.contains(d.path) || (d.kind is .Submodule)
+        let eff_kind: glintdiff.model.FileChangeKind = if is_sub { .Submodule } else { d.kind }
+
+        let has_saved = false
+        let saved_status: glintdiff.model.ReviewStatus = .Unreviewed
+        let saved_hash = ""
+        let has_saved_snap = false
+        let saved_snap: Vec<u8> = []
+        if saved_files.get_view(d.path) is .Some(rec) {
+            has_saved = true
+            saved_status = rec.status
+            saved_hash = rec.net_diff_hash.clone()
+            has_saved_snap = rec.has_snapshot
+            if rec.has_snapshot {
+                saved_snap = rec.last_reviewed_snapshot.clone()
+            }
+        }
+        let file_was_reviewed = has_saved && (saved_status is .Reviewed)
+
+        let saved_hunks: Map<str, glintdiff.model.ReviewStatus> = match saved_all_hunks.lookup(d.path) {
+            .Some(m) => m
+            .None => Map.new()
+        }
+
+        let needs_exact_diff = has_saved || saved_hunks.len() > 0u64
+
+        let additions: u64 = 0u64
+        let deletions: u64 = 0u64
+        let is_binary = false
+        let is_large = false
+        let old_size: u64 = 0u64
+        let new_size: u64 = 0u64
+        let net_diff_hash = ""
+        let hunk_progress = glintdiff.model.FileHunkProgress {}
+        let eff_saved_hash = saved_hash.clone()
+
+        if needs_exact_diff {
+            let old_lookup_path = if d.old_path != "" { d.old_path.clone() } else { d.path.clone() }
+            let old_bytes: Vec<u8> = if (target is .SinceLastReview) && has_saved_snap {
+                saved_snap.clone()
+            } else if eff_kind is .Added || eff_kind is .Untracked {
+                []
+            } else {
+                read_git_blob_bytes(repo_root, old_rev, old_lookup_path)
+            }
+
+            let new_bytes: Vec<u8> = if eff_kind is .Deleted {
+                []
+            } else if use_wt {
+                read_worktree_bytes(repo_root, d.path)
+            } else {
+                read_git_blob_bytes(repo_root, eff_new_rev, d.path)
+            }
+
+            if (target is .SinceLastReview) && old_bytes == new_bytes {
+                continue
+            }
+
+            old_size = old_bytes.len()
+            new_size = new_bytes.len()
+            is_large = old_size > glintdiff.model.MAX_FILE_BYTES || new_size > glintdiff.model.MAX_FILE_BYTES
+            is_binary = !is_sub && (is_binary_bytes(old_bytes.view_of()) || is_binary_bytes(new_bytes.view_of()))
+
+            if !is_binary && !is_large && !is_sub {
+                let old_text = std.text.from_utf8_lossy(old_bytes.view_of())
+                let new_text = std.text.from_utf8_lossy(new_bytes.view_of())
+                let fd = glintdiff.diff_engine.compute_file_diff(
+                    glintdiff.diff_engine.FileDiffInput {
+                        path: d.path.clone(),
+                        old_path: d.old_path.clone(),
+                        old_text,
+                        new_text,
+                    },
+                    default_opts,
+                    saved_hunks,
+                    file_was_reviewed,
+                )
+                additions = fd.additions
+                deletions = fd.deletions
+                net_diff_hash = fd.net_diff_hash.clone()
+                if eff_saved_hash == "" && file_was_reviewed && has_saved_snap && saved_snap == new_bytes {
+                    eff_saved_hash = net_diff_hash.clone()
+                }
+                let hashes: Vec<str> = []
+                for h in fd.hunks {
+                    hashes.push(h.hunk_hash.clone())
+                }
+                if file_was_reviewed && eff_saved_hash == net_diff_hash && saved_hunks.len() == 0u64 {
+                    hunk_progress = glintdiff.model.FileHunkProgress {
+                        total_hunks: hashes.len(),
+                        reviewed_hunks: hashes.len(),
+                        stale_hunks: 0u64,
+                        flagged_hunks: 0u64,
+                        question_hunks: 0u64,
+                    }
+                } else {
+                    let (_, prog) = glintdiff.store.derive_hunk_statuses(file_was_reviewed, saved_hunks, hashes.view_of())
+                    hunk_progress = prog
+                }
+            } else {
+                net_diff_hash = glintdiff.diff_engine.hash_raw_pair(d.path, old_bytes.view_of(), new_bytes.view_of())
+                if eff_saved_hash == "" && file_was_reviewed && has_saved_snap && saved_snap == new_bytes {
+                    eff_saved_hash = net_diff_hash.clone()
+                }
+            }
+        } else if !is_sub {
+            if eff_kind is .Untracked {
+                let full = std.path.join(repo_root, d.path)
+                let disk_len: u64 = match try std.sys.Fs.lstat(full) {
+                    .Ok(st) => st.len
+                    .Err(_) => 0u64
+                }
+                if disk_len > glintdiff.model.MAX_FILE_BYTES {
+                    new_size = disk_len
+                    is_large = true
+                } else {
+                    let raw_bs = read_worktree_bytes(repo_root, d.path)
+                    new_size = raw_bs.len()
+                    if new_size > glintdiff.model.MAX_FILE_BYTES {
+                        is_large = true
+                    } else {
+                        is_binary = is_binary_bytes(raw_bs.view_of())
+                        if !is_binary {
+                            additions = count_lines_fast(raw_bs.view_of())
+                        }
+                    }
+                }
+            } else if numstats.lookup(d.path) is .Some(ns) {
+                additions = ns.additions
+                deletions = ns.deletions
+                is_binary = ns.is_binary
+            }
+        }
+
+        let base_status = glintdiff.store.derive_file_status(has_saved, saved_status, eff_saved_hash, net_diff_hash)
+        let eff_status = derive_effective_file_status(base_status, hunk_progress)
+        let base_bucket = glintdiff.classify.classify_path(
+            d.path,
+            glintdiff.classify.ClassifyFlags { is_binary, is_submodule: is_sub },
+            attrs,
+        )
+
+        let open_c = open_counts.lookup(d.path) ?? 0u64
+        let addr_c = addr_counts.lookup(d.path) ?? 0u64
+
+        changed_files.push(glintdiff.model.FileChangeStat {
+            path: d.path.clone(),
+            old_path: d.old_path.clone(),
+            kind: eff_kind,
+            additions,
+            deletions,
+            is_binary,
+            is_large,
+            old_size,
+            new_size,
+            net_diff_hash,
+            base_bucket,
+            status: eff_status,
+            hunk_progress,
+            open_comments: open_c,
+            addressed_comments: addr_c,
+            submodule_old_oid: "",
+            submodule_new_oid: "",
+        })
+    }
+
+    changed_files
+}
+
+priv fn load_commits_list(repo_root: str, now_ts: i64) -> Vec<glintdiff.model.CommitSummary> needs { std.sys.Process } {
+    let out: Vec<glintdiff.model.CommitSummary> = []
+    let max_n = "${glintdiff.model.MAX_BRANCH_COMMITS}"
+    let raw = match run_git_ro(repo_root, ["log", "-n", max_n, "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%at%x1f%P%x1f%D"]) {
+        .Ok(s) => s
+        .Err(_) => return out
+    }
+    for line in raw.lines() {
+        if line == "" { continue }
+        let cols = split_unit_sep(line)
+        if cols.len() < 6u64 { continue }
+        let oid = cols[0u64].trim()
+        if oid == "" { continue }
+        let ts = std.num.parse_i64(cols[5u64].trim()) ?? 0i64
+        let parents = if cols.len() > 6u64 { split_spaces_nonempty(cols[6u64]) } else { [] }
+        let refs = if cols.len() > 7u64 { split_refs_decoration(cols[7u64]) } else { [] }
+        out.push(glintdiff.model.CommitSummary {
+            oid: oid.clone(),
+            short_oid: if cols[1u64].trim() != "" { cols[1u64].trim() } else { short_oid(oid) },
+            subject: cols[2u64].clone(),
+            body: "",
+            author: cols[3u64].clone(),
+            author_email: cols[4u64].clone(),
+            timestamp: ts,
+            age_label: format_relative_age(ts, now_ts),
+            parents,
+            refs,
+            rename_path: "",
+        })
+    }
+    out
+}
+
+priv fn load_refs_list(repo_root: str, base_ref: str, now_ts: i64) -> Vec<glintdiff.model.RefEntry> needs { std.sys.Process } {
+    let out: Vec<glintdiff.model.RefEntry> = []
+    let count_arg = "--count=${glintdiff.model.MAX_REF_ROWS}"
+    let fmt = "--format=%(refname)%1f%(refname:short)%1f%(objectname)%1f%(objectname:short)%1f%(committerdate:unix)%1f%(HEAD)%1f%(subject)%1f%(taggername)"
+    let raw = match run_git_ro(repo_root, ["for-each-ref", "--sort=-committerdate", count_arg, fmt]) {
+        .Ok(s) => s
+        .Err(_) => return out
+    }
+    let stale_secs = glintdiff.model.STALE_BRANCH_DAYS * 86_400i64
+    let ab_checked: u64 = 0u64
+    for line in raw.lines() {
+        if line == "" { continue }
+        let cols = split_unit_sep(line)
+        if cols.len() < 7u64 { continue }
+        let full_name = cols[0u64].trim()
+        let short_name = cols[1u64].trim()
+        let section: glintdiff.model.RefSection = if full_name.starts_with("refs/heads/") {
+            .LocalBranch
+        } else if full_name.starts_with("refs/remotes/") {
+            if short_name.ends_with("/HEAD") { continue }
+            .RemoteBranch
+        } else if full_name.starts_with("refs/tags/") {
+            .Tag
+        } else {
+            continue
+        }
+        let oid = cols[2u64].trim()
+        let s_oid = if cols[3u64].trim() != "" { cols[3u64].trim() } else { short_oid(oid) }
+        let ts = std.num.parse_i64(cols[4u64].trim()) ?? 0i64
+        let is_head = cols[5u64].trim() == "*"
+        let subject = cols[6u64].clone()
+        let tagger = if cols.len() > 7u64 { cols[7u64].trim() } else { "" }
+        let is_stale = !(section is .Tag) && !is_head && ts > 0i64 && now_ts > ts && (now_ts - ts) > stale_secs
+
+        let ahead: i64 = -1i64
+        let behind: i64 = -1i64
+        if section is .LocalBranch && base_ref != "" && short_name != base_ref && ab_checked < 8u64 {
+            ab_checked += 1u64
+            if run_git_ro(repo_root, ["rev-list", "--left-right", "--count", "$base_ref...$short_name"]) is .Ok(ab_raw) {
+                let parts = split_spaces_nonempty(ab_raw.trim())
+                if parts.len() >= 2u64 {
+                    behind = std.num.parse_i64(parts[0u64]) ?? -1i64
+                    ahead = std.num.parse_i64(parts[1u64]) ?? -1i64
+                }
+            }
+        }
+
+        out.push(glintdiff.model.RefEntry {
+            full_name,
+            short_name,
+            section,
+            oid,
+            short_oid: s_oid,
+            subject,
+            timestamp: ts,
+            age_label: format_relative_age(ts, now_ts),
+            is_head,
+            is_stale,
+            ahead,
+            behind,
+            tagger,
+        })
+    }
+    out
+}
+
+priv fn load_worktrees_list(repo_root: str, db_path: str) -> Vec<glintdiff.model.WorktreeEntry> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<glintdiff.model.WorktreeEntry> = []
+    let raw = match run_git_ro(repo_root, ["worktree", "list", "--porcelain"]) {
+        .Ok(s) => s
+        .Err(_) => return out
+    }
+    let norm_root = std.path.normalize(repo_root)
+    let cur_path = ""
+    let cur_head = ""
+    let cur_branch = ""
+    let cur_locked = false
+    let cur_prunable = false
+    let idx: u64 = 0u64
+
+    let lines = raw.lines()
+    for i in 0u64..(lines.len() + 1u64) {
+        let line = if i < lines.len() { lines[i].trim() } else { "" }
+        if line == "" {
+            if cur_path != "" {
+                let norm_wt = std.path.normalize(cur_path)
+                let glance = match glintdiff.store.read_review_glance(db_path, cur_branch) {
+                    .Some(g) => g
+                    .None => glintdiff.model.ReviewGlance {}
+                }
+                out.push(glintdiff.model.WorktreeEntry {
+                    id: "wt-$idx",
+                    path: norm_wt.clone(),
+                    branch: if cur_branch != "" { cur_branch.clone() } else { short_oid(cur_head) },
+                    head_oid: cur_head.clone(),
+                    is_main: idx == 0u64,
+                    is_current: norm_wt == norm_root,
+                    is_locked: cur_locked,
+                    is_prunable: cur_prunable,
+                    glance,
+                })
+                idx += 1u64
+                cur_path = ""
+                cur_head = ""
+                cur_branch = ""
+                cur_locked = false
+                cur_prunable = false
+            }
+            continue
+        }
+        if line.starts_with("worktree ") {
+            let v: view str = line[9u64..line.len()]
+            cur_path = v.to_owned().trim()
+        } else if line.starts_with("HEAD ") {
+            let v: view str = line[5u64..line.len()]
+            cur_head = v.to_owned().trim()
+        } else if line.starts_with("branch ") {
+            let v: view str = line[7u64..line.len()]
+            let b = v.to_owned().trim()
+            if b.starts_with("refs/heads/") {
+                let short_b: view str = b[11u64..b.len()]
+                cur_branch = short_b.to_owned()
+            } else {
+                cur_branch = b
+            }
+        } else if line == "detached" {
+            cur_branch = "HEAD (detached)"
+        } else if line.starts_with("locked") {
+            cur_locked = true
+        } else if line.starts_with("prunable") {
+            cur_prunable = true
+        }
+    }
+    out
+}
+
+priv fn load_repo_files_list(
+    repo_root: str,
+    changed_files: [glintdiff.model.FileChangeStat],
+) -> Vec<glintdiff.model.RepoFileEntry> needs { std.sys.Process } {
+    let changed_idx: Map<str, u64> = Map.new()
+    for i in 0u64..changed_files.len() {
+        changed_idx.insert(changed_files[i].path.clone(), i)
+    }
+    let out: Vec<glintdiff.model.RepoFileEntry> = []
+    let raw = match run_git_ro(repo_root, ["ls-files", "--cached", "--others", "--exclude-standard"]) {
+        .Ok(s) => s
+        .Err(_) => return out
+    }
+    let seen: Set<str> = Set.new()
+    for line in raw.lines() {
+        if out.len() >= glintdiff.model.MAX_REPO_FILES { break }
+        let p = unquote_git_path(line)
+        if p == "" || seen.contains(p) { continue }
+        let _ = seen.insert(p.clone())
+        let is_changed = false
+        let change_kind: glintdiff.model.FileChangeKind = .Modified
+        let additions: u64 = 0u64
+        let deletions: u64 = 0u64
+        if changed_idx.lookup(p) is .Some(ci) {
+            is_changed = true
+            change_kind = changed_files[ci].kind
+            additions = changed_files[ci].additions
+            deletions = changed_files[ci].deletions
+        }
+        out.push(glintdiff.model.RepoFileEntry {
+            path: p.clone(),
+            language: glintdiff.diff_engine.language_display_name(p),
+            is_generated: glintdiff.classify.is_generated_or_lockfile(p),
+            is_changed,
+            change_kind,
+            additions,
+            deletions,
+        })
+    }
+    out
+}
+
+// =============================================================================
+// Public Repository, File Diff, Blame, and Commit Detail Loaders
+// =============================================================================
+
+/// Fast reload of changed files and comments for a new `DiffTarget` without reloading
+/// commits, refs, worktrees, repo_files, or recent_repos.
+pub fn reload_diff_target_msg(
+    ctx: RepoDiffCtx,
+    target: glintdiff.model.DiffTarget,
+) -> glintdiff.model.Msg needs { std.sys.Fs, std.sys.Process } {
+    if ctx.repo_root == "" {
+        return .OpFailed { message: "No repository open" }
+    }
+    let db_path = glintdiff.store.db_path_for(ctx.git_common_dir)
+    let comments = glintdiff.store.load_comments(db_path, ctx.session_id)
+    let changed_files = collect_fast_changed_files(ctx, target, comments.view_of())
+    .DiffTargetReloaded {
+        target: target.clone(),
+        changed_files,
+        comments,
+    }
+}
+
+/// Loads full repository context, review session, changed files, repo index, commits, refs, and worktrees.
+pub fn load_repo_msg(
+    path: str,
+    target: glintdiff.model.DiffTarget,
+    base_override: str,
+) -> glintdiff.model.Msg needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start_dir = if path.trim() == "" { "." } else { path.trim() }
+    let repo_root = match run_git_ro(start_dir, ["rev-parse", "--show-toplevel"]) {
+        .Ok(s) => std.path.normalize(s.trim().replace("\\", "/"))
+        .Err(msg) => return .OpFailed { message: "Not a Git repository ($start_dir): $msg" }
+    }
+    if repo_root == "" {
+        return .OpFailed { message: "Could not locate Git repository root for $start_dir" }
+    }
+
+    let raw_common = match run_git_ro(repo_root, ["rev-parse", "--git-common-dir"]) {
+        .Ok(s) => s.trim()
+        .Err(_) => ".git"
+    }
+    let git_common_dir = resolve_git_subpath(repo_root, raw_common)
+    let repo_name = base_name(repo_root)
+
+    let raw_branch = match run_git_ro(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"]) {
+        .Ok(s) => s.trim()
+        .Err(_) => "HEAD"
+    }
+    let head_oid = match run_git_ro(repo_root, ["rev-parse", "--verify", "--quiet", "HEAD"]) {
+        .Ok(s) => s.trim()
+        .Err(_) => ""
+    }
+    let branch_name = if raw_branch == "HEAD" && head_oid != "" {
+        "detached@${short_oid(head_oid)}"
+    } else {
+        raw_branch
+    }
+
+    let base_ref = resolve_base_ref(repo_root, base_override)
+    let merge_base_oid = compute_merge_base(repo_root, base_ref, "HEAD")
+
+    // Initialize SQLite review store in <git_common_dir>/glintdiff.db
+    let db_path = glintdiff.store.db_path_for(git_common_dir)
+    let _ = glintdiff.store.ensure_schema(db_path)
+    let now_iso = now_iso_utc()
+    let now_ts = now_unix_secs()
+    let session_id = glintdiff.store.get_or_create_session(
+        db_path,
+        glintdiff.store.SessionParams {
+            branch_name: branch_name.clone(),
+            base_ref: base_ref.clone(),
+            merge_base_oid: merge_base_oid.clone(),
+            head_oid: head_oid.clone(),
+            now_iso: now_iso.clone(),
+        },
+    )
+
+    let comments = glintdiff.store.load_comments(db_path, session_id)
+    let changed_files = collect_fast_changed_files(
+        RepoDiffCtx {
+            repo_root: repo_root.clone(),
+            git_common_dir: git_common_dir.clone(),
+            head_oid: head_oid.clone(),
+            merge_base_oid: merge_base_oid.clone(),
+            base_ref: base_ref.clone(),
+            session_id,
+        },
+        target,
+        comments.view_of(),
+    )
+
+    let repo_files = load_repo_files_list(repo_root, changed_files.view_of())
+    let commits = load_commits_list(repo_root, now_ts)
+    let refs = load_refs_list(repo_root, base_ref, now_ts)
+    let worktrees = load_worktrees_list(repo_root, db_path)
+
+    .RepoLoaded {
+        repo_root,
+        repo_name,
+        git_common_dir,
+        branch_name,
+        base_ref,
+        head_oid,
+        merge_base_oid,
+        session_id,
+        changed_files,
+        repo_files,
+        comments,
+        commits,
+        refs,
+        worktrees,
+    }
+}
+
+priv fn load_file_dossier(
+    repo_root: str,
+    path: str,
+    triage: glintdiff.model.TriageBucket,
+    line_count: u64,
+    byte_size: u64,
+    is_binary: bool,
+) -> glintdiff.model.FileDossier needs { std.sys.Process } {
+    let recent_commits: Vec<glintdiff.model.CommitSummary> = []
+    if run_git_ro(repo_root, ["log", "-n", "12", "--follow", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%at%x1f%cr", "--", path.clone()]) is .Ok(raw) {
+        for line in raw.lines() {
+            if line == "" { continue }
+            let cols = split_unit_sep(line)
+            if cols.len() < 7u64 { continue }
+            let oid = cols[0u64].trim()
+            if oid == "" { continue }
+            let ts = std.num.parse_i64(cols[5u64].trim()) ?? 0i64
+            recent_commits.push(glintdiff.model.CommitSummary {
+                oid: oid.clone(),
+                short_oid: if cols[1u64].trim() != "" { cols[1u64].trim() } else { short_oid(oid) },
+                subject: cols[2u64].clone(),
+                body: "",
+                author: cols[3u64].clone(),
+                author_email: cols[4u64].clone(),
+                timestamp: ts,
+                age_label: cols[6u64].trim(),
+                parents: [],
+                refs: [],
+                rename_path: "",
+            })
+        }
+    }
+
+    let counts: Map<str, u64> = Map.new()
+    if run_git_ro(repo_root, ["log", "-n", "100", "--format=%an", "--", path.clone()]) is .Ok(raw) {
+        for line in raw.lines() {
+            let name = line.trim()
+            if name == "" { continue }
+            let prev = counts.lookup(name) ?? 0u64
+            counts.insert(name, prev + 1u64)
+        }
+    }
+
+    let contributors: Vec<glintdiff.model.ContributorStat> = []
+    let keys = counts.keys_view()
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        let c = counts.lookup(name) ?? 0u64
+        contributors.push(glintdiff.model.ContributorStat { name: name.clone(), commits: c })
+    }
+    contributors.sort_by { a, b =>
+        if a.commits > b.commits { .Less } else if a.commits < b.commits { .Greater } else { std.text.cmp(a.name, b.name) }
+    }
+    if contributors.len() > 8u64 {
+        contributors.truncate(8u64)
+    }
+
+    glintdiff.model.FileDossier {
+        path: path.clone(),
+        language: glintdiff.diff_engine.language_display_name(path),
+        triage,
+        line_count,
+        byte_size,
+        is_binary,
+        recent_commits,
+        contributors,
+    }
+}
+
+/// Lazily loads file dossier (recent commits & top contributors via `git log`) for the `File Info` tab.
+pub fn load_file_dossier_msg(
+    repo_root: str,
+    path: str,
+) -> glintdiff.model.Msg needs { std.sys.Fs, std.sys.Process } {
+    if repo_root == "" || path == "" {
+        return .FileDossierLoaded { path: path.clone(), dossier: glintdiff.model.FileDossier {} }
+    }
+    let full = std.path.join(repo_root, path)
+    let disk_len: u64 = match try std.sys.Fs.lstat(full) {
+        .Ok(st) => st.len
+        .Err(_) => 0u64
+    }
+    let byte_size: u64 = disk_len
+    let is_binary = false
+    let line_count: u64 = 0u64
+    if disk_len <= glintdiff.model.MAX_FILE_BYTES {
+        let bs = read_worktree_bytes(repo_root, path)
+        byte_size = bs.len()
+        is_binary = is_binary_bytes(bs.view_of())
+        if !is_binary {
+            line_count = count_lines_fast(bs.view_of())
+        }
+    }
+    let triage = glintdiff.classify.classify_path(
+        path,
+        glintdiff.classify.ClassifyFlags { is_binary, is_submodule: false },
+        glintdiff.classify.GitAttributes {},
+    )
+    let dossier = load_file_dossier(repo_root, path, triage, line_count, byte_size, is_binary)
+    .FileDossierLoaded { path: path.clone(), dossier }
+}
+
+/// Loads diff, source lines, AST symbols, overview marks, and Markdown/Image previews for `path`.
+/// File dossier (`git log`) is left empty here and loaded lazily via `load_file_dossier_msg`.
+pub fn load_file_diff_msg(
+    s: glintdiff.model.AppState,
+    path: str,
+) -> glintdiff.model.Msg needs { std.sys.Fs, std.sys.Process } {
+    if !s.repo_open || path == "" {
+        return .OpFailed { message: "No file selected" }
+    }
+
+    let old_path = ""
+    let kind: glintdiff.model.FileChangeKind = .Modified
+    let found_stat = for st in s.changed_files {
+        if st.path == path {
+            old_path = st.old_path.clone()
+            kind = st.kind
+            break true
+        }
+    } else {
+        false
+    }
+
+    let db_path = glintdiff.store.db_path_for(s.git_common_dir)
+    let saved_hunks = glintdiff.store.load_hunk_reviews(db_path, s.session_id, path)
+    let saved_files = glintdiff.store.load_file_reviews(db_path, s.session_id)
+    let file_was_reviewed = match saved_files.get_view(path) {
+        .Some(rec) => rec.status is .Reviewed
+        .None => false
+    }
+
+    let old_lookup_path = if old_path != "" { old_path.clone() } else { path.clone() }
+    let old_bytes: Vec<u8> = []
+    let new_bytes: Vec<u8> = []
+
+    if s.browsing_ref != "" {
+        new_bytes = read_git_blob_bytes(s.repo_root, s.browsing_ref, path)
+        let base_rev = if s.merge_base_oid != "" { s.merge_base_oid.clone() } else { s.base_ref.clone() }
+        old_bytes = if found_stat {
+            read_git_blob_bytes(s.repo_root, base_rev, old_lookup_path)
+        } else {
+            new_bytes.clone()
+        }
+    } else {
+        let (old_rev, new_rev, use_wt) = resolve_pair_revs(s.repo_root, s.diff_target, s.merge_base_oid, s.base_ref)
+        if s.diff_target is .SinceLastReview {
+            if saved_files.get_view(path) is .Some(rec) {
+                if rec.has_snapshot {
+                    old_bytes = rec.last_reviewed_snapshot.clone()
+                } else if !(kind is .Added || kind is .Untracked) {
+                    old_bytes = read_git_blob_bytes(s.repo_root, old_rev, old_lookup_path)
+                }
+            } else if !(kind is .Added || kind is .Untracked) {
+                old_bytes = read_git_blob_bytes(s.repo_root, old_rev, old_lookup_path)
+            }
+        } else if !(kind is .Added || kind is .Untracked) {
+            old_bytes = read_git_blob_bytes(s.repo_root, old_rev, old_lookup_path)
+        }
+
+        if !(kind is .Deleted) {
+            if use_wt {
+                new_bytes = read_worktree_bytes(s.repo_root, path)
+            } else {
+                new_bytes = read_git_blob_bytes(s.repo_root, new_rev, path)
+            }
+        }
+
+        // Unchanged repo file opened in Repo View -> compare against itself so source view works cleanly
+        if !found_stat && old_bytes.len() == 0u64 && new_bytes.len() > 0u64 {
+            old_bytes = new_bytes.clone()
+        }
+    }
+
+    let old_size = old_bytes.len()
+    let new_size = new_bytes.len()
+    let is_submodule = kind is .Submodule
+    let is_large = old_size > glintdiff.model.MAX_FILE_BYTES || new_size > glintdiff.model.MAX_FILE_BYTES
+    let is_binary = !is_submodule && (is_binary_bytes(old_bytes.view_of()) || is_binary_bytes(new_bytes.view_of()))
+
+    let file_diff = if !is_binary && !is_large && !is_submodule {
+        let old_text = std.text.from_utf8_lossy(old_bytes.view_of())
+        let new_text = std.text.from_utf8_lossy(new_bytes.view_of())
+        glintdiff.diff_engine.compute_file_diff(
+            glintdiff.diff_engine.FileDiffInput {
+                path: path.clone(),
+                old_path: old_path.clone(),
+                old_text,
+                new_text,
+            },
+            s.diff_opts,
+            saved_hunks,
+            file_was_reviewed,
+        )
+    } else {
+        let net_hash = glintdiff.diff_engine.hash_raw_pair(path, old_bytes.view_of(), new_bytes.view_of())
+        glintdiff.model.FileDiff {
+            path: path.clone(),
+            old_path: old_path.clone(),
+            is_binary,
+            is_submodule,
+            truncated_large: is_large,
+            syntax_capped: true,
+            total_old_lines: 0u64,
+            total_new_lines: 0u64,
+            old_size,
+            new_size,
+            additions: 0u64,
+            deletions: 0u64,
+            net_diff_hash: net_hash,
+            hunks: [],
+            hidden_after: 0u64,
+            old_text: "",
+            new_text: "",
+        }
+    }
+
+    let file_comments: Vec<glintdiff.model.ReviewComment> = []
+    for c in s.comments {
+        if c.path == path {
+            file_comments.push(c.clone())
+        }
+    }
+
+    let source_lines: Vec<glintdiff.model.SourceLine> = if !file_diff.is_binary && !file_diff.is_submodule && !file_diff.truncated_large {
+        let src_text = if file_diff.new_text != "" { file_diff.new_text.clone() } else { file_diff.old_text.clone() }
+        glintdiff.diff_engine.build_source_lines(path, src_text, file_diff, file_comments.view_of())
+    } else {
+        []
+    }
+
+    let symbols: Vec<glintdiff.model.AstSymbol> = if !file_diff.is_binary && !file_diff.is_submodule && !file_diff.truncated_large {
+        if file_diff.hunks.len() > 0u64 {
+            glintdiff.ast.diff_symbols(path, file_diff.old_text, file_diff.new_text, file_diff)
+        } else {
+            let src_text = if file_diff.new_text != "" { file_diff.new_text.clone() } else { file_diff.old_text.clone() }
+            glintdiff.ast.extract_symbols(path, src_text)
+        }
+    } else {
+        []
+    }
+
+    let overview = if s.main_mode is .Source {
+        glintdiff.overview_rail.build_source_overview(source_lines.view_of(), s.find_matches.view_of())
+    } else {
+        glintdiff.overview_rail.build_diff_overview(file_diff, s.diff_layout, file_comments.view_of())
+    }
+
+    let dossier = glintdiff.model.FileDossier {}
+
+    let md_preview: Vec<glintdiff.model.MdPreviewBlock> = if glintdiff.preview.is_markdown_path(path) && !is_binary && !is_large {
+        let md_text = if file_diff.new_text != "" { file_diff.new_text.clone() } else { file_diff.old_text.clone() }
+        glintdiff.preview.parse_markdown_file_preview(md_text)
+    } else {
+        []
+    }
+
+    let md_images: Vec<glintdiff.model.MdDecodedImage> = []
+    if md_preview.len() > 0u64 {
+        let seen_srcs: Vec<str> = []
+        for bi in 0u64..md_preview.len() {
+            if md_images.len() >= 8u64 { break }
+            let blk = md_preview[bi]
+            if !(blk.kind is .Image) || blk.lang == "" { continue }
+            let src = blk.lang.clone()
+            let dup = for ss in seen_srcs {
+                if ss == src { break true }
+            } else { false }
+            if dup { continue }
+            seen_srcs.push(src.clone())
+            if glintdiff.preview.resolve_repo_relative_path(path, src) is .Some(rel_path) {
+                if glintdiff.preview.is_image_path(rel_path) {
+                    let full_path = std.path.join(s.repo_root, rel_path)
+                    let raw_bytes: Vec<u8> = try {
+                        std.sys.Fs.read(full_path)?
+                    } catch {
+                        std.sys.IoError { .. } => []
+                    }
+                    if raw_bytes.len() > 0u64 && raw_bytes.len() <= 12_000_000u64 {
+                        if glintdiff.preview.decode_markdown_image(src, raw_bytes.view_of()) is .Some(decoded) {
+                            md_images.push(move decoded)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let image_preview = if glintdiff.preview.is_image_path(path) {
+        glintdiff.preview.build_image_preview(path, old_bytes.view_of(), new_bytes.view_of())
+    } else {
+        glintdiff.model.ImagePreviewData {}
+    }
+
+    .FileDiffLoaded {
+        diff: file_diff,
+        source_lines,
+        symbols,
+        overview,
+        dossier,
+        md_preview,
+        md_images,
+        image_preview,
+    }
+}
+
+priv struct BlameMeta {
+    author: str = ""
+    timestamp: i64 = 0
+    summary: str = ""
+    filename: str = ""
+}
+
+priv fn blame_age_bucket(ts: i64, now_ts: i64, uncommitted: bool) -> glintdiff.model.BlameAge {
+    if uncommitted { return .Fresh }
+    if ts <= 0i64 { return .Older }
+    let diff = if now_ts > ts { now_ts - ts } else { 0i64 }
+    if diff <= 7i64 * 86_400i64 { return .Fresh }
+    if diff <= 30i64 * 86_400i64 { return .Recent }
+    if diff <= 90i64 * 86_400i64 { return .Month }
+    if diff <= 365i64 * 86_400i64 { return .Year }
+    .Older
+}
+
+/// Runs `git blame --porcelain` (with working-tree overlay when `rev == ""`), assigning 5 age buckets and run collapsing.
+/// Synthesizes uncommitted lines gracefully for untracked/new files instead of emitting an error toast.
+pub fn load_blame_msg(
+    s: glintdiff.model.AppState,
+    path: str,
+    rev: str,
+) -> glintdiff.model.Msg needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !s.repo_open || path == "" {
+        return .BlameLoaded { lines: [] }
+    }
+    let args: Vec<str> = ["blame", "--porcelain"]
+    if rev != "" {
+        args.push(rev.clone())
+    }
+    args.push("--")
+    args.push(path.clone())
+
+    let zero_oid = "0000000000000000000000000000000000000000"
+    let raw = match run_git_ro(s.repo_root, args) {
+        .Ok(out) => out
+        .Err(msg) => {
+            let expected_missing = msg.contains("no such path")
+                || msg.contains("exists on disk, but not in")
+                || msg.contains("bad revision 'HEAD'")
+                || msg.contains("ambiguous argument 'HEAD'")
+                || msg.contains("cannot stat path")
+            if expected_missing {
+                if rev == "" {
+                    let bs = read_worktree_bytes(s.repo_root, path)
+                    if bs.len() > 0u64 && !is_binary_bytes(bs.view_of()) {
+                        let text = std.text.from_utf8_lossy(bs.view_of())
+                        let syn_lines: Vec<glintdiff.model.BlameLine> = []
+                        let ln_no: u64 = 1u64
+                        for _ln in text.lines() {
+                            if syn_lines.len() >= glintdiff.model.MAX_BLAME_LINES { break }
+                            syn_lines.push(glintdiff.model.BlameLine {
+                                line_no: ln_no,
+                                commit_oid: zero_oid.clone(),
+                                short_oid: "untracked",
+                                author: "Not committed yet",
+                                timestamp: 0i64,
+                                age_label: "uncommitted",
+                                age_bucket: .Fresh,
+                                summary: "Untracked / new file",
+                                uncommitted: true,
+                                starts_run: ln_no == 1u64,
+                                orig_path: path.clone(),
+                            })
+                            ln_no += 1u64
+                        }
+                        return .BlameLoaded { lines: syn_lines }
+                    }
+                }
+                return .BlameLoaded { lines: [] }
+            }
+            return .OpFailed { message: "Blame failed for $path: $msg" }
+        }
+    }
+
+    let now_ts = now_unix_secs()
+    let meta_cache: Map<str, BlameMeta> = Map.new()
+    let out: Vec<glintdiff.model.BlameLine> = []
+
+    let cur_oid = ""
+    let cur_line_no: u64 = 0u64
+    let cur_meta = BlameMeta {}
+    let prev_oid = ""
+
+    for line in raw.lines() {
+        if out.len() >= glintdiff.model.MAX_BLAME_LINES { break }
+        if line.len() > 0u64 && line.byte(0u64) == '\t' {
+            if cur_oid != "" {
+                meta_cache.insert(cur_oid.clone(), cur_meta.clone())
+                let uncommitted = cur_oid == zero_oid
+                let s_oid = if uncommitted { "working" } else { short_oid(cur_oid) }
+                let age_lbl = if uncommitted { "uncommitted" } else { format_relative_age(cur_meta.timestamp, now_ts) }
+                let starts_run = prev_oid != cur_oid
+                prev_oid = cur_oid.clone()
+                out.push(glintdiff.model.BlameLine {
+                    line_no: cur_line_no,
+                    commit_oid: cur_oid.clone(),
+                    short_oid: s_oid,
+                    author: if uncommitted { "You (uncommitted)" } else { cur_meta.author.clone() },
+                    timestamp: cur_meta.timestamp,
+                    age_label: age_lbl,
+                    age_bucket: blame_age_bucket(cur_meta.timestamp, now_ts, uncommitted),
+                    summary: if uncommitted { "Working tree change" } else { cur_meta.summary.clone() },
+                    uncommitted,
+                    starts_run,
+                    orig_path: cur_meta.filename.clone(),
+                })
+                cur_oid = ""
+            }
+            continue
+        }
+        if cur_oid == "" {
+            let parts = split_spaces_nonempty(line)
+            if parts.len() >= 3u64 && parts[0u64].len() == 40u64 {
+                cur_oid = parts[0u64].clone()
+                cur_line_no = std.num.parse_u64(parts[2u64]) ?? (out.len() + 1u64)
+                cur_meta = match meta_cache.lookup(cur_oid) {
+                    .Some(m) => m
+                    .None => BlameMeta {}
+                }
+            }
+            continue
+        }
+        if line.starts_with("author ") {
+            let v: view str = line[7u64..line.len()]
+            cur_meta.author = v.to_owned()
+        } else if line.starts_with("author-time ") {
+            let v: view str = line[12u64..line.len()]
+            cur_meta.timestamp = std.num.parse_i64(v.to_owned().trim()) ?? 0i64
+        } else if line.starts_with("summary ") {
+            let v: view str = line[8u64..line.len()]
+            cur_meta.summary = v.to_owned()
+        } else if line.starts_with("filename ") {
+            let v: view str = line[9u64..line.len()]
+            cur_meta.filename = v.to_owned()
+        }
+    }
+
+    .BlameLoaded { lines: out }
+}
+
+priv fn is_trailer_key_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+}
+
+priv fn parse_commit_trailers(body: str) -> (str, Vec<glintdiff.model.CommitTrailer>) {
+    let lines = body.lines()
+    let end = lines.len()
+    while end > 0u64 && lines[end - 1u64].trim() == "" {
+        end -= 1u64
+    }
+    let trailers_rev: Vec<glintdiff.model.CommitTrailer> = []
+    let cut = end
+    while cut > 0u64 {
+        let ln = lines[cut - 1u64].trim()
+        if ln == "" { break }
+        let colon = try { ln.find(":")? } catch { NotFound {} => 0u64 }
+        if colon == 0u64 || colon + 1u64 >= ln.len() { break }
+        let valid_key = for k in 0u64..colon {
+            if !is_trailer_key_char(ln.byte(k)) { break false }
+        } else {
+            true
+        }
+        if !valid_key || ln.byte(colon + 1u64) != ' ' { break }
+        let key_v: view str = ln[0u64..colon]
+        let val_v: view str = ln[(colon + 2u64)..ln.len()]
+        trailers_rev.push(glintdiff.model.CommitTrailer {
+            key: key_v.to_owned(),
+            value: val_v.to_owned().trim(),
+        })
+        cut -= 1u64
+    }
+    trailers_rev.reverse()
+    let clean_lines: Vec<str> = []
+    for i in 0u64..cut {
+        clean_lines.push(lines[i].clone())
+    }
+    while clean_lines.len() > 0u64 && clean_lines[clean_lines.len() - 1u64].trim() == "" {
+        clean_lines.truncate(clean_lines.len() - 1u64)
+    }
+    (std.text.join(clean_lines, "\n"), trailers_rev)
+}
+
+/// Parses full commit metadata, message trailers, parents, refs, and changed files with `+`/`-` stats
+/// in a single `git show --raw --numstat` subprocess.
+pub fn load_commit_detail_msg(
+    repo_root: str,
+    oid: str,
+) -> glintdiff.model.Msg needs { std.sys.Process, std.sys.Clock } {
+    if repo_root == "" || oid == "" {
+        return .OpFailed { message: "No commit specified" }
+    }
+    let raw = match run_git_ro(
+        repo_root,
+        ["show", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%at%x1f%P%x1f%D%x1f%b%x1e", "-m", "--first-parent", "--raw", "--numstat", "-M", "--root", oid.clone()],
+    ) {
+        .Ok(s) => s
+        .Err(msg) => return .OpFailed { message: "Failed to load commit $oid: $msg" }
+    }
+    let sep_pos: u64 = raw.len()
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 0x1eu8 {
+            sep_pos = i
+            break
+        }
+    }
+    let hdr_v: view str = raw[0u64..sep_pos]
+    let hdr_part = hdr_v.to_owned()
+    let tail_part = if sep_pos + 1u64 < raw.len() {
+        let tv: view str = raw[(sep_pos + 1u64)..raw.len()]
+        tv.to_owned()
+    } else {
+        ""
+    }
+    let cols = split_unit_sep(hdr_part)
+    if cols.len() < 6u64 {
+        return .OpFailed { message: "Malformed commit output for $oid" }
+    }
+    let now_ts = now_unix_secs()
+    let full_oid = cols[0u64].trim()
+    let ts = std.num.parse_i64(cols[5u64].trim()) ?? 0i64
+    let parents = if cols.len() > 6u64 { split_spaces_nonempty(cols[6u64]) } else { [] }
+    let refs = if cols.len() > 7u64 { split_refs_decoration(cols[7u64]) } else { [] }
+    let raw_body = if cols.len() > 8u64 { cols[8u64].clone() } else { "" }
+    let (clean_body, trailers) = parse_commit_trailers(raw_body)
+
+    let summary = glintdiff.model.CommitSummary {
+        oid: full_oid.clone(),
+        short_oid: if cols[1u64].trim() != "" { cols[1u64].trim() } else { short_oid(full_oid) },
+        subject: cols[2u64].clone(),
+        body: clean_body,
+        author: cols[3u64].clone(),
+        author_email: cols[4u64].clone(),
+        timestamp: ts,
+        age_label: format_relative_age(ts, now_ts),
+        parents: parents.clone(),
+        refs,
+        rename_path: "",
+    }
+
+    // Parse combined `--raw` status rows and `--numstat` count rows from the single `git show` output.
+    let raw_entries: Vec<RawDelta> = []
+    let num_adds: Vec<u64> = []
+    let num_dels: Vec<u64> = []
+    let num_bins: Vec<bool> = []
+    let num_paths: Vec<str> = []
+    let kind_map: Map<str, (glintdiff.model.FileChangeKind, str)> = Map.new()
+
+    for line in tail_part.lines() {
+        let tr = line.trim()
+        if tr == "" { continue }
+        if tr.starts_with(":") {
+            let parts = split_tabs(tr)
+            if parts.len() >= 2u64 {
+                let meta_cols = split_spaces_nonempty(parts[0u64])
+                let code = if meta_cols.len() > 0u64 { meta_cols[meta_cols.len() - 1u64] } else { "M" }
+                let c0 = if code.len() > 0u64 { code.byte(0u64) } else { 'M' }
+                let kind: glintdiff.model.FileChangeKind = if c0 == 'A' {
+                    .Added
+                } else if c0 == 'D' {
+                    .Deleted
+                } else if c0 == 'R' {
+                    .Renamed
+                } else if c0 == 'C' {
+                    .Added
+                } else if c0 == 'T' {
+                    .TypeChanged
+                } else {
+                    .Modified
+                }
+                let (old_p, new_p) = if (c0 == 'R' || c0 == 'C') && parts.len() >= 3u64 {
+                    (unquote_git_path(parts[1u64]), unquote_git_path(parts[2u64]))
+                } else {
+                    ("", unquote_git_path(parts[1u64]))
+                }
+                kind_map.insert(new_p.clone(), (kind, old_p.clone()))
+                raw_entries.push(RawDelta { path: new_p, old_path: old_p, kind })
+            }
+        } else {
+            let parts = split_tabs(line)
+            if parts.len() < 3u64 { continue }
+            let is_bin = parts[0u64].trim() == "-" || parts[1u64].trim() == "-"
+            let adds = if is_bin { 0u64 } else { std.num.parse_u64(parts[0u64].trim()) ?? 0u64 }
+            let dels = if is_bin { 0u64 } else { std.num.parse_u64(parts[1u64].trim()) ?? 0u64 }
+            num_adds.push(adds)
+            num_dels.push(dels)
+            num_bins.push(is_bin)
+            num_paths.push(unquote_git_path(parts[2u64]))
+        }
+    }
+
+    let files: Vec<glintdiff.model.FileChangeStat> = []
+    if raw_entries.len() > 0u64 && raw_entries.len() == num_paths.len() {
+        for i in 0u64..raw_entries.len() {
+            files.push(glintdiff.model.FileChangeStat {
+                path: raw_entries[i].path.clone(),
+                old_path: raw_entries[i].old_path.clone(),
+                kind: raw_entries[i].kind,
+                additions: num_adds[i],
+                deletions: num_dels[i],
+                is_binary: num_bins[i],
+                is_large: false,
+                old_size: 0u64,
+                new_size: 0u64,
+                net_diff_hash: "",
+                base_bucket: .Source,
+                status: .Unreviewed,
+                hunk_progress: glintdiff.model.FileHunkProgress {},
+                open_comments: 0u64,
+                addressed_comments: 0u64,
+                submodule_old_oid: "",
+                submodule_new_oid: "",
+            })
+        }
+    } else if num_paths.len() > 0u64 {
+        for i in 0u64..num_paths.len() {
+            let p = num_paths[i].clone()
+            let kind: glintdiff.model.FileChangeKind = .Modified
+            let old_p = ""
+            if kind_map.lookup(p) is .Some(info) {
+                let (k, op) = info
+                kind = k
+                old_p = op
+            }
+            files.push(glintdiff.model.FileChangeStat {
+                path: p,
+                old_path: old_p,
+                kind,
+                additions: num_adds[i],
+                deletions: num_dels[i],
+                is_binary: num_bins[i],
+                is_large: false,
+                old_size: 0u64,
+                new_size: 0u64,
+                net_diff_hash: "",
+                base_bucket: .Source,
+                status: .Unreviewed,
+                hunk_progress: glintdiff.model.FileHunkProgress {},
+                open_comments: 0u64,
+                addressed_comments: 0u64,
+                submodule_old_oid: "",
+                submodule_new_oid: "",
+            })
+        }
+    } else {
+        for i in 0u64..raw_entries.len() {
+            files.push(glintdiff.model.FileChangeStat {
+                path: raw_entries[i].path.clone(),
+                old_path: raw_entries[i].old_path.clone(),
+                kind: raw_entries[i].kind,
+                additions: 0u64,
+                deletions: 0u64,
+                is_binary: false,
+                is_large: false,
+                old_size: 0u64,
+                new_size: 0u64,
+                net_diff_hash: "",
+                base_bucket: .Source,
+                status: .Unreviewed,
+                hunk_progress: glintdiff.model.FileHunkProgress {},
+                open_comments: 0u64,
+                addressed_comments: 0u64,
+                submodule_old_oid: "",
+                submodule_new_oid: "",
+            })
+        }
+    }
+
+    .CommitDetailLoaded {
+        detail: glintdiff.model.CommitDetail {
+            summary,
+            trailers,
+            files,
+            is_merge: parents.len() > 1u64,
+        },
+    }
+}
+
+// =============================================================================
+// Side-Effect Executor (`AppEffect` -> `Option<Msg>`)
+// =============================================================================
+
+priv fn refresh_changed_files_from_store(
+    s: glintdiff.model.AppState,
+    db_path: str,
+    comments: [glintdiff.model.ReviewComment],
+) -> Vec<glintdiff.model.FileChangeStat> needs { std.sys.Fs } {
+    let saved_files = glintdiff.store.load_file_reviews(db_path, s.session_id)
+    let saved_all_hunks = glintdiff.store.load_all_hunk_reviews(db_path, s.session_id)
+    let (open_counts, addr_counts) = build_comment_counts(comments)
+    let updated: Vec<glintdiff.model.FileChangeStat> = []
+
+    for st in s.changed_files {
+        let next = st.clone()
+        let has_saved = false
+        let saved_status: glintdiff.model.ReviewStatus = .Unreviewed
+        let saved_hash = ""
+        if saved_files.get_view(st.path) is .Some(rec) {
+            has_saved = true
+            saved_status = rec.status
+            saved_hash = rec.net_diff_hash.clone()
+        }
+        if next.net_diff_hash == "" {
+            if st.path == s.current_diff.path && s.current_diff.net_diff_hash != "" {
+                next.net_diff_hash = s.current_diff.net_diff_hash.clone()
+            } else if has_saved && saved_hash != "" {
+                next.net_diff_hash = saved_hash.clone()
+            }
+        }
+        let base_status = glintdiff.store.derive_file_status(has_saved, saved_status, saved_hash, next.net_diff_hash)
+        if st.path == s.current_diff.path && s.current_diff.hunks.len() > 0u64 {
+            let hashes: Vec<str> = []
+            for h in s.current_diff.hunks {
+                hashes.push(h.hunk_hash.clone())
+            }
+            let saved_hunks: Map<str, glintdiff.model.ReviewStatus> = match saved_all_hunks.lookup(st.path) {
+                .Some(m) => m
+                .None => Map.new()
+            }
+            let file_was_reviewed = has_saved && (saved_status is .Reviewed)
+            let (_, prog) = glintdiff.store.derive_hunk_statuses(file_was_reviewed, saved_hunks, hashes.view_of())
+            next.hunk_progress = prog
+            next.status = derive_effective_file_status(base_status, prog)
+        } else {
+            next.status = base_status
+        }
+        next.open_comments = open_counts.lookup(st.path) ?? 0u64
+        next.addressed_comments = addr_counts.lookup(st.path) ?? 0u64
+        updated.push(next)
+    }
+    updated
+}
+
+priv fn enrich_recent_repos(raw: Vec<(str, str)>) -> Vec<glintdiff.model.RecentRepo> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<glintdiff.model.RecentRepo> = []
+    for i in 0u64..raw.len() {
+        let p = raw[i].0.clone()
+        let opened_at = raw[i].1.clone()
+        let exists = std.sys.Fs.exists(p) ?? false
+        let branch = ""
+        let has_review = false
+        let glance = glintdiff.model.ReviewGlance {}
+        if exists {
+            if run_git_ro(p, ["rev-parse", "--abbrev-ref", "HEAD"]) is .Ok(b) {
+                branch = b.trim()
+            }
+            if run_git_ro(p, ["rev-parse", "--git-common-dir"]) is .Ok(raw_c) {
+                let common = resolve_git_subpath(p, raw_c.trim())
+                let db_p = glintdiff.store.db_path_for(common)
+                if branch != "" {
+                    if glintdiff.store.read_review_glance(db_p, branch) is .Some(g) {
+                        has_review = g.reviewed_files > 0u64 || g.flagged_files > 0u64 || g.open_comments > 0u64
+                        glance = g
+                    }
+                }
+            }
+        }
+        out.push(glintdiff.model.RecentRepo {
+            path: p.clone(),
+            name: base_name(p),
+            branch,
+            opened_at,
+            exists,
+            has_review,
+            glance,
+        })
+    }
+    out
+}
+
+priv fn run_clipboard_tool(prog: str, args: Vec<str>, text: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.args = args.clone()
+    let child = try {
+        std.sys.spawn_stdin(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("$prog failed to start (${kind})")
+    }
+    let bytes = std.bytes.of_str(text)
+    let write_res: Result<(), str> = try {
+        child.write_all(bytes.view_of())?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err("$prog write failed (${kind})")
+    }
+    child.close_stdin()
+    match try child.close() {
+        .Ok(_) => write_res
+        .Err(_) => write_res
+    }
+}
+
+/// Copies `text` to the system clipboard on macOS (`pbcopy`), Windows (`clip`), or Linux (`wl-copy` -> `xclip` -> `xsel`).
+priv fn copy_to_clipboard(text: str) -> Result<(), str> needs { std.sys.Process } {
+    match std.os.target() {
+        .MacOs => run_clipboard_tool("pbcopy", [], text)
+        .Windows => run_clipboard_tool("clip", [], text)
+        .Linux => {
+            if run_clipboard_tool("wl-copy", [], text) is .Ok(_) {
+                return .Ok(())
+            }
+            if run_clipboard_tool("xclip", ["-selection", "clipboard"], text) is .Ok(_) {
+                return .Ok(())
+            }
+            run_clipboard_tool("xsel", ["--clipboard", "--input"], text)
+        }
+        .Wasm => .Err("Clipboard not supported on this target")
+    }
+}
+
+/// Returns a cross-platform temporary directory path for the built-in demo fixture repo.
+pub fn demo_repo_dir() -> str needs { std.sys.Env } {
+    let base = match std.os.target() {
+        .Windows => {
+            let t1 = std.sys.Env.var("TEMP") ?? ""
+            if t1 != "" { t1 } else {
+                let t2 = std.sys.Env.var("TMP") ?? ""
+                if t2 != "" { t2 } else { "." }
+            }
+        }
+        _ => {
+            let td = std.sys.Env.var("TMPDIR") ?? ""
+            if td != "" { td } else { "/tmp" }
+        }
+    }
+    std.path.join(base, "glintdiff_blood_demo_repo")
+}
+
+priv fn parse_git_remotes_for_repo(repo_root: str) -> Vec<glintdiff.github_pr.GitHubRemote> needs { std.sys.Process } {
+    let out: Vec<glintdiff.github_pr.GitHubRemote> = []
+    let raw = match run_git_ro(repo_root, ["remote", "-v"]) {
+        .Ok(s) => s
+        .Err(_) => return out
+    }
+    let seen: Set<str> = Set.new()
+    for line in raw.lines() {
+        let toks = split_spaces_nonempty(line)
+        if toks.len() < 2u64 { continue }
+        let rname = toks[0u64].clone()
+        if seen.contains(rname) { continue }
+        if glintdiff.github_pr.parse_github_remote(toks[1u64]) is .Some(rem) {
+            let _ = seen.insert(rname.clone())
+            out.push(glintdiff.github_pr.GitHubRemote {
+                remote_name: rname,
+                host: rem.host,
+                owner: rem.owner,
+                repo: rem.repo,
+            })
+        }
+    }
+    out
+}
+
+priv fn resolve_pr_base_branch(
+    s: glintdiff.model.AppState,
+    remote_name: str,
+    pr_number: u64,
+) -> (str, str) {
+    if s.pull_request.present && s.pull_request.number == pr_number {
+        if s.pull_request.base_ref != "" || s.pull_request.base_sha != "" {
+            return (s.pull_request.base_sha.clone(), s.pull_request.base_ref.clone())
+        }
+    }
+    for row in s.review_queue.rows {
+        if row.number == pr_number && row.base_ref != "" {
+            return ("", row.base_ref.clone())
+        }
+    }
+    let raw_base = s.base_ref.trim()
+    let remote_prefix = "${remote_name}/"
+    let stripped = if raw_base.starts_with(remote_prefix) && raw_base.len() > remote_prefix.len() {
+        let v: view str = raw_base[remote_prefix.len()..raw_base.len()]
+        v.to_owned()
+    } else if raw_base.starts_with("origin/") && raw_base.len() > 7u64 {
+        let v: view str = raw_base[7u64..raw_base.len()]
+        v.to_owned()
+    } else {
+        raw_base
+    }
+    if stripped == "" || stripped == "HEAD" || stripped.starts_with("HEAD~") {
+        return ("", "main")
+    }
+    ("", stripped)
+}
+
+/// Dispatches an `AppEffect` emitted by `glintdiff.state.reduce` (including desktop dialogs) and returns any follow-up `Msg`.
+pub fn execute_effect(
+    s: glintdiff.model.AppState,
+    eff: glintdiff.model.AppEffect,
+) -> Option<glintdiff.model.Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+    match eff {
+        .SaveTextDialog { text, suggested_name } => {
+            let opts = ui.desktop.SaveFileOptions {
+                title: .Some("Save Review Export"),
+                prompt: .Some("Save"),
+                directory: if s.repo_root != "" { .Some(s.repo_root.clone()) } else { .None },
+                default_name: .Some(suggested_name.clone()),
+                allowed_extensions: [],
+            }
+            let picked = try {
+                ui.desktop.save_file(opts)?
+            } catch {
+                err => return .Some(.OpFailed { message: "Save dialog failed: ${err}" })
+            }
+            if picked is .Some(dest) {
+                let _ = try {
+                    std.sys.write_text(dest, text)?
+                } catch {
+                    std.sys.IoError { kind, path } => return .Some(.OpFailed { message: "Write failed (${kind}): $path" })
+                }
+            }
+            .None
+        }
+
+        .OpenRepoFolderDialog => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Open Git Repository"),
+                prompt: .Some("Open"),
+                directory: if s.repo_root != "" { .Some(s.repo_root.clone()) } else { .None },
+                can_choose_files: false,
+                can_choose_directories: true,
+                allows_multiple: false,
+                allowed_extensions: [],
+            }
+            let picked = try {
+                ui.desktop.open_files(opts)?
+            } catch {
+                err => return .Some(.OpFailed { message: "Folder picker failed: ${err}" })
+            }
+            if picked is .Some(paths) {
+                if paths.len() > 0u64 {
+                    return .Some(.OpenRepoPath { path: paths[0u64].clone() })
+                }
+            }
+            .None
+        }
+
+        .OpenUrl { url } => {
+            try {
+                ui.desktop.open_url(url)?
+            } catch {
+                err => return .Some(.OpFailed { message: "Could not open URL: ${err}" })
+            }
+            .None
+        }
+
+        _ => execute_bg_effect(s, eff)
+    }
+}
+
+/// Thread-safe background worker executor for pure shareable `std.sys` (`Fs`, `Process`, `Clock`) jobs.
+pub fn execute_worker_effect(
+    s: glintdiff.model.AppState,
+    eff: glintdiff.model.AppEffect,
+) -> Option<glintdiff.model.Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match eff {
+        .LoadFileDossier { path } => {
+            if !s.repo_open || path == "" { return .None }
+            .Some(load_file_dossier_msg(s.repo_root, path))
+        }
+        .LoadBlame { path, rev } => .Some(load_blame_msg(s, path, rev))
+        .LoadCommitDetail { oid } => .Some(load_commit_detail_msg(s.repo_root, oid))
+        .RunRepoSearch { query, is_regex, case_sensitive, is_refs, symbol } => {
+            if !s.repo_open { return .None }
+            if is_refs {
+                let (results, status) = glintdiff.search.find_textual_references(
+                    s.repo_root,
+                    s.selected_file_path,
+                    s.repo_files.view_of(),
+                    symbol,
+                )
+                return .Some(.SearchResultsLoaded { results, status })
+            }
+            let (results, status) = glintdiff.search.search_repository(
+                s.repo_root,
+                s.repo_files.view_of(),
+                query,
+                glintdiff.search.SearchOpts { is_regex, case_sensitive },
+            )
+            .Some(.SearchResultsLoaded { results, status })
+        }
+        .FindDefinitions { symbol, path, peek } => {
+            if !s.repo_open { return .None }
+            let changed_paths: Vec<str> = []
+            for st in s.changed_files {
+                changed_paths.push(st.path.clone())
+            }
+            let focus_text = if path == s.current_diff.path { s.current_diff.new_text.clone() } else { "" }
+            let matches = glintdiff.ast.find_definitions(
+                glintdiff.ast.DefQuery {
+                    symbol_name: symbol.clone(),
+                    focus_path: path.clone(),
+                    focus_text,
+                    repo_root: s.repo_root.clone(),
+                },
+                changed_paths.view_of(),
+                s.repo_files.view_of(),
+            )
+            .Some(.DefinitionsLoaded { matches, peek })
+        }
+        .SyncPullRequest { repo_root, branch_name, pr_number } => {
+            let root = if repo_root.trim() != "" { repo_root.clone() } else { s.repo_root.clone() }
+            if root.trim() == "" {
+                return .Some(.OpFailed { message: "Open a repository before syncing GitHub pull request." })
+            }
+            match glintdiff.github_pr.sync_pr_for_branch(root, branch_name, pr_number) {
+                .Ok(loaded_pr) => {
+                    let pr = loaded_pr
+                    pr.fetched_at = now_iso_utc()
+                    let subjects: Vec<str> = []
+                    for cm in s.commits {
+                        subjects.push(cm.subject.clone())
+                    }
+                    let eff_branch = if branch_name != "" { branch_name.clone() } else { s.branch_name.clone() }
+                    let issues = glintdiff.github_pr.extract_issues(
+                        eff_branch,
+                        pr,
+                        subjects.view_of(),
+                        pr.host,
+                        pr.repo_path,
+                    )
+                    .Some(.PullRequestLoaded { pr, issues })
+                }
+                .Err(err_msg) => .Some(.OpFailed { message: err_msg })
+            }
+        }
+        .ExecuteThreadAction { draft } => {
+            match glintdiff.github_pr.execute_thread_action_live(s.repo_root, s.pull_request, draft) {
+                .Ok(_) => .Some(.SyncPullRequest)
+                .Err(err_msg) => .Some(.OpFailed { message: err_msg })
+            }
+        }
+        .PublishPullRequestReview { draft } => {
+            match glintdiff.github_pr.publish_review_live(
+                s.repo_root,
+                s.pull_request,
+                draft,
+                s.comments.view_of(),
+                s.settings.custom_labels.view_of(),
+            ) {
+                .Ok(_) => .Some(.SyncPullRequest)
+                .Err(err_msg) => .Some(.OpFailed { message: err_msg })
+            }
+        }
+        .RefreshReviewQueue { .. } => {
+            let (login, host, rows, status_line, err) = glintdiff.review_queue.refresh_queue_live(
+                s.recent_repos.view_of(),
+                s.repo_root,
+            )
+            let snoozes = glintdiff.review_queue.expire_snoozes(
+                s.review_queue.snoozes.view_of(),
+                rows.view_of(),
+                now_unix_secs(),
+            )
+            .Some(.ReviewQueueLoaded {
+                account_login: login,
+                account_host: host,
+                rows,
+                snoozes,
+                status_line,
+                error: err,
+            })
+        }
+        .EnrichQueueRow { host, repo_path, number } => {
+            match glintdiff.review_queue.fetch_queue_row_details(host, repo_path, number) {
+                .Ok(row) => .Some(.QueueRowEnriched {
+                    repo_path: repo_path.clone(),
+                    number,
+                    enriched: .Some(row),
+                    error: "",
+                })
+                .Err(err) => .Some(.QueueRowEnriched {
+                    repo_path: repo_path.clone(),
+                    number,
+                    enriched: .None,
+                    error: err,
+                })
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Thread-safe background-compatible effect executor (uses only `std.sys` services, zero UI/desktop host calls).
+pub fn execute_bg_effect(
+    s: glintdiff.model.AppState,
+    eff: glintdiff.model.AppEffect,
+) -> Option<glintdiff.model.Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match eff {
+        .LoadRepo { path, target, base_override } => .Some(load_repo_msg(path, target, base_override))
+        .ReloadDiffTarget { target } => {
+            if !s.repo_open { return .None }
+            .Some(reload_diff_target_msg(
+                RepoDiffCtx {
+                    repo_root: s.repo_root.clone(),
+                    git_common_dir: s.git_common_dir.clone(),
+                    head_oid: s.head_oid.clone(),
+                    merge_base_oid: s.merge_base_oid.clone(),
+                    base_ref: s.base_ref.clone(),
+                    session_id: s.session_id,
+                },
+                target,
+            ))
+        }
+        .LoadFileDiff { path } => .Some(load_file_diff_msg(s, path))
+        .LoadFileDossier { path } => {
+            if !s.repo_open || path == "" { return .None }
+            .Some(load_file_dossier_msg(s.repo_root, path))
+        }
+        .LoadBlame { path, rev } => .Some(load_blame_msg(s, path, rev))
+        .LoadCommitDetail { oid } => .Some(load_commit_detail_msg(s.repo_root, oid))
+
+        .MarkFile { path, status } => {
+            if !s.repo_open { return .None }
+            let db_path = glintdiff.store.db_path_for(s.git_common_dir)
+            let net_hash = ""
+            let old_path = ""
+            let kind: glintdiff.model.FileChangeKind = .Modified
+            for st in s.changed_files {
+                if st.path == path {
+                    net_hash = st.net_diff_hash.clone()
+                    old_path = st.old_path.clone()
+                    kind = st.kind
+                    break
+                }
+            }
+            let hunk_hashes: Vec<str> = []
+            let snapshot_bytes: Vec<u8> = if path == s.current_diff.path {
+                for h in s.current_diff.hunks {
+                    hunk_hashes.push(h.hunk_hash.clone())
+                }
+                if net_hash == "" { net_hash = s.current_diff.net_diff_hash.clone() }
+                std.bytes.of_str(s.current_diff.new_text)
+            } else {
+                let new_bs = if kind is .Deleted { [] } else { read_worktree_bytes(s.repo_root, path) }
+                if net_hash == "" {
+                    let (old_rev, _, _) = resolve_pair_revs(s.repo_root, s.diff_target, s.merge_base_oid, s.base_ref)
+                    let old_lookup = if old_path != "" { old_path.clone() } else { path.clone() }
+                    let old_bs: Vec<u8> = if kind is .Added || kind is .Untracked {
+                        []
+                    } else {
+                        read_git_blob_bytes(s.repo_root, old_rev, old_lookup)
+                    }
+                    let is_bin = is_binary_bytes(old_bs.view_of()) || is_binary_bytes(new_bs.view_of())
+                    let is_lg = old_bs.len() > glintdiff.model.MAX_FILE_BYTES || new_bs.len() > glintdiff.model.MAX_FILE_BYTES
+                    if !is_bin && !is_lg && !(kind is .Submodule) {
+                        let (_, _, digest) = glintdiff.diff_engine.compute_diff_stats(
+                            path,
+                            std.text.from_utf8_lossy(old_bs.view_of()),
+                            std.text.from_utf8_lossy(new_bs.view_of()),
+                        )
+                        net_hash = digest
+                    } else {
+                        net_hash = glintdiff.diff_engine.hash_raw_pair(path, old_bs.view_of(), new_bs.view_of())
+                    }
+                }
+                new_bs
+            }
+            let store_snap = status is .Reviewed
+            let _ = glintdiff.store.save_file_review(
+                db_path,
+                s.session_id,
+                path,
+                status,
+                net_hash,
+                snapshot_bytes.view_of(),
+                store_snap,
+                hunk_hashes.view_of(),
+                now_iso_utc(),
+            )
+            let comments = glintdiff.store.load_comments(db_path, s.session_id)
+            let updated_files = refresh_changed_files_from_store(s, db_path, comments.view_of())
+            .Some(.CommentsUpdated { comments, changed_files: updated_files })
+        }
+
+        .MarkHunk { path, hunk_hash, status } => {
+            if !s.repo_open { return .None }
+            let db_path = glintdiff.store.db_path_for(s.git_common_dir)
+            let all_hashes: Vec<str> = []
+            let net_hash = s.current_diff.net_diff_hash.clone()
+            for h in s.current_diff.hunks {
+                all_hashes.push(h.hunk_hash.clone())
+            }
+            let snapshot_bytes = std.bytes.of_str(s.current_diff.new_text)
+            let _ = glintdiff.store.save_hunk_review(
+                db_path,
+                s.session_id,
+                path,
+                hunk_hash,
+                status,
+                all_hashes.view_of(),
+                net_hash,
+                snapshot_bytes.view_of(),
+                now_iso_utc(),
+            )
+            let comments = glintdiff.store.load_comments(db_path, s.session_id)
+            let updated_files = refresh_changed_files_from_store(s, db_path, comments.view_of())
+            .Some(.CommentsUpdated { comments, changed_files: updated_files })
+        }
+
+        .SaveComment { draft } => {
+            if !s.repo_open { return .None }
+            let db_path = glintdiff.store.db_path_for(s.git_common_dir)
+            let _ = glintdiff.store.save_comment(db_path, s.session_id, draft, now_iso_utc())
+            let comments = glintdiff.store.load_comments(db_path, s.session_id)
+            let updated_files = refresh_changed_files_from_store(s, db_path, comments.view_of())
+            .Some(.CommentsUpdated { comments, changed_files: updated_files })
+        }
+
+        .SetCommentState { comment_id, state } => {
+            if !s.repo_open { return .None }
+            let db_path = glintdiff.store.db_path_for(s.git_common_dir)
+            let _ = glintdiff.store.set_comment_state(db_path, comment_id, state, now_iso_utc())
+            let comments = glintdiff.store.load_comments(db_path, s.session_id)
+            let updated_files = refresh_changed_files_from_store(s, db_path, comments.view_of())
+            .Some(.CommentsUpdated { comments, changed_files: updated_files })
+        }
+
+        .DeleteComment { comment_id } => {
+            if !s.repo_open { return .None }
+            let db_path = glintdiff.store.db_path_for(s.git_common_dir)
+            let _ = glintdiff.store.delete_comment(db_path, comment_id)
+            let comments = glintdiff.store.load_comments(db_path, s.session_id)
+            let updated_files = refresh_changed_files_from_store(s, db_path, comments.view_of())
+            .Some(.CommentsUpdated { comments, changed_files: updated_files })
+        }
+
+        .SetCommentFold { comment_id, collapsed } => {
+            if !s.repo_open { return .None }
+            let db_path = glintdiff.store.db_path_for(s.git_common_dir)
+            let _ = glintdiff.store.set_comment_fold(db_path, comment_id, collapsed)
+            .None
+        }
+
+        .RunRepoSearch { query, is_regex, case_sensitive, is_refs, symbol } => {
+            if !s.repo_open { return .None }
+            if is_refs {
+                let (results, status) = glintdiff.search.find_textual_references(
+                    s.repo_root,
+                    s.selected_file_path,
+                    s.repo_files.view_of(),
+                    symbol,
+                )
+                return .Some(.SearchResultsLoaded { results, status })
+            }
+            let (results, status) = glintdiff.search.search_repository(
+                s.repo_root,
+                s.repo_files.view_of(),
+                query,
+                glintdiff.search.SearchOpts { is_regex, case_sensitive },
+            )
+            .Some(.SearchResultsLoaded { results, status })
+        }
+
+        .FindDefinitions { symbol, path, peek } => {
+            if !s.repo_open { return .None }
+            let changed_paths: Vec<str> = []
+            for st in s.changed_files {
+                changed_paths.push(st.path.clone())
+            }
+            let focus_text = if path == s.current_diff.path { s.current_diff.new_text.clone() } else { "" }
+            let matches = glintdiff.ast.find_definitions(
+                glintdiff.ast.DefQuery {
+                    symbol_name: symbol.clone(),
+                    focus_path: path.clone(),
+                    focus_text,
+                    repo_root: s.repo_root.clone(),
+                },
+                changed_paths.view_of(),
+                s.repo_files.view_of(),
+            )
+            .Some(.DefinitionsLoaded { matches, peek })
+        }
+
+        .RenderExport { format, include_resolved } => {
+            let text = glintdiff.export.render_export(
+                glintdiff.export.ExportContext {
+                    branch_name: s.branch_name.clone(),
+                    base_ref: s.base_ref.clone(),
+                    head_oid: s.head_oid.clone(),
+                    merge_base_oid: s.merge_base_oid.clone(),
+                },
+                s.changed_files.view_of(),
+                s.comments.view_of(),
+                format,
+                include_resolved,
+                s.settings.custom_labels.view_of(),
+            )
+            .Some(.ExportRendered { text })
+        }
+
+        .CopyText { text, label } => {
+            match copy_to_clipboard(text) {
+                .Ok(()) => .None
+                .Err(msg) => .Some(.OpFailed { message: "Could not copy $label: $msg" })
+            }
+        }
+
+        .SaveTextDialog { .. } => .None
+        .OpenRepoFolderDialog => .None
+
+        .OpenInEditor { path, line } => {
+            let full_path = if s.repo_root != "" { std.path.join(s.repo_root, path) } else { path.clone() }
+            let line_str = "${if line == 0u64 { 1u64 } else { line }}"
+            let tpl = s.settings.editor_command.trim()
+            let expanded = if tpl != "" {
+                tpl.replace("{path}", full_path).replace("{line}", line_str)
+            } else {
+                "open $full_path"
+            }
+            let tokens = split_spaces_nonempty(expanded)
+            if tokens.len() == 0u64 { return .None }
+            let cmd = std.sys.command(tokens[0u64])
+            cmd.cwd = s.repo_root.clone()
+            let args: Vec<str> = []
+            for i in 1u64..tokens.len() {
+                args.push(tokens[i].clone())
+            }
+            cmd.args = args.clone()
+            try {
+                let _ = std.sys.Process.run(cmd)?
+            } catch {
+                std.sys.IoError { .. } => return .Some(.OpFailed { message: "Could not launch editor: ${tokens[0u64]}" })
+                std.sys.Nonzero { .. } => return .Some(.OpFailed { message: "Editor exited nonzero: ${tokens[0u64]}" })
+            }
+            .None
+        }
+
+        .LoadRecentRepos => {
+            let raw = glintdiff.recent.load_recent_paths()
+            .Some(.RecentReposLoaded { repos: enrich_recent_repos(raw) })
+        }
+
+        .SaveRecentRepo { path } => {
+            let raw = glintdiff.recent.record_recent_repo(path, now_iso_utc())
+            .Some(.RecentReposLoaded { repos: enrich_recent_repos(raw) })
+        }
+
+        .RemoveRecentRepo { path } => {
+            let raw = glintdiff.recent.remove_recent_repo(path)
+            .Some(.RecentReposLoaded { repos: enrich_recent_repos(raw) })
+        }
+
+        .ClearRecentRepos => {
+            glintdiff.recent.clear_recent_repos()
+            .Some(.RecentReposLoaded { repos: [] })
+        }
+
+        .OpenPullRequestRef { raw_ref } => {
+            if s.repo_root.trim() == "" {
+                return .Some(.OpFailed { message: "Open a local Git repository before opening a pull request." })
+            }
+            let .Some(pr_ref) = glintdiff.github_pr.parse_pr_ref(raw_ref) else {
+                return .Some(.OpFailed { message: "Invalid pull request reference: '$raw_ref'" })
+            }
+            let remotes = parse_git_remotes_for_repo(s.repo_root)
+            let .Some(matched) = glintdiff.github_pr.match_remote(pr_ref, remotes.view_of()) else {
+                return .Some(.OpFailed { message: "No GitHub remote in this repository matches '$raw_ref'." })
+            }
+            let (base_sha, base_branch) = resolve_pr_base_branch(s, matched.remote_name, pr_ref.number)
+            match glintdiff.github_pr.fetch_pr_refs_no_checkout(
+                s.repo_root,
+                matched.remote_name,
+                pr_ref.number,
+                base_sha,
+                base_branch,
+            ) {
+                .Ok(_) => {
+                    let target = glintdiff.github_pr.pr_range_target(matched.remote_name, pr_ref.number)
+                    .Some(load_repo_msg(s.repo_root, target, base_branch))
+                }
+                .Err(err_msg) => .Some(.OpFailed {
+                    message: "Failed to fetch PR #${pr_ref.number} from ${matched.remote_name}: $err_msg",
+                })
+            }
+        }
+
+        .SyncPullRequest { repo_root, branch_name, pr_number } => {
+            let root = if repo_root.trim() != "" { repo_root.clone() } else { s.repo_root.clone() }
+            if root.trim() == "" {
+                return .Some(.OpFailed { message: "Open a repository before syncing GitHub pull request." })
+            }
+            match glintdiff.github_pr.sync_pr_for_branch(root, branch_name, pr_number) {
+                .Ok(loaded_pr) => {
+                    let pr = loaded_pr
+                    pr.fetched_at = now_iso_utc()
+                    let subjects: Vec<str> = []
+                    for cm in s.commits {
+                        subjects.push(cm.subject.clone())
+                    }
+                    let eff_branch = if branch_name != "" { branch_name.clone() } else { s.branch_name.clone() }
+                    let issues = glintdiff.github_pr.extract_issues(
+                        eff_branch,
+                        pr,
+                        subjects.view_of(),
+                        pr.host,
+                        pr.repo_path,
+                    )
+                    .Some(.PullRequestLoaded { pr, issues })
+                }
+                .Err(err_msg) => .Some(.OpFailed { message: err_msg })
+            }
+        }
+
+        .ExecuteThreadAction { draft } => {
+            match glintdiff.github_pr.execute_thread_action_live(s.repo_root, s.pull_request, draft) {
+                .Ok(_) => .Some(.SyncPullRequest)
+                .Err(err_msg) => .Some(.OpFailed { message: err_msg })
+            }
+        }
+
+        .PublishPullRequestReview { draft } => {
+            match glintdiff.github_pr.publish_review_live(
+                s.repo_root,
+                s.pull_request,
+                draft,
+                s.comments.view_of(),
+                s.settings.custom_labels.view_of(),
+            ) {
+                .Ok(_) => .Some(.SyncPullRequest)
+                .Err(err_msg) => .Some(.OpFailed { message: err_msg })
+            }
+        }
+
+        .RefreshReviewQueue { .. } => {
+            let (login, host, rows, status_line, err) = glintdiff.review_queue.refresh_queue_live(
+                s.recent_repos.view_of(),
+                s.repo_root,
+            )
+            let loaded_snoozes = glintdiff.review_queue.load_snoozes()
+            let snoozes = glintdiff.review_queue.expire_snoozes(
+                loaded_snoozes.view_of(),
+                rows.view_of(),
+                now_unix_secs(),
+            )
+            .Some(.ReviewQueueLoaded {
+                account_login: login,
+                account_host: host,
+                rows,
+                snoozes,
+                status_line,
+                error: err,
+            })
+        }
+
+        .EnrichQueueRow { host, repo_path, number } => {
+            match glintdiff.review_queue.fetch_queue_row_details(host, repo_path, number) {
+                .Ok(row) => .Some(.QueueRowEnriched {
+                    repo_path: repo_path.clone(),
+                    number,
+                    enriched: .Some(row),
+                    error: "",
+                })
+                .Err(err) => .Some(.QueueRowEnriched {
+                    repo_path: repo_path.clone(),
+                    number,
+                    enriched: .None,
+                    error: err,
+                })
+            }
+        }
+
+        .SaveQueueSnoozes { snoozes } => {
+            let now_ts = now_unix_secs()
+            let to_save: Vec<glintdiff.model.SnoozeEntry> = Vec.with_capacity(snoozes.len())
+            for e in snoozes {
+                let entry = e.clone()
+                if !entry.until_changed && entry.until_epoch > 0i64 && entry.until_epoch <= 86_400i64 {
+                    entry.until_epoch = now_ts + entry.until_epoch
+                }
+                to_save.push(move entry)
+            }
+            glintdiff.review_queue.save_snoozes(to_save.view_of())
+            .None
+        }
+
+        .OpenUrl { .. } => .None
+
+        .RunUpdateCheck { channel, current_version } => {
+            let status = glintdiff.updates.check_for_updates_live(channel, current_version)
+            .Some(.UpdateStatusChanged { status })
+        }
+
+        .LoadSettings => {
+            match glintdiff.recent.load_settings() {
+                .Some(loaded) => {
+                    let (settings, theme_mode, accent) = loaded
+                    .Some(.SettingsLoaded { settings, theme_mode, accent })
+                }
+                .None => .None
+            }
+        }
+
+        .SaveSettings { settings, theme_mode, accent } => {
+            let _ = glintdiff.recent.save_settings(settings, theme_mode, accent)
+            .None
+        }
+
+        .ScrollPaneRatio { .. } => .None
+        .ScrollPaneBy { .. } => .None
+
+        .Quit => .None
+    }
+}
+
+// =============================================================================
+// Rich Demo Repository Generator (for Headless Screenshots & Interactive Demo)
+// =============================================================================
+
+priv fn run_git_demo(dir: str, args: Vec<str>) needs { std.sys.Process } {
+    let _ = run_git_ro(dir, args)
+}
+
+priv fn write_demo_file(dir: str, rel: str, content: str) needs { std.sys.Fs } {
+    let full = std.path.join(dir, rel)
+    if (try std.path.parent(full)).ok() is .Some(parent) {
+        let _ = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    let _ = try {
+        std.sys.write_text(full, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn write_demo_bytes(dir: str, rel: str, bytes: Vec<u8>) needs { std.sys.Fs } {
+    let full = std.path.join(dir, rel)
+    if (try std.path.parent(full)).ok() is .Some(parent) {
+        let _ = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    let _ = try {
+        std.sys.Fs.write(full, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn make_demo_badge_png(variant_new: bool) -> Vec<u8> {
+    let w: u32 = 64u32
+    let h: u32 = 64u32
+    let pixels: Vec<u8> = Vec.with_capacity(64u64 * 64u64 * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let dx = x.to_i64() - 32i64
+            let dy = y.to_i64() - 32i64
+            let dist2 = dx * dx + dy * dy
+            let r: u8 = 24u8
+            let g: u8 = 28u8
+            let b: u8 = 44u8
+            let a: u8 = 255u8
+            if dist2 < 784i64 {
+                if variant_new {
+                    // Indigo-to-emerald radial badge with luminous ring
+                    if dist2 > 529i64 {
+                        r = 52u8
+                        g = 211u8
+                        b = 153u8
+                    } else if dist2 < 169i64 {
+                        r = 129u8
+                        g = 140u8
+                        b = 248u8
+                    } else {
+                        r = 79u8
+                        g = 70u8
+                        b = 229u8
+                    }
+                } else {
+                    // Older muted slate-blue badge
+                    if dist2 > 529i64 {
+                        r = 99u8
+                        g = 102u8
+                        b = 241u8
+                    } else {
+                        r = 51u8
+                        g = 65u8
+                        b = 85u8
+                    }
+                }
+            }
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(a)
+        }
+    }
+    let img = image.Image { w, h, pixels }
+    match try image.png_encode(img) {
+        .Ok(encoded) => encoded
+        .Err(_) => []
+    }
+}
+
+/// Creates a realistic temporary Git repository with multi-language diffs, Markdown + Mermaid docs,
+/// PNG image changes, reviewed/stale hunks, and open/addressed comments in `.git/glintdiff.db`.
+pub fn create_demo_repo(dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return "" }
+
+    run_git_demo(dir, ["init", "-b", "main"])
+    run_git_demo(dir, ["config", "user.name", "Niklas"])
+    run_git_demo(dir, ["config", "user.email", "niklas@glintdiff.dev"])
+    run_git_demo(dir, ["config", "commit.gpgsign", "false"])
+
+    // ---- Base commit on `main` ----
+    write_demo_file(dir, "Cargo.toml", "[package]\nname = \"checkout-totals\"\nversion = \"0.4.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1.0\"\n")
+    write_demo_file(dir, "Cargo.lock", "# This file is automatically @generated by Cargo.\nversion = 3\n\n[[package]]\nname = \"checkout-totals\"\nversion = \"0.4.0\"\n")
+    write_demo_file(dir, "README.md", "# Checkout Totals\n\nDeterministic integer-cent pricing engine.\n\n## Architecture\n\n```mermaid\nflowchart LR\n    Cart --> Subtotal\n    Subtotal --> Invoice\n```\n")
+    write_demo_file(dir, "docs/pricing.md", "# Pricing Spec\n\n> [!NOTE]\n> All money values use integer cents.\n\n| Tier | Min Units | Discount |\n| --- | --- | --- |\n| Standard | 1 | 0% |\n| Team | 10 | 10% |\n")
+    write_demo_file(dir, "src/lib.rs", "pub mod pricing;\n\npub const CURRENCY: &str = \"USD\";\n\npub fn version() -> &'static str {\n    \"0.4.0\"\n}\n")
+
+    let base_pricing = "/// Currency and invoice total calculations.\npub struct LineItem {\n    pub sku: String,\n    pub unit_cents: i64,\n    pub quantity: u32,\n}\n\npub struct InvoiceTotal {\n    pub subtotal_cents: i64,\n    pub discount_cents: i64,\n    pub tax_cents: i64,\n    pub grand_total_cents: i64,\n}\n\npub fn round_half_up(numerator: i64, denominator: i64) -> i64 {\n    if denominator == 0 {\n        return 0;\n    }\n    (numerator + denominator / 2) / denominator\n}\n\n// --- Spacer block for clean hunk separation ---\npub fn line_subtotal(item: &LineItem) -> i64 {\n    item.unit_cents * (item.quantity as i64)\n}\n\npub fn sum_subtotals(items: &[LineItem]) -> i64 {\n    let mut total = 0;\n    for item in items {\n        total += line_subtotal(item);\n    }\n    total\n}\n\npub fn compute_volume_discount(subtotal_cents: i64, total_units: u32) -> i64 {\n    if total_units >= 10 {\n        round_half_up(subtotal_cents * 10, 100)\n    } else {\n        0\n    }\n}\n\n// --- Spacer block for tax & invoice reconciliation ---\npub fn format_cents(cents: i64) -> String {\n    let whole = cents / 100;\n    let frac = (cents % 100).abs();\n    format!(\"$${}.{:02}\", whole, frac)\n}\n\npub fn validate_tax_bps(bps: u32) -> bool {\n    bps <= 3000\n}\n\npub fn compute_invoice_total(items: &[LineItem], tax_bps: u32) -> InvoiceTotal {\n    let subtotal = sum_subtotals(items);\n    let units: u32 = items.iter().map(|i| i.quantity).sum();\n    let discount = compute_volume_discount(subtotal, units);\n    let taxable = subtotal - discount;\n    let tax = round_half_up(taxable * (tax_bps as i64), 10_000);\n    InvoiceTotal {\n        subtotal_cents: subtotal,\n        discount_cents: discount,\n        tax_cents: tax,\n        grand_total_cents: taxable + tax,\n    }\n}\n"
+    write_demo_file(dir, "src/pricing.rs", base_pricing)
+
+    write_demo_file(dir, "web/cart.ts", "export interface CartItem {\n  sku: string;\n  unitCents: number;\n  quantity: number;\n}\n\nexport function cartSubtotalCents(items: CartItem[]): number {\n  return items.reduce((acc, item) => acc + item.unitCents * item.quantity, 0);\n}\n\nexport function formatTotal(cents: number): string {\n  return `$$$${(cents / 100).toFixed(2)}`;\n}\n")
+    write_demo_file(dir, "scripts/reconcile.py", "def reconcile_ledger(rows):\n    total = 0\n    for row in rows:\n        total += row[\"grand_total_cents\"]\n    return total\n")
+    write_demo_file(dir, "tests/pricing_test.rs", "use checkout_totals::pricing::*;\n\n#[test]\nfn basic_invoice() {\n    let items = vec![LineItem { sku: \"PRO\".into(), unit_cents: 2500, quantity: 2 }];\n    let inv = compute_invoice_total(&items, 800);\n    assert_eq!(inv.grand_total_cents, 5400);\n}\n")
+    write_demo_bytes(dir, "assets/badge.png", make_demo_badge_png(false))
+
+    run_git_demo(dir, ["add", "."])
+    run_git_demo(dir, ["commit", "-m", "feat: initial checkout totals engine"])
+
+    // ---- Feature branch `proj-142-totals` ----
+    run_git_demo(dir, ["checkout", "-b", "proj-142-totals"])
+
+    write_demo_file(dir, "Cargo.toml", "[package]\nname = \"checkout-totals\"\nversion = \"0.5.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1.0\"\nthiserror = \"1.0\"\n")
+    write_demo_file(dir, "Cargo.lock", "# This file is automatically @generated by Cargo.\nversion = 3\n\n[[package]]\nname = \"checkout-totals\"\nversion = \"0.5.0\"\ndependencies = [\n \"serde\",\n \"thiserror\",\n]\n")
+    write_demo_file(dir, "README.md", "# Checkout Totals\n\nDeterministic integer-cent pricing engine with tiered volume discounts and tax-exempt guards.\n\n> [!TIP]\n> Review `src/pricing.rs` hunks with GlintDiff's `Since Last Review Pass` mode after each agent iteration.\n\n## Architecture\n\n```mermaid\nflowchart LR\n    Cart --> Subtotal\n    Subtotal --> DiscountTier\n    DiscountTier --> TaxEngine\n    TaxEngine --> Invoice\n```\n\n| Module | Responsibility | Status |\n| --- | --- | --- |\n| `src/pricing.rs` | Rounding, tiers, invoice totals | Updated |\n| `web/cart.ts` | Client preview & currency format | Updated |\n| `scripts/reconcile.py` | Nightly ledger drift checks | Updated |\n")
+    write_demo_file(dir, "docs/pricing.md", "# Pricing Spec (v0.5)\n\n> [!IMPORTANT]\n> Negative discount inputs are clamped to `0` before rounding.\n\n| Tier | Min Units | Discount |\n| --- | --- | --- |\n| Standard | 1 | 0% |\n| Team | 10 | 10% |\n| Enterprise | 50 | 15% |\n\n```mermaid\nflowchart TD\n    Sub[Subtotal] --> Clamp[Clamp Negative]\n    Clamp --> Tier[Volume Tier]\n    Tier --> Tax[Apply Tax BPS]\n```\n")
+    write_demo_file(dir, "src/lib.rs", "pub mod pricing;\n\npub const CURRENCY: &str = \"USD\";\npub const MAX_DISCOUNT_PCT: i64 = 15;\n\npub fn version() -> &'static str {\n    \"0.5.0\"\n}\n")
+
+    let branch_pricing_v1 = "/// Currency and invoice total calculations.\npub struct LineItem {\n    pub sku: String,\n    pub unit_cents: i64,\n    pub quantity: u32,\n}\n\npub struct InvoiceTotal {\n    pub subtotal_cents: i64,\n    pub discount_cents: i64,\n    pub tax_cents: i64,\n    pub grand_total_cents: i64,\n}\n\npub fn round_half_up(numerator: i64, denominator: i64) -> i64 {\n    if denominator <= 0 {\n        return 0;\n    }\n    let half = denominator / 2;\n    if numerator >= 0 {\n        (numerator + half) / denominator\n    } else {\n        (numerator - half) / denominator\n    }\n}\n\n// --- Spacer block for clean hunk separation ---\npub fn line_subtotal(item: &LineItem) -> i64 {\n    item.unit_cents * (item.quantity as i64)\n}\n\npub fn sum_subtotals(items: &[LineItem]) -> i64 {\n    let mut total = 0;\n    for item in items {\n        total += line_subtotal(item);\n    }\n    total\n}\n\npub fn compute_volume_discount(subtotal_cents: i64, total_units: u32) -> i64 {\n    let safe_subtotal = subtotal_cents.max(0);\n    if total_units >= 50 {\n        round_half_up(safe_subtotal * 15, 100)\n    } else if total_units >= 10 {\n        round_half_up(safe_subtotal * 10, 100)\n    } else {\n        0\n    }\n}\n\n// --- Spacer block for tax & invoice reconciliation ---\npub fn format_cents(cents: i64) -> String {\n    let whole = cents / 100;\n    let frac = (cents % 100).abs();\n    format!(\"$${}.{:02}\", whole, frac)\n}\n\npub fn validate_tax_bps(bps: u32) -> bool {\n    bps <= 3000\n}\n\npub fn compute_invoice_total(items: &[LineItem], tax_bps: u32) -> InvoiceTotal {\n    let subtotal = sum_subtotals(items);\n    let units: u32 = items.iter().map(|i| i.quantity).sum();\n    let discount = compute_volume_discount(subtotal, units);\n    let taxable = (subtotal - discount).max(0);\n    let tax = if validate_tax_bps(tax_bps) {\n        round_half_up(taxable * (tax_bps as i64), 10_000)\n    } else {\n        0\n    };\n    InvoiceTotal {\n        subtotal_cents: subtotal,\n        discount_cents: discount,\n        tax_cents: tax,\n        grand_total_cents: taxable + tax,\n    }\n}\n"
+    write_demo_file(dir, "src/pricing.rs", branch_pricing_v1)
+
+    write_demo_file(dir, "web/cart.ts", "export interface CartItem {\n  sku: string;\n  unitCents: number;\n  quantity: number;\n}\n\nexport function cartSubtotalCents(items: CartItem[]): number {\n  return items.reduce((acc, item) => acc + Math.max(0, item.unitCents) * item.quantity, 0);\n}\n\nexport function estimateTierDiscount(subtotalCents: number, units: number): number {\n  if (units >= 50) return Math.round(subtotalCents * 0.15);\n  if (units >= 10) return Math.round(subtotalCents * 0.10);\n  return 0;\n}\n\nexport function formatTotal(cents: number): string {\n  const sign = cents < 0 ? \"-\" : \"\";\n  return `$${sign}$$$${(Math.abs(cents) / 100).toFixed(2)}`;\n}\n")
+    write_demo_file(dir, "scripts/reconcile.py", "def reconcile_ledger(rows, tolerance_cents=0):\n    total = 0\n    drifts = []\n    for row in rows:\n        expected = row[\"subtotal_cents\"] - row[\"discount_cents\"] + row[\"tax_cents\"]\n        actual = row[\"grand_total_cents\"]\n        if abs(expected - actual) > tolerance_cents:\n            drifts.append((row[\"id\"], expected, actual))\n        total += actual\n    return total, drifts\n")
+    write_demo_file(dir, "tests/pricing_test.rs", "use checkout_totals::pricing::*;\n\n#[test]\nfn basic_invoice() {\n    let items = vec![LineItem { sku: \"PRO\".into(), unit_cents: 2500, quantity: 2 }];\n    let inv = compute_invoice_total(&items, 800);\n    assert_eq!(inv.grand_total_cents, 5400);\n}\n\n#[test]\nfn enterprise_tier_discount() {\n    let items = vec![LineItem { sku: \"SEAT\".into(), unit_cents: 1000, quantity: 50 }];\n    let inv = compute_invoice_total(&items, 0);\n    assert_eq!(inv.discount_cents, 7500);\n    assert_eq!(inv.grand_total_cents, 42500);\n}\n\n#[test]\nfn negative_refund_clamped() {\n    assert_eq!(compute_volume_discount(-500, 20), 0);\n}\n")
+    write_demo_bytes(dir, "assets/badge.png", make_demo_badge_png(true))
+
+    run_git_demo(dir, ["add", "."])
+    run_git_demo(dir, ["commit", "-m", "feat(pricing): add 15% enterprise tier & safe rounding\n\nAdds half-up negative-safe rounding, clamps negative subtotals before\ndiscount calculation, and updates web cart preview + ledger reconciliation.\n\nCo-authored-by: Coding Agent <agent@glintdiff.dev>\nFixes: PROJ-142"])
+
+    // ---- Pre-populate `.git/glintdiff.db` with reviewed files, reviewed hunks, and comments ----
+    let git_common = resolve_git_subpath(dir, ".git")
+    let db_path = glintdiff.store.db_path_for(git_common)
+    let _ = glintdiff.store.ensure_schema(db_path)
+    let now_iso = now_iso_utc()
+    let merge_base = compute_merge_base(dir, "main", "HEAD")
+    let head_oid = verify_git_rev(dir, "HEAD")
+    let session_id = glintdiff.store.get_or_create_session(
+        db_path,
+        glintdiff.store.SessionParams {
+            branch_name: "proj-142-totals",
+            base_ref: "main",
+            merge_base_oid: merge_base,
+            head_oid,
+            now_iso: now_iso.clone(),
+        },
+    )
+
+    // Mark src/lib.rs and Cargo.toml as Reviewed
+    let lib_old = read_git_blob_bytes(dir, "main", "src/lib.rs")
+    let lib_new = read_worktree_bytes(dir, "src/lib.rs")
+    let (_, _, lib_hash) = glintdiff.diff_engine.compute_diff_stats(
+        "src/lib.rs",
+        std.text.from_utf8_lossy(lib_old.view_of()),
+        std.text.from_utf8_lossy(lib_new.view_of()),
+    )
+    let empty_hashes: Vec<str> = []
+    let _ = glintdiff.store.save_file_review(db_path, session_id, "src/lib.rs", .Reviewed, lib_hash, lib_new.view_of(), true, empty_hashes.view_of(), now_iso)
+
+    let cargo_old = read_git_blob_bytes(dir, "main", "Cargo.toml")
+    let cargo_new = read_worktree_bytes(dir, "Cargo.toml")
+    let (_, _, cargo_hash) = glintdiff.diff_engine.compute_diff_stats(
+        "Cargo.toml",
+        std.text.from_utf8_lossy(cargo_old.view_of()),
+        std.text.from_utf8_lossy(cargo_new.view_of()),
+    )
+    let _ = glintdiff.store.save_file_review(db_path, session_id, "Cargo.toml", .Reviewed, cargo_hash, cargo_new.view_of(), true, empty_hashes.view_of(), now_iso)
+
+    // Mark all 3 hunks of src/pricing.rs v1 as Reviewed, then edit hunk #3 so hunk #3 becomes Stale!
+    let empty_hunks: Map<str, glintdiff.model.ReviewStatus> = Map.new()
+    let v1_diff = glintdiff.diff_engine.compute_file_diff(
+        glintdiff.diff_engine.FileDiffInput {
+            path: "src/pricing.rs",
+            old_path: "",
+            old_text: base_pricing,
+            new_text: branch_pricing_v1.clone(),
+        },
+        glintdiff.model.DiffOptions {},
+        empty_hunks,
+        false,
+    )
+    let v1_hashes: Vec<str> = []
+    for h in v1_diff.hunks {
+        v1_hashes.push(h.hunk_hash.clone())
+    }
+    let v1_bytes = std.bytes.of_str(branch_pricing_v1)
+    let _ = glintdiff.store.save_file_review(
+        db_path,
+        session_id,
+        "src/pricing.rs",
+        .Reviewed,
+        v1_diff.net_diff_hash,
+        v1_bytes.view_of(),
+        true,
+        v1_hashes.view_of(),
+        now_iso,
+    )
+
+    // Now edit hunk #3 in working tree -> hunk #1 & #2 stay Reviewed, hunk #3 turns Stale!
+    let branch_pricing_v2 = branch_pricing_v1.replace(
+        "let taxable = (subtotal - discount).max(0);",
+        "let taxable = (subtotal - discount).max(0);\n    let effective_bps = if tax_bps > 3000 { 3000 } else { tax_bps };",
+    ).replace(
+        "round_half_up(taxable * (tax_bps as i64), 10_000)",
+        "round_half_up(taxable * (effective_bps as i64), 10_000)",
+    )
+    write_demo_file(dir, "src/pricing.rs", branch_pricing_v2)
+
+    // Add 3 review comments: 1 Addressed Change (with Agent reply), 1 Open Question, 1 Open Nit
+    let c1_id = glintdiff.store.save_comment(
+        db_path,
+        session_id,
+        glintdiff.model.CommentDraft {
+            editing_id: 0i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 43u64,
+            end_line: 43u64,
+            hunk_hash: if v1_hashes.len() > 1u64 { v1_hashes[1u64].clone() } else { "" },
+            label: "change",
+            blocking: true,
+            blocking_overridden: false,
+            body: "Clamp negative discount inputs before applying currency rounding so refunds cannot produce negative subtotals.",
+            snippet: "let safe_subtotal = subtotal_cents.max(0);",
+        },
+        now_iso,
+    )
+    if c1_id > 0i64 {
+        let _ = glintdiff.store.add_comment_reply(
+            db_path,
+            c1_id,
+            .Agent,
+            "coding-agent",
+            "Added `subtotal_cents.max(0)` guard and `negative_refund_clamped` regression test in `tests/pricing_test.rs`.",
+            now_iso,
+        )
+        let _ = glintdiff.store.set_comment_state(db_path, c1_id, .Addressed, now_iso)
+    }
+
+    let _ = glintdiff.store.save_comment(
+        db_path,
+        session_id,
+        glintdiff.model.CommentDraft {
+            editing_id: 0i64,
+            path: "src/pricing.rs",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 66u64,
+            end_line: 68u64,
+            hunk_hash: "",
+            label: "question",
+            blocking: false,
+            blocking_overridden: false,
+            body: "Should tax-exempt enterprise accounts bypass the 3000 bps cap clamp here or fail loudly?",
+            snippet: "let effective_bps = if tax_bps > 3000 { 3000 } else { tax_bps };",
+        },
+        now_iso,
+    )
+
+    let _ = glintdiff.store.save_comment(
+        db_path,
+        session_id,
+        glintdiff.model.CommentDraft {
+            editing_id: 0i64,
+            path: "web/cart.ts",
+            anchor_kind: .Line,
+            side: .New,
+            start_line: 17u64,
+            end_line: 19u64,
+            hunk_hash: "",
+            label: "nit",
+            blocking: false,
+            blocking_overridden: false,
+            body: "Extract currency formatting into a shared `formatCents()` helper so cart and checkout stay in sync.",
+            snippet: "export function formatTotal(cents: number): string {",
+        },
+        now_iso,
+    )
+
+    dir.clone()
+}

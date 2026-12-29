@@ -1,0 +1,2406 @@
+namespace glintdiff.model
+
+// =============================================================================
+// Global limits matching Rust glintdiff-core
+// =============================================================================
+
+pub const MAX_SYNTAX_HIGHLIGHT_BYTES: u64 = 262_144
+pub const MAX_FILE_BYTES: u64 = 2_097_152
+pub const MAX_LINE_DISPLAY_CHARS: u64 = 10_000
+pub const MAX_REPO_FILES: u64 = 20_000
+pub const MAX_BRANCH_COMMITS: u64 = 200
+pub const MAX_INTRALINE_LEN: u64 = 2_048
+pub const MAX_SEARCH_MATCHES: u64 = 500
+pub const MAX_MATCHES_PER_FILE: u64 = 20
+pub const MAX_IN_FILE_MATCHES: u64 = 2_000
+pub const MAX_REFERENCE_MATCHES: u64 = 100
+pub const MAX_DEFINITION_MATCHES: u64 = 32
+pub const MAX_RECENT_REPOSITORIES: u64 = 12
+pub const MAX_BUCKETS: u64 = 4_096
+pub const MAX_BLAME_LINES: u64 = 20_000
+pub const MAX_REF_ROWS: u64 = 1_000
+pub const STALE_BRANCH_DAYS: i64 = 90
+pub const DEFAULT_JUMP_HISTORY_LIMIT: u64 = 100
+pub const SCHEMA_VERSION: str = "6"
+
+// =============================================================================
+// Theme & Accent System
+// =============================================================================
+
+/// Surface theme mode: 4 Liquid-Glass + 15 original Non-Glass (Matte) themes.
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Dark
+    CrystalDark
+    Midnight
+    Light
+    CrystalLight
+    Paper
+    GlintDark
+    GlintLight
+    Black
+    HighContrastDark
+    HighContrastLight
+    ColorblindDark
+    ColorblindLight
+    CatppuccinMocha
+    CatppuccinLatte
+    TokyoNight
+    Nord
+    GruvboxDark
+    Dracula
+    SolarizedDark
+    SolarizedLight
+}
+
+pub fn ThemeMode.all() -> Vec<ThemeMode> {
+    [
+        .Dark, .CrystalDark, .Midnight, .Light, .CrystalLight, .Paper,
+        .GlintDark, .GlintLight, .Black,
+        .HighContrastDark, .HighContrastLight,
+        .ColorblindDark, .ColorblindLight,
+        .CatppuccinMocha, .CatppuccinLatte,
+        .TokyoNight, .Nord, .GruvboxDark, .Dracula,
+        .SolarizedDark, .SolarizedLight,
+    ]
+}
+
+pub fn ThemeMode.label(m: ThemeMode) -> str {
+    match m {
+        .Dark => "Dark Glass"
+        .CrystalDark => "Crystal Glass"
+        .Midnight => "Midnight Obsidian"
+        .Light => "Light Glass"
+        .CrystalLight => "Crystal Light"
+        .Paper => "Warm Paper"
+        .GlintDark => "Glint Dark"
+        .GlintLight => "Glint Light"
+        .Black => "Pure Black"
+        .HighContrastDark => "High Contrast Dark"
+        .HighContrastLight => "High Contrast Light"
+        .ColorblindDark => "Colorblind Dark"
+        .ColorblindLight => "Colorblind Light"
+        .CatppuccinMocha => "Catppuccin Mocha"
+        .CatppuccinLatte => "Catppuccin Latte"
+        .TokyoNight => "Tokyo Night"
+        .Nord => "Nord"
+        .GruvboxDark => "Gruvbox Dark"
+        .Dracula => "Dracula"
+        .SolarizedDark => "Solarized Dark"
+        .SolarizedLight => "Solarized Light"
+    }
+}
+
+pub fn ThemeMode.short_label(m: ThemeMode) -> str {
+    match m {
+        .Dark => "Dark"
+        .CrystalDark => "Crystal"
+        .Midnight => "Midnight"
+        .Light => "Light"
+        .CrystalLight => "Crystal L"
+        .Paper => "Paper"
+        .GlintDark => "Glint Dark"
+        .GlintLight => "Glint Light"
+        .Black => "Black"
+        .HighContrastDark => "HC Dark"
+        .HighContrastLight => "HC Light"
+        .ColorblindDark => "CB Dark"
+        .ColorblindLight => "CB Light"
+        .CatppuccinMocha => "Mocha"
+        .CatppuccinLatte => "Latte"
+        .TokyoNight => "Tokyo"
+        .Nord => "Nord"
+        .GruvboxDark => "Gruvbox"
+        .Dracula => "Dracula"
+        .SolarizedDark => "Sol Dark"
+        .SolarizedLight => "Sol Light"
+    }
+}
+
+pub fn ThemeMode.is_light(m: ThemeMode) -> bool {
+    match m {
+        .Light | .CrystalLight | .Paper | .GlintLight | .HighContrastLight | .ColorblindLight | .CatppuccinLatte | .SolarizedLight => true
+        _ => false
+    }
+}
+
+pub fn ThemeMode.is_glass(m: ThemeMode) -> bool {
+    match m {
+        .Dark | .CrystalDark | .Midnight | .Light | .CrystalLight | .Paper => true
+        _ => false
+    }
+}
+
+pub fn ThemeMode.is_crystal(m: ThemeMode) -> bool {
+    match m {
+        .CrystalDark | .CrystalLight => true
+        _ => false
+    }
+}
+
+pub fn ThemeMode.next(m: ThemeMode) -> ThemeMode {
+    match m {
+        .Dark => .CrystalDark
+        .CrystalDark => .Midnight
+        .Midnight => .Light
+        .Light => .CrystalLight
+        .CrystalLight => .Paper
+        .Paper => .GlintDark
+        .GlintDark => .GlintLight
+        .GlintLight => .Black
+        .Black => .HighContrastDark
+        .HighContrastDark => .HighContrastLight
+        .HighContrastLight => .ColorblindDark
+        .ColorblindDark => .ColorblindLight
+        .ColorblindLight => .CatppuccinMocha
+        .CatppuccinMocha => .CatppuccinLatte
+        .CatppuccinLatte => .TokyoNight
+        .TokyoNight => .Nord
+        .Nord => .GruvboxDark
+        .GruvboxDark => .Dracula
+        .Dracula => .SolarizedDark
+        .SolarizedDark => .SolarizedLight
+        .SolarizedLight => .Dark
+    }
+}
+
+/// First-class accent color preset independent of ThemeMode.
+@derive(Copy, Eq, Show)
+pub enum AccentPreset {
+    Indigo
+    Blue
+    Emerald
+    Crimson
+    Amber
+    Cyan
+    Rose
+    Violet
+}
+
+pub fn AccentPreset.label(a: AccentPreset) -> str {
+    match a {
+        .Indigo => "Glint Indigo"
+        .Blue => "Electric Blue"
+        .Emerald => "Mint Emerald"
+        .Crimson => "Blood Crimson"
+        .Amber => "Solar Amber"
+        .Cyan => "Arctic Cyan"
+        .Rose => "Neon Rose"
+        .Violet => "Royal Violet"
+    }
+}
+
+pub fn AccentPreset.next(a: AccentPreset) -> AccentPreset {
+    match a {
+        .Indigo => .Blue
+        .Blue => .Emerald
+        .Emerald => .Crimson
+        .Crimson => .Amber
+        .Amber => .Cyan
+        .Cyan => .Rose
+        .Rose => .Violet
+        .Violet => .Indigo
+    }
+}
+
+// =============================================================================
+// Review & Store Domain Types
+// =============================================================================
+
+/// Stored review status in `.git/glintdiff.db`.
+@derive(Copy, Eq, Show)
+pub enum ReviewStatus {
+    Unreviewed
+    Reviewed
+    Flagged
+    Question
+}
+
+pub fn ReviewStatus.db_str(s: ReviewStatus) -> str {
+    match s {
+        .Unreviewed => "unreviewed"
+        .Reviewed => "reviewed"
+        .Flagged => "flagged"
+        .Question => "question"
+    }
+}
+
+pub fn ReviewStatus.next(s: ReviewStatus) -> ReviewStatus {
+    match s {
+        .Unreviewed => .Reviewed
+        .Reviewed => .Flagged
+        .Flagged => .Question
+        .Question => .Unreviewed
+    }
+}
+
+pub fn review_status_from_str(s: str) -> ReviewStatus {
+    if s == "reviewed" { return .Reviewed }
+    if s == "flagged" { return .Flagged }
+    if s == "question" { return .Question }
+    .Unreviewed
+}
+
+/// Effective display status derived from stored status + current net diff hash.
+@derive(Copy, Eq, Show)
+pub enum DerivedStatus {
+    Unreviewed
+    Reviewed
+    Stale
+    Flagged
+    Question
+}
+
+pub fn DerivedStatus.badge(s: DerivedStatus) -> str {
+    match s {
+        .Unreviewed => " "
+        .Reviewed => "✓"
+        .Stale => "↻"
+        .Flagged => "!"
+        .Question => "?"
+    }
+}
+
+pub fn DerivedStatus.label(s: DerivedStatus) -> str {
+    match s {
+        .Unreviewed => "Unreviewed"
+        .Reviewed => "Reviewed"
+        .Stale => "Stale"
+        .Flagged => "Flagged"
+        .Question => "Question"
+    }
+}
+
+pub fn DerivedStatus.is_attention_needed(s: DerivedStatus) -> bool {
+    match s {
+        .Stale | .Flagged | .Question => true
+        .Unreviewed | .Reviewed => false
+    }
+}
+
+pub fn DerivedStatus.sort_rank(s: DerivedStatus) -> u64 {
+    match s {
+        .Stale => 0
+        .Flagged => 1
+        .Question => 2
+        .Unreviewed => 3
+        .Reviewed => 4
+    }
+}
+
+/// Per-file hunk progress breakdown (matches Rust FileHunkProgress).
+@derive(Copy, Eq, Show)
+pub struct FileHunkProgress {
+    pub total_hunks: u64 = 0
+    pub reviewed_hunks: u64 = 0
+    pub stale_hunks: u64 = 0
+    pub flagged_hunks: u64 = 0
+    pub question_hunks: u64 = 0
+}
+
+/// Stored row in `file_reviews`.
+@derive(Eq, Show)
+pub struct FileReviewRecord {
+    pub path: str = ""
+    pub status: ReviewStatus = .Unreviewed
+    pub net_diff_hash: str = ""
+    pub last_reviewed_blob_oid: str = ""
+    pub has_snapshot: bool = false
+    pub last_reviewed_snapshot: Vec<u8> = []
+    pub reviewed_at: str = ""
+}
+
+/// Comment lifecycle state.
+@derive(Copy, Eq, Show)
+pub enum CommentState {
+    Open
+    Addressed
+    Resolved
+}
+
+pub fn CommentState.db_str(s: CommentState) -> str {
+    match s {
+        .Open => "open"
+        .Addressed => "addressed"
+        .Resolved => "resolved"
+    }
+}
+
+pub fn CommentState.label(s: CommentState) -> str {
+    match s {
+        .Open => "open"
+        .Addressed => "addressed"
+        .Resolved => "resolved"
+    }
+}
+
+pub fn comment_state_from_str(s: str) -> CommentState {
+    if s == "addressed" { return .Addressed }
+    if s == "resolved" { return .Resolved }
+    .Open
+}
+
+/// Comment anchor granularity (matching Rust: branch | file | hunk | line | range).
+@derive(Copy, Eq, Show)
+pub enum AnchorKind {
+    Branch
+    File
+    Hunk
+    Line
+    Range
+}
+
+pub fn AnchorKind.db_str(k: AnchorKind) -> str {
+    match k {
+        .Branch => "branch"
+        .File => "file"
+        .Hunk => "hunk"
+        .Line => "line"
+        .Range => "range"
+    }
+}
+
+pub fn anchor_kind_from_str(s: str) -> AnchorKind {
+    if s == "branch" { return .Branch }
+    if s == "file" { return .File }
+    if s == "hunk" { return .Hunk }
+    if s == "range" { return .Range }
+    .Line
+}
+
+/// Side of the diff an anchor or cursor targets.
+@derive(Copy, Eq, Show)
+pub enum DiffSide {
+    Old
+    New
+}
+
+pub fn DiffSide.db_str(s: DiffSide) -> str {
+    match s {
+        .Old => "old"
+        .New => "new"
+    }
+}
+
+pub fn diff_side_from_str(s: str) -> DiffSide {
+    if s == "old" { return .Old }
+    .New
+}
+
+/// Author kind for comment replies.
+@derive(Copy, Eq, Show)
+pub enum AuthorKind {
+    Human
+    Agent
+}
+
+pub fn AuthorKind.db_str(k: AuthorKind) -> str {
+    match k {
+        .Human => "human"
+        .Agent => "agent"
+    }
+}
+
+/// Icon choice for custom comment labels.
+@derive(Copy, Eq, Show)
+pub enum LabelIcon {
+    Stop
+    Pencil
+    Question
+    Dot
+    Comment
+    Star
+    Lightbulb
+    Note
+    Check
+    Bookmark
+    Flag
+    Neutral
+}
+
+pub fn LabelIcon.symbol(ic: LabelIcon) -> str {
+    match ic {
+        .Stop => "octagon.fill"
+        .Pencil => "pencil.circle.fill"
+        .Question => "questionmark.circle.fill"
+        .Dot => "smallcircle.filled.circle"
+        .Comment => "text.bubble.fill"
+        .Star => "star.fill"
+        .Lightbulb => "lightbulb.fill"
+        .Note => "note.text"
+        .Check => "checkmark.seal.fill"
+        .Bookmark => "bookmark.fill"
+        .Flag => "flag.fill"
+        .Neutral => "tag.fill"
+    }
+}
+
+/// Comment label definition (5 built-in system labels + optional custom labels).
+@derive(Eq, Show)
+pub struct CommentLabelDef {
+    pub name: str = "comment"
+    pub display: str = "Comment"
+    pub blocks_default: bool = false
+    pub icon: LabelIcon = .Comment
+    pub is_system: bool = true
+}
+
+/// Reply attached to a review comment.
+@derive(Eq, Show)
+pub struct CommentReply {
+    pub id: i64 = 0
+    pub comment_id: i64 = 0
+    pub author_kind: AuthorKind = .Human
+    pub author_name: str = "reviewer"
+    pub body: str = ""
+    pub created_at: str = ""
+}
+
+/// Stored review comment in `review_comments`.
+@derive(Eq, Show)
+pub struct ReviewComment {
+    pub id: i64 = 0
+    pub session_id: i64 = 0
+    pub path: str = ""
+    pub anchor_kind: AnchorKind = .Line
+    pub side: DiffSide = .New
+    pub start_line: u64 = 0
+    pub end_line: u64 = 0
+    pub hunk_hash: str = ""
+    pub label: str = "comment"
+    pub blocking: bool = false
+    pub state: CommentState = .Open
+    pub body: str = ""
+    pub snippet: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+    pub edited_at: str = ""
+    /// -1 = follow default for state (Resolved/Addressed folded, Open unfolded), 0 = hand-opened, 1 = hand-folded.
+    pub collapsed: i64 = -1
+    pub state_changed_at: str = ""
+    pub replies: Vec<CommentReply> = []
+}
+
+/// Lightweight review glance for recent repos & worktrees (read-only).
+@derive(Eq, Show)
+pub struct ReviewGlance {
+    pub reviewed_files: u64 = 0
+    pub flagged_files: u64 = 0
+    pub open_comments: u64 = 0
+    pub last_opened_head: str = ""
+}
+
+// =============================================================================
+// Diff & Triage Domain Types
+// =============================================================================
+
+/// Diff comparison target mode (exact parity with Rust `DiffTarget`).
+@derive(Eq, Show)
+pub enum DiffTarget {
+    BranchAndWorkingTree
+    CommittedOnly
+    UncommittedOnly
+    SinceLastReview
+    SingleCommit { rev: str }
+    Range { base: str, head: str, name: str }
+}
+
+pub fn DiffTarget.short_label(t: DiffTarget) -> str {
+    match t {
+        .BranchAndWorkingTree => "Branch+WT"
+        .CommittedOnly => "Committed"
+        .UncommittedOnly => "Uncommitted"
+        .SinceLastReview => "Since Review"
+        .SingleCommit { rev } => {
+            let n = if rev.len() > 8 { 8u64 } else { rev.len() }
+            let s: view str = rev[0..n]
+            "Commit ${s.to_owned()}"
+        }
+        .Range { base, head, name } => if name != "" { name.clone() } else { "$base...$head" }
+    }
+}
+
+pub fn DiffTarget.is_working_tree(t: DiffTarget) -> bool {
+    match t {
+        .BranchAndWorkingTree | .UncommittedOnly | .SinceLastReview => true
+        .CommittedOnly | .SingleCommit { .. } | .Range { .. } => false
+    }
+}
+
+/// Smart file triage bucket in canonical display order.
+@derive(Copy, Eq, Show)
+pub enum TriageBucket {
+    StaleOrFlagged
+    Source
+    Tests
+    ConfigAndBuild
+    Docs
+    GeneratedOrBinary
+}
+
+pub fn TriageBucket.label(b: TriageBucket) -> str {
+    match b {
+        .StaleOrFlagged => "Stale / Flagged"
+        .Source => "Source"
+        .Tests => "Tests"
+        .ConfigAndBuild => "Config & Build"
+        .Docs => "Docs"
+        .GeneratedOrBinary => "Generated / Lockfiles / Binary"
+    }
+}
+
+pub fn TriageBucket.collapsed_by_default(b: TriageBucket) -> bool {
+    b is .GeneratedOrBinary
+}
+
+pub fn TriageBucket.rank(b: TriageBucket) -> u64 {
+    match b {
+        .StaleOrFlagged => 0
+        .Source => 1
+        .Tests => 2
+        .ConfigAndBuild => 3
+        .Docs => 4
+        .GeneratedOrBinary => 5
+    }
+}
+
+/// File change kind badge.
+@derive(Copy, Eq, Show)
+pub enum FileChangeKind {
+    Modified
+    Added
+    Deleted
+    Untracked
+    Renamed
+    TypeChanged
+    Submodule
+}
+
+pub fn FileChangeKind.badge(k: FileChangeKind, in_repo_view: bool) -> str {
+    match k {
+        .Modified => "M"
+        .Added => "A"
+        .Deleted => "D"
+        .Untracked => if in_repo_view { "?" } else { "A" }
+        .Renamed => "R"
+        .TypeChanged => "T"
+        .Submodule => "S"
+    }
+}
+
+/// Summary row for a changed file in the current review target.
+@derive(Eq, Show)
+pub struct FileChangeStat {
+    pub path: str = ""
+    pub old_path: str = ""
+    pub kind: FileChangeKind = .Modified
+    pub additions: u64 = 0
+    pub deletions: u64 = 0
+    pub is_binary: bool = false
+    pub is_large: bool = false
+    pub old_size: u64 = 0
+    pub new_size: u64 = 0
+    pub net_diff_hash: str = ""
+    pub base_bucket: TriageBucket = .Source
+    pub status: DerivedStatus = .Unreviewed
+    pub hunk_progress: FileHunkProgress = FileHunkProgress {}
+    pub open_comments: u64 = 0
+    pub addressed_comments: u64 = 0
+    pub submodule_old_oid: str = ""
+    pub submodule_new_oid: str = ""
+}
+
+/// Syntax span from `pkg/syntax`.
+@derive(Copy, Eq, Show)
+pub struct SyntaxSpan {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub tone: syntax.Tone = .Plain
+}
+
+/// Intra-line word-diff emphasis span.
+@derive(Copy, Eq, Show)
+pub struct InlineSpan {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub emphasized: bool = false
+}
+
+/// Classification of one line inside a diff hunk.
+@derive(Copy, Eq, Show)
+pub enum DiffLineKind {
+    Context
+    Added
+    Deleted
+}
+
+/// Single line inside a diff hunk.
+@derive(Eq, Show)
+pub struct DiffLine {
+    pub kind: DiffLineKind = .Context
+    pub old_line: u64 = 0
+    pub new_line: u64 = 0
+    pub content: str = ""
+    pub shown_bytes: u64 = 0
+    pub hidden_chars: u64 = 0
+    pub hides_changes: bool = false
+    pub syntax_spans: Vec<SyntaxSpan> = []
+    pub inline_spans: Vec<InlineSpan> = []
+}
+
+/// Aligned side-by-side row.
+@derive(Eq, Show)
+pub struct SideBySideRow {
+    pub has_left: bool = false
+    pub left: DiffLine = DiffLine {}
+    pub has_right: bool = false
+    pub right: DiffLine = DiffLine {}
+}
+
+/// One diff hunk with SHA-256 content-based identity and pre-aligned side-by-side rows.
+@derive(Eq, Show)
+pub struct DiffHunk {
+    pub index: u64 = 0
+    pub hunk_hash: str = ""
+    pub header: str = ""
+    pub old_start: u64 = 0
+    pub old_count: u64 = 0
+    pub new_start: u64 = 0
+    pub new_count: u64 = 0
+    pub hidden_before: u64 = 0
+    pub status: DerivedStatus = .Unreviewed
+    pub lines: Vec<DiffLine> = []
+    pub side_by_side: Vec<SideBySideRow> = []
+}
+
+/// Complete computed diff for the currently focused file.
+@derive(Eq, Show)
+pub struct FileDiff {
+    pub path: str = ""
+    pub old_path: str = ""
+    pub is_binary: bool = false
+    pub is_submodule: bool = false
+    pub truncated_large: bool = false
+    pub syntax_capped: bool = false
+    pub total_old_lines: u64 = 0
+    pub total_new_lines: u64 = 0
+    pub old_size: u64 = 0
+    pub new_size: u64 = 0
+    pub additions: u64 = 0
+    pub deletions: u64 = 0
+    pub net_diff_hash: str = ""
+    pub hunks: Vec<DiffHunk> = []
+    pub hidden_after: u64 = 0
+    pub old_text: str = ""
+    pub new_text: str = ""
+}
+
+/// Options controlling diff rendering & context expansion.
+@derive(Eq, Show)
+pub struct DiffOptions {
+    pub context_lines: u64 = 3
+    pub ignore_whitespace: bool = false
+    pub expand_all_context: bool = false
+    pub expanded_gaps: Map<u64, u64> = Map.new()
+}
+
+/// Source view line with diff gutter state.
+@derive(Copy, Eq, Show)
+pub enum SourceGutterKind {
+    None
+    Added
+    Modified
+    DeletedBelow
+}
+
+@derive(Eq, Show)
+pub struct SourceLine {
+    pub line_no: u64 = 0
+    pub content: str = ""
+    pub spans: Vec<SyntaxSpan> = []
+    pub gutter: SourceGutterKind = .None
+    pub has_comment: bool = false
+}
+
+// =============================================================================
+// Overview Rail Types
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum HunkMarkKind {
+    Added
+    Deleted
+    Changed
+}
+
+@derive(Copy, Eq, Show)
+pub enum TickKind {
+    FindMatch
+    Comment
+}
+
+@derive(Copy, Eq, Show)
+pub struct HunkBand {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub kind: HunkMarkKind = .Changed
+    pub reviewed: bool = false
+    pub first_line: u64 = 0
+    pub target_row: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct OverviewTick {
+    pub pos: u64 = 0
+    pub kind: TickKind = .Comment
+    pub line: u64 = 0
+    pub target_row: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct OverviewBucket {
+    pub has_hunk: bool = false
+    pub hunk_kind: HunkMarkKind = .Changed
+    pub hunk_reviewed: bool = false
+    pub has_comment: bool = false
+    pub has_find: bool = false
+    pub target_row: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct OverviewMarks {
+    pub total_rows: u64 = 0
+    pub hunks: Vec<HunkBand> = []
+    pub ticks: Vec<OverviewTick> = []
+}
+
+// =============================================================================
+// AST Symbols, Search & Jump History
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SymbolKind {
+    Function
+    Method
+    Struct
+    Enum
+    Trait
+    Interface
+    Class
+    Impl
+    Module
+    Const
+    TypeAlias
+    Test
+    Macro
+    Constructor
+    Destructor
+    Property
+    Variant
+    Field
+    Variable
+}
+
+pub fn SymbolKind.short_label(k: SymbolKind) -> str {
+    match k {
+        .Function => "fn"
+        .Method => "method"
+        .Struct => "struct"
+        .Enum => "enum"
+        .Trait => "trait"
+        .Interface => "iface"
+        .Class => "class"
+        .Impl => "impl"
+        .Module => "mod"
+        .Const => "const"
+        .TypeAlias => "type"
+        .Test => "test"
+        .Macro => "macro"
+        .Constructor => "ctor"
+        .Destructor => "dtor"
+        .Property => "prop"
+        .Variant => "variant"
+        .Field => "field"
+        .Variable => "var"
+    }
+}
+
+pub fn SymbolKind.is_callable(k: SymbolKind) -> bool {
+    match k {
+        .Function | .Method | .Constructor | .Destructor | .Test | .Macro => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SymbolChangeKind {
+    Unchanged
+    Added
+    Modified
+    Removed
+}
+
+pub fn SymbolChangeKind.badge(k: SymbolChangeKind) -> str {
+    match k {
+        .Unchanged => " "
+        .Added => "+"
+        .Modified => "~"
+        .Removed => "-"
+    }
+}
+
+@derive(Eq, Show)
+pub struct AstSymbol {
+    pub name: str = ""
+    pub container: str = ""
+    pub kind: SymbolKind = .Function
+    pub start_line: u64 = 0
+    pub end_line: u64 = 0
+    pub signature: str = ""
+    pub change: SymbolChangeKind = .Unchanged
+    pub side: DiffSide = .New
+    pub indent: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct DefinitionMatch {
+    pub path: str = ""
+    pub line: u64 = 0
+    pub kind: SymbolKind = .Function
+    pub name: str = ""
+    pub container: str = ""
+    pub signature: str = ""
+    pub snippet: Vec<str> = []
+    pub score: i64 = 0
+    pub is_changed_file: bool = false
+}
+
+@derive(Eq, Show)
+pub struct JumpLocation {
+    pub view: WorkspaceView = .Review
+    pub path: str = ""
+    pub line: u64 = 1
+    pub side: DiffSide = .New
+}
+
+@derive(Eq, Show)
+pub struct SearchMatch {
+    pub path: str = ""
+    pub line: u64 = 0
+    pub col_start: u64 = 0
+    pub col_end: u64 = 0
+    pub text: str = ""
+    pub is_def: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct InFileMatch {
+    pub line: u64 = 0
+    pub col_start: u64 = 0
+    pub col_end: u64 = 0
+}
+
+// =============================================================================
+// Repo View: Commits, Branches, Tags, Worktrees, Blame, Dossier
+// =============================================================================
+
+@derive(Eq, Show)
+pub struct CommitSummary {
+    pub oid: str = ""
+    pub short_oid: str = ""
+    pub subject: str = ""
+    pub body: str = ""
+    pub author: str = ""
+    pub author_email: str = ""
+    pub timestamp: i64 = 0
+    pub age_label: str = ""
+    pub parents: Vec<str> = []
+    pub refs: Vec<str> = []
+    pub rename_path: str = ""
+}
+
+@derive(Eq, Show)
+pub struct CommitTrailer {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+@derive(Eq, Show)
+pub struct CommitDetail {
+    pub summary: CommitSummary = CommitSummary {}
+    pub trailers: Vec<CommitTrailer> = []
+    pub files: Vec<FileChangeStat> = []
+    pub is_merge: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefSection {
+    LocalBranch
+    RemoteBranch
+    Tag
+}
+
+@derive(Eq, Show)
+pub struct RefEntry {
+    pub full_name: str = ""
+    pub short_name: str = ""
+    pub section: RefSection = .LocalBranch
+    pub oid: str = ""
+    pub short_oid: str = ""
+    pub subject: str = ""
+    pub timestamp: i64 = 0
+    pub age_label: str = ""
+    pub is_head: bool = false
+    pub is_stale: bool = false
+    pub ahead: i64 = -1
+    pub behind: i64 = -1
+    pub tagger: str = ""
+}
+
+@derive(Eq, Show)
+pub struct WorktreeEntry {
+    pub id: str = ""
+    pub path: str = ""
+    pub branch: str = ""
+    pub head_oid: str = ""
+    pub is_main: bool = false
+    pub is_current: bool = false
+    pub is_locked: bool = false
+    pub is_prunable: bool = false
+    pub glance: ReviewGlance = ReviewGlance {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlameAge {
+    Fresh
+    Recent
+    Month
+    Year
+    Older
+}
+
+@derive(Eq, Show)
+pub struct BlameLine {
+    pub line_no: u64 = 0
+    pub commit_oid: str = ""
+    pub short_oid: str = ""
+    pub author: str = ""
+    pub timestamp: i64 = 0
+    pub age_label: str = ""
+    pub age_bucket: BlameAge = .Older
+    pub summary: str = ""
+    pub uncommitted: bool = false
+    pub starts_run: bool = false
+    pub orig_path: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ContributorStat {
+    pub name: str = ""
+    pub commits: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct FileDossier {
+    pub path: str = ""
+    pub language: str = "Plain"
+    pub triage: TriageBucket = .Source
+    pub line_count: u64 = 0
+    pub byte_size: u64 = 0
+    pub is_binary: bool = false
+    pub recent_commits: Vec<CommitSummary> = []
+    pub contributors: Vec<ContributorStat> = []
+}
+
+@derive(Eq, Show)
+pub struct RepoFileEntry {
+    pub path: str = ""
+    pub language: str = ""
+    pub is_generated: bool = false
+    pub is_changed: bool = false
+    pub change_kind: FileChangeKind = .Modified
+    pub additions: u64 = 0
+    pub deletions: u64 = 0
+}
+
+// =============================================================================
+// Preview Types (Markdown + Mermaid + Image Compare)
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AlertKind {
+    Note
+    Tip
+    Important
+    Warning
+    Caution
+}
+
+@derive(Copy, Eq, Show)
+pub enum MdBlockKind {
+    FrontMatter
+    Heading
+    Paragraph
+    Code
+    Quote
+    Alert
+    ListItem
+    TableRow
+    Rule
+    Mermaid
+    Image
+}
+
+@derive(Eq, Show)
+pub struct MdDecodedImage {
+    pub src: str = ""
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub rgba: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct MdPreviewBlock {
+    pub kind: MdBlockKind = .Paragraph
+    pub level: u64 = 0
+    pub text: str = ""
+    pub lang: str = ""
+    pub alert_kind: AlertKind = .Note
+    pub cells: Vec<str> = []
+    pub col_aligns: Vec<u8> = []
+    pub code_lines: Vec<str> = []
+    pub mermaid_nodes: u64 = 0
+    pub mermaid_edges: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageCompareMode {
+    TwoUp
+    Swipe
+    OnionSkin
+    Difference
+}
+
+pub fn ImageCompareMode.label(m: ImageCompareMode) -> str {
+    match m {
+        .TwoUp => "2-up"
+        .Swipe => "Swipe"
+        .OnionSkin => "Onion Skin"
+        .Difference => "Difference"
+    }
+}
+
+pub fn ImageCompareMode.next(m: ImageCompareMode) -> ImageCompareMode {
+    match m {
+        .TwoUp => .Swipe
+        .Swipe => .OnionSkin
+        .OnionSkin => .Difference
+        .Difference => .TwoUp
+    }
+}
+
+@derive(Eq, Show)
+pub struct ImagePreviewData {
+    pub path: str = ""
+    pub has_old: bool = false
+    pub old_w: u32 = 0
+    pub old_h: u32 = 0
+    pub old_rgba: Vec<u8> = []
+    pub has_new: bool = false
+    pub new_w: u32 = 0
+    pub new_h: u32 = 0
+    pub new_rgba: Vec<u8> = []
+    pub diff_w: u32 = 0
+    pub diff_h: u32 = 0
+    pub diff_rgba: Vec<u8> = []
+    pub diff_pixels: u64 = 0
+    pub total_pixels: u64 = 0
+    pub error: str = ""
+}
+
+// =============================================================================
+// Recent Repositories & Export
+// =============================================================================
+
+@derive(Eq, Show)
+pub struct RecentRepo {
+    pub path: str = ""
+    pub name: str = ""
+    pub branch: str = ""
+    pub opened_at: str = ""
+    pub exists: bool = true
+    pub has_review: bool = false
+    pub glance: ReviewGlance = ReviewGlance {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExportFormat {
+    AiPrompt
+    Markdown
+    Json
+}
+
+pub fn ExportFormat.label(f: ExportFormat) -> str {
+    match f {
+        .AiPrompt => "AI Prompt"
+        .Markdown => "Markdown"
+        .Json => "JSON"
+    }
+}
+
+// =============================================================================
+// Navigation, UI State, Modals, Messages & Effects
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceView {
+    Review
+    Repo
+}
+
+@derive(Copy, Eq, Show)
+pub enum MainViewMode {
+    Diff
+    Source
+    Preview
+    CommitInspector
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiffLayout {
+    Split
+    Unified
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusPane {
+    Navigator
+    Main
+    SidePanel
+}
+
+@derive(Copy, Eq, Show)
+pub struct PaneVisibility {
+    pub show_nav: bool
+    pub show_side: bool
+}
+
+pub fn FocusPane.next(p: FocusPane, vis: PaneVisibility) -> FocusPane {
+    match p {
+        .Navigator => .Main
+        .Main => if vis.show_side { .SidePanel } else if vis.show_nav { .Navigator } else { .Main }
+        .SidePanel => if vis.show_nav { .Navigator } else { .Main }
+    }
+}
+
+pub fn FocusPane.prev(p: FocusPane, vis: PaneVisibility) -> FocusPane {
+    match p {
+        .Navigator => if vis.show_side { .SidePanel } else { .Main }
+        .Main => if vis.show_nav { .Navigator } else if vis.show_side { .SidePanel } else { .Main }
+        .SidePanel => .Main
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavScope {
+    Changed
+    AllFiles
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavViewMode {
+    TriageGroups
+    DirectoryTree
+    FlatChurn
+    FlatPath
+    FlatUnreviewed
+}
+
+pub fn NavViewMode.label(m: NavViewMode) -> str {
+    match m {
+        .TriageGroups => "Triage"
+        .DirectoryTree => "Tree"
+        .FlatChurn => "Churn"
+        .FlatPath => "Path"
+        .FlatUnreviewed => "Unreviewed"
+    }
+}
+
+pub fn NavViewMode.next(m: NavViewMode) -> NavViewMode {
+    match m {
+        .TriageGroups => .DirectoryTree
+        .DirectoryTree => .FlatChurn
+        .FlatChurn => .FlatPath
+        .FlatPath => .FlatUnreviewed
+        .FlatUnreviewed => .TriageGroups
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavFilter {
+    All
+    UnreviewedOnly
+    FlaggedOrStaleOnly
+}
+
+pub fn NavFilter.label(f: NavFilter) -> str {
+    match f {
+        .All => "All"
+        .UnreviewedOnly => "Unreviewed"
+        .FlaggedOrStaleOnly => "Stale/Flagged"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RepoNavTab {
+    Files
+    Commits
+    Branches
+}
+
+pub fn RepoNavTab.next(t: RepoNavTab) -> RepoNavTab {
+    match t {
+        .Files => .Commits
+        .Commits => .Branches
+        .Branches => .Files
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SideTab {
+    Comments
+    AstSymbols
+    PrAndIssues
+    FileInfo
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsSection {
+    General
+    Appearance
+    DiffNav
+    Comments
+    ReviewQueue
+    Editor
+    Updates
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimationMode {
+    Auto
+    On
+    Off
+}
+
+pub fn AnimationMode.label(m: AnimationMode) -> str {
+    match m {
+        .Auto => "Auto (System)"
+        .On => "Always On"
+        .Off => "Off (Reduced)"
+    }
+}
+
+pub fn AnimationMode.next(m: AnimationMode) -> AnimationMode {
+    match m {
+        .Auto => .On
+        .On => .Off
+        .Off => .Auto
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnimationConfig {
+    pub mode: AnimationMode = .Auto
+    pub speed_scale: f32 = 1.0
+    pub panel_transitions: bool = true
+    pub modal_transitions: bool = true
+    pub smooth_scroll: bool = true
+    pub landing_highlight: bool = true
+}
+
+@derive(Eq, Show)
+pub struct FileTreeRow {
+    pub is_dir: bool = false
+    pub dir_path: str = ""
+    pub label: str = ""
+    pub depth: u64 = 0
+    pub file_count: u64 = 0
+    pub has_changes: bool = false
+    pub file_index: u64 = 0
+    pub path: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct CodeSelection {
+    pub active: bool = false
+    pub side: DiffSide = .New
+    pub anchor_row: u64 = 0
+    pub anchor_col: u64 = 0
+    pub head_row: u64 = 0
+    pub head_col: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScrollMetrics {
+    pub y: f32 = 0.0
+    pub viewport_h: f32 = 520.0
+    pub max_y: f32 = 0.0
+    pub visible_until_ns: u64 = 0
+    pub show_thumb: bool = true
+}
+
+// =============================================================================
+// GitHub PRs, Review Threads, Issue References, Review Queue & Auto-Updater
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CiRollup {
+    Unknown
+    None
+    Passing
+    Failing
+    Pending
+}
+
+pub fn CiRollup.badge(c: CiRollup) -> str {
+    match c {
+        .Passing => "✓"
+        .Failing => "✗"
+        .Pending => "◔"
+        .None => ""
+        .Unknown => "?"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReviewDecision {
+    None
+    Approved
+    ChangesRequested
+    ReviewRequired
+}
+
+pub fn ReviewDecision.label(d: ReviewDecision) -> str {
+    match d {
+        .None => ""
+        .Approved => "Approved"
+        .ChangesRequested => "Changes requested"
+        .ReviewRequired => "Review required"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReviewVerdict {
+    Comment
+    Approve
+    RequestChanges
+}
+
+pub fn ReviewVerdict.label(v: ReviewVerdict) -> str {
+    match v {
+        .Comment => "COMMENT"
+        .Approve => "APPROVE"
+        .RequestChanges => "REQUEST CHANGES"
+    }
+}
+
+pub fn ReviewVerdict.api_event(v: ReviewVerdict) -> str {
+    match v {
+        .Comment => "COMMENT"
+        .Approve => "APPROVE"
+        .RequestChanges => "REQUEST_CHANGES"
+    }
+}
+
+pub fn ReviewVerdict.next(v: ReviewVerdict) -> ReviewVerdict {
+    match v {
+        .Comment => .Approve
+        .Approve => .RequestChanges
+        .RequestChanges => .Comment
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommentFilter {
+    All
+    Mine
+    GitHub
+}
+
+pub fn CommentFilter.label(f: CommentFilter) -> str {
+    match f {
+        .All => "All"
+        .Mine => "Mine"
+        .GitHub => "GitHub"
+    }
+}
+
+pub fn CommentFilter.next(f: CommentFilter) -> CommentFilter {
+    match f {
+        .All => .Mine
+        .Mine => .GitHub
+        .GitHub => .All
+    }
+}
+
+@derive(Eq, Show)
+pub struct CiCheck {
+    pub name: str = ""
+    pub status: str = ""
+    pub conclusion: str = ""
+    pub details_url: str = ""
+}
+
+pub fn CiCheck.badge(c: CiCheck) -> str {
+    if c.conclusion == "success" { return "✓" }
+    if c.conclusion == "failure" || c.conclusion == "timed_out" || c.conclusion == "action_required" || c.conclusion == "error" {
+        return "✗"
+    }
+    if c.conclusion == "neutral" || c.conclusion == "skipped" || c.conclusion == "cancelled" {
+        return "–"
+    }
+    if c.status == "completed" { return "✓" }
+    "◔"
+}
+
+@derive(Eq, Show)
+pub struct PrThreadComment {
+    pub id: str = ""
+    pub author: str = ""
+    pub body: str = ""
+    pub created_at: str = ""
+    pub url: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PrReviewThread {
+    pub id: str = ""
+    pub path: str = ""
+    pub line: u64 = 0
+    pub original_line: u64 = 0
+    pub side: DiffSide = .New
+    pub is_resolved: bool = false
+    pub is_outdated: bool = false
+    pub viewer_can_resolve: bool = true
+    pub viewer_can_unresolve: bool = true
+    pub diff_hunk: str = ""
+    pub comments: Vec<PrThreadComment> = []
+}
+
+@derive(Eq, Show)
+pub struct PrReviewSummary {
+    pub id: str = ""
+    pub author: str = ""
+    pub state: str = ""
+    pub body: str = ""
+    pub submitted_at: str = ""
+    pub url: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PullRequestInfo {
+    pub present: bool = false
+    pub number: u64 = 0
+    pub host: str = "github.com"
+    pub repo_path: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub body: str = ""
+    pub author: str = ""
+    pub base_ref: str = ""
+    pub head_ref: str = ""
+    pub head_sha: str = ""
+    pub base_sha: str = ""
+    pub state: str = "open"
+    pub fetched_at: str = ""
+    pub checks: Vec<CiCheck> = []
+    pub threads: Vec<PrReviewThread> = []
+    pub reviews: Vec<PrReviewSummary> = []
+    pub conversation: Vec<PrThreadComment> = []
+}
+
+@derive(Eq, Show)
+pub struct IssueReference {
+    pub key: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub state: str = ""
+    pub source_label: str = ""
+    pub is_primary: bool = false
+    pub is_pinned: bool = false
+}
+
+@derive(Eq, Show)
+pub enum IssuePin {
+    Auto
+    Pinned { key: str }
+    Cleared
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThreadActionKind {
+    Reply
+    Resolve
+    Reopen
+}
+
+@derive(Eq, Show)
+pub struct ThreadActionDraft {
+    pub thread_id: str = ""
+    pub location: str = ""
+    pub kind: ThreadActionKind = .Reply
+    pub body: str = ""
+    pub confirming: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PublishReviewDraft {
+    pub verdict: ReviewVerdict = .Comment
+    pub summary: str = ""
+    pub inline_count: u64 = 0
+    pub note_count: u64 = 0
+    pub blocking_count: u64 = 0
+}
+
+// =============================================================================
+// Review Queue Domain Types
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum Tri {
+    Yes
+    No
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct QueueView {
+    pub name: str = ""
+    pub query: str = ""
+}
+
+@derive(Eq, Show)
+pub struct QueueLocalFacts {
+    pub known: bool = false
+    pub clone_path: str = ""
+    pub remote: str = ""
+    pub reviewed_files: u64 = 0
+    pub flagged_files: u64 = 0
+    pub open_comments: u64 = 0
+    pub unpublished_comments: u64 = 0
+    pub last_opened_head: str = ""
+}
+
+@derive(Eq, Show)
+pub struct QueueRow {
+    pub host: str = "github.com"
+    pub repo_path: str = ""
+    pub number: u64 = 0
+    pub url: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub is_bot: bool = false
+    pub is_draft: bool = false
+    pub base_ref: str = "main"
+    pub head_ref: str = ""
+    pub head_oid: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+    pub updated_age: str = ""
+    pub labels: Vec<str> = []
+    pub assignees: Vec<str> = []
+    pub has_size: bool = false
+    pub additions: u64 = 0
+    pub deletions: u64 = 0
+    pub changed_files: u64 = 0
+    pub decision: ReviewDecision = .None
+    pub review_decision: str = ""
+    pub review_requested: bool = false
+    pub directly_requested: bool = false
+    pub team_requested: str = ""
+    pub code_owner: bool = false
+    pub reviewed_by_me: bool = false
+    pub my_review_commit_oid: str = ""
+    pub threads_known: bool = false
+    pub unresolved_threads: u64 = 0
+    pub total_threads: u64 = 0
+    pub ci: CiRollup = .Unknown
+    pub local: QueueLocalFacts = QueueLocalFacts {}
+    pub body: str = ""
+    pub checks: Vec<CiCheck> = []
+    pub reviews: Vec<PrReviewSummary> = []
+    pub closing_issues: Vec<IssueReference> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnoozeUntil {
+    Changed
+    Tomorrow
+}
+
+@derive(Eq, Show)
+pub struct SnoozeEntry {
+    pub host: str = "github.com"
+    pub repo_path: str = ""
+    pub number: u64 = 0
+    pub until_changed: bool = true
+    pub updated_at: str = ""
+    pub until_epoch: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ReviewQueueConfig {
+    pub enabled: bool = false
+    pub refresh_after_minutes: u64 = 5
+    pub home_suggestions: bool = true
+    pub home_view: str = ""
+    pub home_filter: str = ""
+    pub views: Vec<QueueView> = []
+}
+
+@derive(Eq, Show)
+pub struct ReviewQueueState {
+    pub open: bool = false
+    pub show_sidebar: bool = true
+    pub account_login: str = ""
+    pub account_host: str = "github.com"
+    pub active_view_idx: u64 = 0
+    pub filter_text: str = ""
+    pub last_valid_filter: str = ""
+    pub filter_error: str = ""
+    pub save_view_open: bool = false
+    pub save_view_name: str = ""
+    pub filter_builder_open: bool = false
+    pub rows: Vec<QueueRow> = []
+    pub snoozes: Vec<SnoozeEntry> = []
+    pub selected_idx: u64 = 0
+    pub hover_row_idx: i64 = -1
+    pub hover_kind: u64 = 0
+    pub hover_x: f32 = 0.0
+    pub hover_y: f32 = 0.0
+    pub enriching_keys: Vec<str> = []
+    pub enriched_keys: Vec<str> = []
+    pub status_line: str = "Not refreshed yet"
+    pub error_banner: str = ""
+    pub refreshing: bool = false
+    pub opened_from_view: str = ""
+    pub opened_from_repo: str = ""
+    pub opened_from_number: u64 = 0
+    pub opened_from_home: bool = false
+}
+
+// =============================================================================
+// Auto-Updater Domain Types
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum UpdateCheckMode {
+    Manual
+    Auto
+}
+
+pub fn UpdateCheckMode.label(m: UpdateCheckMode) -> str {
+    match m {
+        .Manual => "Manual"
+        .Auto => "Automatic"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdateChannel {
+    Stable
+    Prerelease
+}
+
+pub fn UpdateChannel.label(c: UpdateChannel) -> str {
+    match c {
+        .Stable => "Stable"
+        .Prerelease => "Prerelease"
+    }
+}
+
+pub fn UpdateChannel.key(c: UpdateChannel) -> str {
+    match c {
+        .Stable => "stable"
+        .Prerelease => "prerelease"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum InstallCapability {
+    InPlace
+    DownloadOnly
+}
+
+pub fn InstallCapability.label(c: InstallCapability) -> str {
+    match c {
+        .InPlace => "in-place"
+        .DownloadOnly => "download-only"
+    }
+}
+
+@derive(Eq, Show)
+pub struct AvailableUpdate {
+    pub version: str = ""
+    pub channel: str = "stable"
+    pub sequence: u64 = 0
+    pub target_key: str = ""
+    pub download_url: str = ""
+    pub release_url: str = ""
+    pub size: u64 = 0
+    pub sha256: str = ""
+    pub upgrade_hint: str = ""
+}
+
+@derive(Eq, Show)
+pub enum UpdateStatus {
+    Idle
+    Checking
+    UpToDate { current_version: str }
+    Available { update: AvailableUpdate }
+    NoStableRelease { current_version: str }
+    Downloading { version: str, downloaded: u64, total: u64 }
+    Verifying { version: str }
+    ReadyToRestart { version: str, release_url: str }
+    Restarting { version: str }
+    Error { message: str }
+}
+
+pub fn UpdateStatus.is_busy(st: UpdateStatus) -> bool {
+    match st {
+        .Checking | .Downloading { .. } | .Verifying { .. } | .Restarting { .. } => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct UpdatesConfig {
+    pub check: UpdateCheckMode = .Manual
+    pub channel: UpdateChannel = .Stable
+}
+
+@derive(Eq, Show)
+pub struct UpdatesState {
+    pub current_version: str = "0.1.0"
+    pub capability: InstallCapability = .DownloadOnly
+    pub status: UpdateStatus = .Idle
+}
+
+@derive(Copy, Eq, Show)
+pub enum AboutTab {
+    About
+    Credits
+    Diagnostics
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToastLevel {
+    None
+    Info
+    Success
+    Error
+}
+
+/// Active modal overlay.
+@derive(Copy, Eq, Show)
+pub enum ActiveModal {
+    None
+    CommandPalette
+    ThemeStudio
+    CommentComposer
+    RepoSearch
+    PeekDefinition
+    WorktreeSwitcher
+    ExportReview
+    OpenPullRequest
+    PublishReview
+    ThreadAction
+    SnoozePrompt
+    Settings
+    About
+    UnsavedConfirm
+}
+
+/// Comment composer draft state.
+@derive(Eq, Show)
+pub struct CommentDraft {
+    pub editing_id: i64 = 0
+    pub path: str = ""
+    pub anchor_kind: AnchorKind = .Line
+    pub side: DiffSide = .New
+    pub start_line: u64 = 0
+    pub end_line: u64 = 0
+    pub hunk_hash: str = ""
+    pub label: str = "comment"
+    pub blocking: bool = false
+    pub blocking_overridden: bool = false
+    pub body: str = ""
+    pub snippet: str = ""
+}
+
+/// Settings configuration.
+@derive(Eq, Show)
+pub struct AppSettings {
+    pub remember_recent: bool = true
+    pub open_side_panel_default: bool = true
+    pub context_lines: u64 = 3
+    pub ignore_whitespace: bool = false
+    pub overview_rail: bool = true
+    pub code_font_size: f32 = 12.0
+    pub editor_command: str = "code --goto {path}:{line}"
+    pub animations: AnimationConfig = AnimationConfig {}
+    pub custom_labels: Vec<CommentLabelDef> = []
+    pub review_queue: ReviewQueueConfig = ReviewQueueConfig {}
+    pub updates: UpdatesConfig = UpdatesConfig {}
+}
+
+/// Complete GlintDiff application state (pure TEA model).
+pub struct AppState {
+    // Repository & review context
+    pub repo_open: bool = false
+    pub show_start_page: bool = false
+    pub repo_root: str = ""
+    pub repo_name: str = ""
+    pub git_common_dir: str = ""
+    pub branch_name: str = ""
+    pub base_ref: str = "main"
+    pub head_oid: str = ""
+    pub merge_base_oid: str = ""
+    pub session_id: i64 = 0
+    pub diff_target: DiffTarget = .BranchAndWorkingTree
+    pub browsing_ref: str = ""
+    pub dirty_banner: str = ""
+
+    // Workspace view & framing
+    pub workspace_view: WorkspaceView = .Review
+    pub main_mode: MainViewMode = .Diff
+    pub diff_layout: DiffLayout = .Split
+    pub focus_pane: FocusPane = .Main
+    pub show_nav: bool = true
+    pub show_side: bool = true
+    pub nav_width_pct: u64 = 20
+    pub side_width_pct: u64 = 23
+    pub nav_width_pt: f32 = 290.0
+    pub side_width_pt: f32 = 310.0
+    pub rq_views_width_pt: f32 = 215.0
+    pub rq_detail_width_pt: f32 = 380.0
+    pub win_w_pt: f32 = 1440.0
+    pub win_h_pt: f32 = 900.0
+    pub drag_anchor_w: f32 = 290.0
+
+    // Live background activity & loading indicators
+    pub in_flight_ops: u64 = 0
+    pub activity_label: str = ""
+    pub diff_loading: bool = false
+    pub file_loading: bool = false
+
+    // Theme & Accent
+    pub theme_mode: ThemeMode = .Dark
+    pub accent: AccentPreset = .Indigo
+
+    // Navigator state (Review View)
+    pub nav_scope: NavScope = .Changed
+    pub nav_view_mode: NavViewMode = .TriageGroups
+    pub nav_filter: NavFilter = .All
+    pub collapsed_buckets: Vec<TriageBucket> = [.GeneratedOrBinary]
+    pub collapsed_dirs: Vec<str> = []
+    pub changed_files: Vec<FileChangeStat> = []
+    pub selected_file_path: str = ""
+    pub nav_cursor: u64 = 0
+
+    // Navigator state (Repo View)
+    pub repo_nav_tab: RepoNavTab = .Files
+    pub repo_files: Vec<RepoFileEntry> = []
+    pub repo_path_filter: str = ""
+    pub repo_lang_filter: str = ""
+    pub repo_hide_generated: bool = false
+    pub commits: Vec<CommitSummary> = []
+    pub commit_filter: str = ""
+    pub commit_hide_merges: bool = false
+    pub commit_file_history_path: str = ""
+    pub commit_all_branches: bool = false
+    pub commit_cursor: u64 = 0
+    pub selected_commit: CommitDetail = CommitDetail {}
+    pub refs: Vec<RefEntry> = []
+    pub ref_filter: str = ""
+    pub ref_cursor: u64 = 0
+    pub worktrees: Vec<WorktreeEntry> = []
+    pub worktree_cursor: u64 = 0
+
+    // Main pane: Diff, Source, Blame, Previews, Overview Rail
+    pub diff_opts: DiffOptions = DiffOptions {}
+    pub current_diff: FileDiff = FileDiff {}
+    pub source_lines: Vec<SourceLine> = []
+    pub blame_enabled: bool = false
+    pub blame_lines: Vec<BlameLine> = []
+    pub cursor_row: u64 = 0
+    pub cursor_line: u64 = 1
+    pub cursor_side: DiffSide = .New
+    pub landing_line: u64 = 0
+    pub landing_side: DiffSide = .New
+    pub scroll_row: u64 = 0
+    pub pending_scroll_to_row: i64 = -1
+    pub pending_scroll_ensure: bool = false
+    pub pending_jump_active: bool = false
+    pub pending_jump_line: u64 = 0
+    pub pending_jump_side: DiffSide = .New
+    pub code_sel: CodeSelection = CodeSelection {}
+    pub nav_scroll: ScrollMetrics = ScrollMetrics {}
+    pub main_scroll: ScrollMetrics = ScrollMetrics {}
+    pub main_h_scroll: ScrollMetrics = ScrollMetrics {}
+    pub max_code_cols: u64 = 0
+    pub always_show_scrollbars: bool = false
+    pub side_scroll: ScrollMetrics = ScrollMetrics {}
+    pub rq_list_scroll: ScrollMetrics = ScrollMetrics {}
+    pub rq_detail_scroll: ScrollMetrics = ScrollMetrics {}
+    pub main_pane_w_pt: f32 = 0.0
+    pub main_pane_h_pt: f32 = 0.0
+    pub loading_commit_oid: str = ""
+    pub commit_cache: Vec<CommitDetail> = []
+    pub overview_marks: OverviewMarks = OverviewMarks {}
+    pub md_preview: Vec<MdPreviewBlock> = []
+    pub md_images: Vec<MdDecodedImage> = []
+    pub image_preview: ImagePreviewData = ImagePreviewData {}
+    pub image_compare_mode: ImageCompareMode = .TwoUp
+    pub image_swipe_pct: u64 = 50
+    pub image_onion_pct: u64 = 50
+    pub image_zoom_pct: u64 = 100
+
+    // In-file Find (Source view)
+    pub find_open: bool = false
+    pub find_query: str = ""
+    pub find_regex: bool = false
+    pub find_case: bool = false
+    pub find_matches: Vec<InFileMatch> = []
+    pub find_index: u64 = 0
+
+    // Side panel: Comments, AST Symbols, File Info
+    pub review_side_tab: SideTab = .Comments
+    pub repo_side_tab: SideTab = .AstSymbols
+    pub comments: Vec<ReviewComment> = []
+    pub comment_cursor: u64 = 0
+    pub symbols: Vec<AstSymbol> = []
+    pub symbol_filter: str = ""
+    pub symbol_cursor: u64 = 0
+    pub file_dossier: FileDossier = FileDossier {}
+
+    // Jump history & Definitions
+    pub jump_back: Vec<JumpLocation> = []
+    pub jump_forward: Vec<JumpLocation> = []
+    pub peek_matches: Vec<DefinitionMatch> = []
+    pub peek_cursor: u64 = 0
+
+    // Modals & Search & Export & Recent
+    pub modal: ActiveModal = .None
+    pub palette_query: str = ""
+    pub palette_cursor: u64 = 0
+    pub comment_draft: CommentDraft = CommentDraft {}
+    pub search_query: str = ""
+    pub search_regex: bool = false
+    pub search_case: bool = false
+    pub search_is_refs: bool = false
+    pub search_symbol: str = ""
+    pub search_results: Vec<SearchMatch> = []
+    pub search_cursor: u64 = 0
+    pub search_status: str = ""
+    pub export_format: ExportFormat = .AiPrompt
+    pub export_include_resolved: bool = false
+    pub export_preview: str = ""
+    pub settings: AppSettings = AppSettings {}
+    pub settings_section: SettingsSection = .General
+    pub settings_search: str = ""
+    pub settings_modified_only: bool = false
+    pub label_draft_name: str = ""
+    pub label_draft_blocking: bool = false
+    pub label_draft_color: str = "accent"
+    pub label_editing_name: str = ""
+    pub label_form_open: bool = false
+    pub label_draft_error: str = ""
+    pub view_draft_name: str = ""
+    pub view_draft_query: str = ""
+    pub view_editing_idx: i64 = -1
+    pub view_form_open: bool = false
+    pub view_draft_error: str = ""
+    pub view_editor_notice: str = ""
+    pub about_tab: AboutTab = .About
+    pub recent_repos: Vec<RecentRepo> = []
+    pub start_cursor: u64 = 0
+    pub pending_repo_switch: str = ""
+
+    // GitHub PR, Review Threads, Issue References, Review Queue & Auto-Updater
+    pub pull_request: PullRequestInfo = PullRequestInfo {}
+    pub comment_filter: CommentFilter = .All
+    pub folded_threads: Vec<str> = []
+    pub issues: Vec<IssueReference> = []
+    pub issue_pin: IssuePin = .Auto
+    pub pr_input_text: str = ""
+    pub pr_error_text: str = ""
+    pub publish_draft: PublishReviewDraft = PublishReviewDraft {}
+    pub thread_action_draft: ThreadActionDraft = ThreadActionDraft {}
+    pub snooze_target_repo: str = ""
+    pub snooze_target_number: u64 = 0
+    pub snooze_target_host: str = "github.com"
+    pub snooze_target_updated_at: str = ""
+    pub snooze_choice: SnoozeUntil = .Changed
+    pub review_queue: ReviewQueueState = ReviewQueueState {}
+    pub updates: UpdatesState = UpdatesState {}
+
+    // Status & Toast
+    pub status_message: str = ""
+    pub toast_level: ToastLevel = .None
+    pub toast_text: str = ""
+    pub error_text: str = ""
+}
+
+/// All user and background events handled by `glintdiff.state.reduce`.
+pub enum Msg {
+    // Repository & Target Lifecycle
+    OpenRepoPath { path: str }
+    PickRepoDialog
+    CloseRepo
+    ToggleStartPage
+    RemoveRecentRepo { path: str }
+    ClearRecentRepos
+    ReloadRepo
+    SetDiffTarget { target: DiffTarget }
+    ReturnToWorkingTree
+    SwitchWorktree { path: str }
+    CompareWorktree { branch: str, name: str }
+
+    // Loaded data responses from IO/Git/SQLite layer
+    RepoLoaded {
+        repo_root: str
+        repo_name: str
+        git_common_dir: str
+        branch_name: str
+        base_ref: str
+        head_oid: str
+        merge_base_oid: str
+        session_id: i64
+        changed_files: Vec<FileChangeStat>
+        repo_files: Vec<RepoFileEntry>
+        comments: Vec<ReviewComment>
+        commits: Vec<CommitSummary>
+        refs: Vec<RefEntry>
+        worktrees: Vec<WorktreeEntry>
+    }
+    FileDiffLoaded {
+        diff: FileDiff
+        source_lines: Vec<SourceLine>
+        symbols: Vec<AstSymbol>
+        overview: OverviewMarks
+        dossier: FileDossier
+        md_preview: Vec<MdPreviewBlock>
+        md_images: Vec<MdDecodedImage>
+        image_preview: ImagePreviewData
+    }
+    DiffTargetReloaded {
+        target: DiffTarget
+        changed_files: Vec<FileChangeStat>
+        comments: Vec<ReviewComment>
+    }
+    FileDossierLoaded { path: str, dossier: FileDossier }
+    SettingsLoaded { settings: AppSettings, theme_mode: ThemeMode, accent: AccentPreset }
+    BlameLoaded { lines: Vec<BlameLine> }
+    CommitDetailLoaded { detail: CommitDetail }
+    SearchResultsLoaded { results: Vec<SearchMatch>, status: str }
+    DefinitionsLoaded { matches: Vec<DefinitionMatch>, peek: bool }
+    CommentsUpdated { comments: Vec<ReviewComment>, changed_files: Vec<FileChangeStat> }
+    ExportRendered { text: str }
+    RecentReposLoaded { repos: Vec<RecentRepo> }
+    OpFailed { message: str }
+
+    // Workspace View & Layout
+    SetWorkspaceView { view: WorkspaceView }
+    ToggleWorkspaceView
+    SetMainMode { mode: MainViewMode }
+    ToggleSourceDiff
+    TogglePreview
+    ToggleDiffLayout
+    ToggleIgnoreWhitespace
+    ToggleExpandAllContext
+    ExpandGap { gap_index: u64 }
+    ToggleNavPane
+    ToggleSidePane
+    FocusNextPane
+    FocusPrevPane
+    SetFocusPane { pane: FocusPane }
+    SetSideTab { tab: SideTab }
+    CycleSideTab { forward: bool }
+    NudgeNavWidth { delta: i64 }
+    NudgeSideWidth { delta: i64 }
+    StartNavSplitDrag
+    DragNavWidth { dx: f32 }
+    ResetNavWidth
+    StartSideSplitDrag
+    DragSideWidth { dx: f32 }
+    ResetSideWidth
+    StartRqViewsSplitDrag
+    DragRqViewsWidth { dx: f32 }
+    ResetRqViewsWidth
+    StartRqDetailSplitDrag
+    DragRqDetailWidth { dx: f32 }
+    ResetRqDetailWidth
+    ScrollPaneToRatio { pane: str, ratio: f32 }
+    WheelScrollPane { pane: str, dy: f32, precise: bool }
+    ScrollCodeHBy { dx: f32 }
+    ScrollCodeHToRatio { ratio: f32 }
+    StartCodeSelection { row: u64, col: u64, side: DiffSide, extend: bool }
+    UpdateCodeSelection { row: u64, col: u64 }
+    ClearCodeSelection
+    CopyCodeSelection
+
+    // Theme & Accent
+    SetThemeMode { mode: ThemeMode }
+    CycleThemeMode
+    SetAccent { accent: AccentPreset }
+    CycleAccent
+    OpenThemeStudio
+
+    // Navigator controls
+    SetNavScope { scope: NavScope }
+    ToggleNavScope
+    CycleNavViewMode
+    SetNavFilter { filter: NavFilter }
+    ToggleBucketCollapse { bucket: TriageBucket }
+    ToggleDirCollapse { dir: str }
+    SelectFile { path: str }
+    SetRepoNavTab { tab: RepoNavTab }
+    CycleRepoNavTab
+    SetRepoPathFilter { query: str }
+    CycleRepoLangFilter
+    ToggleRepoHideGenerated
+    SetCommitFilter { query: str }
+    ToggleCommitHideMerges
+    ToggleCommitAllBranches
+    OpenFileHistory { path: str }
+    OpenCommitInspector { oid: str }
+    SetRefFilter { query: str }
+    BrowseRef { rev: str, label: str }
+    CompareRefWithBase { rev: str, label: str }
+    ViewRefCommits { rev: str }
+
+    // Movement & Diff/Source interaction
+    MoveCursor { delta: i64 }
+    PageMove { delta: i64 }
+    JumpTop
+    JumpBottom
+    NextHunk
+    PrevHunk
+    ClickDiffRow { row: u64, line: u64, side: DiffSide }
+    JumpOverviewFraction { pct: u64 }
+    JumpToReviewFromSource { line: u64 }
+    ToggleBlame
+    PeelBlameParent
+    GoToDefinition
+    PeekDefinition
+    FindReferences
+    JumpBack
+    JumpForward
+    OpenInEditor
+
+    // Review marks & Comments
+    ToggleFileReviewed
+    CycleFileStatus
+    ToggleHunkReviewed { hunk_index: u64 }
+    FlagHunk { hunk_index: u64 }
+    OpenCommentComposer { kind: AnchorKind, line: u64, side: DiffSide, hunk_hash: str }
+    EditComment { comment_id: i64 }
+    CommentBodyChanged { body: str }
+    CommentSelectLabel { label: str }
+    CommentCycleLabel
+    CommentToggleBlocking
+    SubmitComment
+    ResolveComment { comment_id: i64 }
+    ReopenComment { comment_id: i64 }
+    DeleteComment { comment_id: i64 }
+    ToggleCommentFold { comment_id: i64 }
+    JumpToComment { comment_id: i64 }
+
+    // AST Symbols
+    SetSymbolFilter { query: str }
+    JumpToSymbol { index: u64 }
+
+    // In-File Find
+    OpenInFileFind
+    CloseInFileFind
+    SetFindQuery { query: str }
+    ToggleFindRegex
+    ToggleFindCase
+    NextFindMatch
+    PrevFindMatch
+
+    // Image Preview Controls
+    SetImageCompareMode { mode: ImageCompareMode }
+    CycleImageCompareMode
+    NudgeImageSlider { delta: i64 }
+    DragImageSwipe { pct: u64 }
+    DragImageOnion { pct: u64 }
+    SetImageZoom { pct: u64 }
+
+    // Modals: Palette, Search, Export, Settings, Worktrees, About, Unsaved
+    OpenCommandPalette
+    PaletteQueryChanged { query: str }
+    PaletteMove { delta: i64 }
+    PaletteAccept
+    OpenRepoSearch
+    SearchQueryChanged { query: str }
+    ToggleSearchRegex
+    ToggleSearchCase
+    RunRepoSearch
+    SearchAccept
+    OpenWorktreeSwitcher
+    OpenExportModal
+    SetExportFormat { format: ExportFormat }
+    ToggleExportResolved
+    CopyExport
+    SaveExportDialog
+    OpenSettings
+    OpenQueueViewEditor
+    SetSettingsSection { section: SettingsSection }
+    SetSettingsSearch { query: str }
+    ToggleSettingsModifiedOnly
+    ToggleSettingOverviewRail
+    ToggleSettingRememberRecent
+    ToggleSettingSideDefault
+    NudgeContextLines { delta: i64 }
+    NudgeCodeFontSize { delta: f32 }
+    SetEditorCommand { cmd: str }
+    SetAnimationMode { mode: AnimationMode }
+    SetAnimationSpeed { scale: f32 }
+    ToggleAnimPanels
+    ToggleAnimModals
+    ToggleAnimSmoothScroll
+    ToggleAnimLandingHighlight
+    LabelDraftNameChanged { text: str }
+    LabelDraftToggleBlocking
+    LabelDraftCycleColor
+    StartAddCustomLabel
+    EditCustomLabel { name: str }
+    SubmitCustomLabel
+    DeleteCustomLabel { name: str }
+    CancelLabelEdit
+    ResetCustomLabels
+    ViewDraftNameChanged { text: str }
+    ViewDraftQueryChanged { text: str }
+    EditQueueView { idx: u64 }
+    MoveQueueView { idx: u64, delta: i64 }
+    DeleteQueueView { idx: u64 }
+    SubmitQueueView
+    CancelQueueViewEdit
+    SetQueueHomeView { name: str }
+    SetQueueHomeFilter { text: str }
+    ResetSettingsDefaults
+    ModalMove { delta: i64 }
+    ModalAccept
+    PollAsync
+    OpenAbout
+    SetAboutTab { tab: AboutTab }
+    // GitHub PRs, Review Threads, Issue Pinning, Review Queue & Auto-Updater
+    OpenPrModal
+    PrInputChanged { text: str }
+    SubmitOpenPr
+    SyncPullRequest
+    PullRequestLoaded { pr: PullRequestInfo, issues: Vec<IssueReference> }
+    CycleCommentFilter
+    SetCommentFilter { filter: CommentFilter }
+    ToggleThreadFold { thread_id: str }
+    OpenThreadReply { thread_id: str, location: str }
+    ThreadReplyChanged { body: str }
+    ConfirmThreadAction { thread_id: str, location: str, kind: ThreadActionKind }
+    SubmitThreadAction
+    OpenPublishReviewModal
+    CyclePublishVerdict
+    PublishSummaryChanged { text: str }
+    SubmitPublishReview
+    PinPrimaryIssue { key: str }
+    ClearPrimaryIssue
+    AutoPrimaryIssue
+    OpenExternalUrl { url: str }
+
+    // Review Queue
+    ToggleReviewQueuePage
+    EnableReviewQueue
+    DisableReviewQueue
+    RefreshReviewQueue
+    ReviewQueueLoaded { account_login: str, account_host: str, rows: Vec<QueueRow>, snoozes: Vec<SnoozeEntry>, status_line: str, error: str }
+    SelectQueueView { idx: u64 }
+    CycleQueueView { forward: bool }
+    SetQueueFilter { query: str }
+    ToggleQueueSidebar
+    ToggleQueueFilterBuilder
+    ToggleQueueFilterChip { term: str }
+    OpenSaveQueueView
+    SaveQueueViewNameChanged { name: str }
+    CommitSaveQueueView
+    CancelSaveQueueView
+    SelectQueueRow { idx: u64 }
+    QueueHoverRow { row_idx: i64, kind: u64, x: f32, y: f32 }
+    QueueHoverLeave { row_idx: i64 }
+    QueueRowEnriched { repo_path: str, number: u64, enriched: Option<QueueRow>, error: str }
+    OpenQueueRow { idx: u64, from_home: bool }
+    NextInReviewQueue
+    OpenSnoozePrompt { host: str, repo_path: str, number: u64, updated_at: str }
+    SetSnoozeChoice { choice: SnoozeUntil }
+    ConfirmSnooze
+    UnsnoozeRow { host: str, repo_path: str, number: u64 }
+    ToggleQueueHomeSuggestions
+    StepQueueHomeView { forward: bool }
+    StartAddQueueView
+    ToggleViewDraftChip { term: str }
+    NudgeQueueRefreshMinutes { delta: i64 }
+    RestoreBuiltinQueueViews
+
+    // Auto-Updater
+    SetUpdateCheckMode { mode: UpdateCheckMode }
+    SetUpdateChannel { channel: UpdateChannel }
+    CheckForUpdates
+    UpdateStatusChanged { status: UpdateStatus }
+    RestartToUpdate
+
+    ConfirmDiscardAndProceed
+    CloseModal
+    DismissToast
+    Quit
+}
+
+/// Side effects requested by `glintdiff.state.reduce` and executed by the runtime shell.
+pub enum AppEffect {
+    LoadRepo { path: str, target: DiffTarget, base_override: str }
+    ReloadDiffTarget { target: DiffTarget }
+    LoadFileDiff { path: str }
+    LoadFileDossier { path: str }
+    LoadBlame { path: str, rev: str }
+    LoadCommitDetail { oid: str }
+    MarkFile { path: str, status: ReviewStatus }
+    MarkHunk { path: str, hunk_hash: str, status: ReviewStatus }
+    SaveComment { draft: CommentDraft }
+    SetCommentState { comment_id: i64, state: CommentState }
+    DeleteComment { comment_id: i64 }
+    SetCommentFold { comment_id: i64, collapsed: i64 }
+    RunRepoSearch { query: str, is_regex: bool, case_sensitive: bool, is_refs: bool, symbol: str }
+    FindDefinitions { symbol: str, path: str, peek: bool }
+    RenderExport { format: ExportFormat, include_resolved: bool }
+    CopyText { text: str, label: str }
+    SaveTextDialog { text: str, suggested_name: str }
+    OpenRepoFolderDialog
+    OpenInEditor { path: str, line: u64 }
+    LoadRecentRepos
+    SaveRecentRepo { path: str }
+    RemoveRecentRepo { path: str }
+    ClearRecentRepos
+    OpenPullRequestRef { raw_ref: str }
+    SyncPullRequest { repo_root: str, branch_name: str, pr_number: u64 }
+    ExecuteThreadAction { draft: ThreadActionDraft }
+    PublishPullRequestReview { draft: PublishReviewDraft }
+    RefreshReviewQueue { view_idx: u64 }
+    EnrichQueueRow { host: str, repo_path: str, number: u64 }
+    SaveQueueSnoozes { snoozes: Vec<SnoozeEntry> }
+    OpenUrl { url: str }
+    RunUpdateCheck { channel: UpdateChannel, current_version: str }
+    LoadSettings
+    SaveSettings { settings: AppSettings, theme_mode: ThemeMode, accent: AccentPreset }
+    ScrollPaneRatio { pane: str, ratio: f32 }
+    ScrollPaneBy { pane: str, dy: f32, precise: bool }
+    Quit
+}

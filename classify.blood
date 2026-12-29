@@ -1,0 +1,620 @@
+namespace glintdiff.classify
+
+// =============================================================================
+// .gitattributes Parsing & Glob Matching
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AttrSetting {
+    None
+    True
+    False
+    Unspecified
+}
+
+@derive(Eq, Show)
+pub struct GitAttrRule {
+    pub pattern: str = ""
+    pub has_slash: bool = false
+    pub generated: AttrSetting = .None
+    pub vendored: AttrSetting = .None
+    pub documentation: AttrSetting = .None
+    pub binary: AttrSetting = .None
+}
+
+@derive(Eq, Show)
+pub struct GitAttributes {
+    pub rules: Vec<GitAttrRule> = []
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn split_ws_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') {
+            i += 1
+        }
+        if i >= n { break }
+        if line.byte(i) == '"' {
+            let start = i + 1
+            i += 1
+            while i < n && line.byte(i) != '"' {
+                if line.byte(i) == '\\' && i + 1 < n { i += 2 } else { i += 1 }
+            }
+            let seg: view str = line[start..i]
+            out.push(seg.to_owned())
+            if i < n { i += 1 }
+        } else {
+            let start = i
+            while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\r' {
+                i += 1
+            }
+            let seg: view str = line[start..i]
+            out.push(seg.to_owned())
+        }
+    }
+    out
+}
+
+priv fn apply_attr_token(mut rule: GitAttrRule, tok: str) {
+    if tok.is_empty() { return }
+    let setting: AttrSetting = .True
+    let name = tok.clone()
+    if tok.byte(0) == '-' {
+        setting = .False
+        let tail: view str = tok[1..]
+        name = tail.to_owned()
+    } else if tok.byte(0) == '!' {
+        setting = .Unspecified
+        let tail: view str = tok[1..]
+        name = tail.to_owned()
+    } else {
+        let eq_pos = tok.len()
+        for i in 0..tok.len() {
+            if tok.byte(i) == '=' {
+                eq_pos = i
+                break
+            }
+        }
+        if eq_pos < tok.len() {
+            let lhs: view str = tok[0..eq_pos]
+            let rhs: view str = tok[eq_pos + 1..]
+            name = lhs.to_owned()
+            let val = to_ascii_lower(rhs.to_owned())
+            if val == "true" {
+                setting = .True
+            } else if val == "false" {
+                setting = .False
+            } else {
+                return
+            }
+        }
+    }
+    if name == "linguist-generated" {
+        rule.generated = setting
+    } else if name == "linguist-vendored" {
+        rule.vendored = setting
+    } else if name == "linguist-documentation" {
+        rule.documentation = setting
+    } else if name == "binary" {
+        rule.binary = setting
+    }
+}
+
+priv fn rule_has_any_attr(rule: GitAttrRule) -> bool {
+    !(rule.generated is .None)
+        || !(rule.vendored is .None)
+        || !(rule.documentation is .None)
+        || !(rule.binary is .None)
+}
+
+/// Parses `.gitattributes` content for `linguist-generated`, `linguist-vendored`,
+/// `linguist-documentation`, and `binary` rules (`attr`, `-attr`, `!attr`, `attr=true|false`).
+pub fn parse_gitattributes(content: str) -> GitAttributes {
+    let rules: Vec<GitAttrRule> = []
+    let lines = glintdiff.diff_engine.split_lines(content)
+    for li in 0..lines.len() {
+        let trimmed = lines[li].trim()
+        if trimmed.is_empty() || trimmed.byte(0) == '#' { continue }
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() < 2 { continue }
+        let raw_pat = toks[0].clone()
+        if raw_pat.is_empty() || raw_pat.byte(0) == '!' { continue }
+        let has_slash = raw_pat.contains("/")
+        let pat = if raw_pat.byte(0) == '/' {
+            let tail: view str = raw_pat[1..]
+            tail.to_owned()
+        } else {
+            raw_pat
+        }
+        if pat.is_empty() { continue }
+        let rule = GitAttrRule { pattern: pat, has_slash }
+        for ti in 1..toks.len() {
+            apply_attr_token(mut rule, toks[ti])
+        }
+        if rule_has_any_attr(rule) {
+            rules.push(move rule)
+        }
+    }
+    GitAttributes { rules: move rules }
+}
+
+priv fn read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes))
+        .Err(_) => .None
+    }
+}
+
+/// Loads `<workdir>/.gitattributes` followed by `<git_dir>/info/attributes` (later rules win).
+pub fn load_gitattributes(workdir: str, git_dir: str) -> GitAttributes needs { std.sys.Fs } {
+    let rules: Vec<GitAttrRule> = []
+    if !workdir.is_empty() {
+        let p = std.path.join(workdir, ".gitattributes")
+        if read_optional_file(p) is .Some(text) {
+            let parsed = parse_gitattributes(text)
+            for i in 0..parsed.rules.len() {
+                rules.push(parsed.rules[i].clone())
+            }
+        }
+    }
+    if !git_dir.is_empty() {
+        let info_dir = std.path.join(git_dir, "info")
+        let p = std.path.join(info_dir, "attributes")
+        if read_optional_file(p) is .Some(text) {
+            let parsed = parse_gitattributes(text)
+            for i in 0..parsed.rules.len() {
+                rules.push(parsed.rules[i].clone())
+            }
+        }
+    }
+    GitAttributes { rules: move rules }
+}
+
+/// Glob matching supporting `*` (0+ chars) and `?` (1 char).
+priv fn glob_matches(pat: str, text: str) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0
+
+    while ti < tn {
+        if pi < pn && pat.byte(pi) == '*' {
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        } else if pi < pn && (pat.byte(pi) == '?' || pat.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if star_pi != std.u64.MAX {
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pn
+}
+
+priv fn strip_leading_slash(path: str) -> str {
+    let i: u64 = 0
+    while i < path.len() && path.byte(i) == '/' { i += 1 }
+    let seg: view str = path[i..]
+    seg.to_owned()
+}
+
+priv fn path_basename(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' || path.byte(i - 1) == '\\' {
+            let seg: view str = path[i..]
+            return seg.to_owned()
+        }
+        i -= 1
+    }
+    path.clone()
+}
+
+priv fn apply_setting(cur: Option<bool>, s: AttrSetting) -> Option<bool> {
+    match s {
+        .None => cur
+        .True => .Some(true)
+        .False => .Some(false)
+        .Unspecified => .None
+    }
+}
+
+@derive(Copy, Eq)
+priv struct EvalAttrs {
+    priv generated: Option<bool> = .None
+    priv vendored: Option<bool> = .None
+    priv documentation: Option<bool> = .None
+    priv binary: Option<bool> = .None
+}
+
+priv fn eval_gitattributes(attrs: GitAttributes, path: str) -> EvalAttrs {
+    let res = EvalAttrs {}
+    if attrs.rules.is_empty() { return res }
+    let norm_path = strip_leading_slash(path)
+    let base = path_basename(norm_path)
+    for r in attrs.rules {
+        let matched = if r.has_slash {
+            glob_matches(r.pattern, norm_path)
+        } else {
+            glob_matches(r.pattern, base)
+        }
+        if matched {
+            res.generated = apply_setting(res.generated, r.generated)
+            res.vendored = apply_setting(res.vendored, r.vendored)
+            res.documentation = apply_setting(res.documentation, r.documentation)
+            res.binary = apply_setting(res.binary, r.binary)
+        }
+    }
+    res
+}
+
+// =============================================================================
+// Heuristic Path Classification (Exact Rust GlintDiff Precedence)
+// =============================================================================
+
+priv fn split_segments_lower(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || path.byte(i) == '/' || path.byte(i) == '\\' {
+            if i > start {
+                let seg: view str = path[start..i]
+                out.push(to_ascii_lower(seg.to_owned()))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn path_ext_lower(base_lower: str) -> str {
+    let i = base_lower.len()
+    while i > 0 {
+        if base_lower.byte(i - 1) == '.' {
+            if i == 1 { return "" }
+            let seg: view str = base_lower[i..]
+            return seg.to_owned()
+        }
+        i -= 1
+    }
+    ""
+}
+
+/// Returns true if `path` matches known lockfiles, generated file suffixes, or vendored/generated directories.
+pub fn is_generated_or_lockfile(path: str) -> bool {
+    let segs = split_segments_lower(path)
+    if segs.is_empty() { return false }
+    let base = segs[segs.len() - 1].clone()
+
+    // Exact lockfile basenames
+    if base == "cargo.lock"
+        || base == "package-lock.json"
+        || base == "yarn.lock"
+        || base == "pnpm-lock.yaml"
+        || base == "bun.lock"
+        || base == "bun.lockb"
+        || base == "poetry.lock"
+        || base == "uv.lock"
+        || base == "pipfile.lock"
+        || base == "gemfile.lock"
+        || base == "composer.lock"
+        || base == "go.sum"
+        || base == "flake.lock"
+        || base == "mix.lock"
+        || base == "podfile.lock"
+        || base == "pubspec.lock"
+        || base == "paket.lock"
+        || base == "gradle.lockfile"
+        || base == "package.resolved"
+        || base == "package.lock"
+        || base == "npm-shrinkwrap.json"
+        || base == "shrinkwrap.json" {
+        return true
+    }
+
+    // Generated / minified / snapshot / protobuf suffixes
+    if base.ends_with(".min.js")
+        || base.ends_with(".min.css")
+        || base.ends_with(".min.mjs")
+        || base.ends_with(".bundle.js")
+        || base.ends_with(".js.map")
+        || base.ends_with(".css.map")
+        || base.ends_with(".d.ts.map")
+        || base.ends_with(".snap")
+        || base.ends_with(".pb.go")
+        || base.ends_with(".pb.rs")
+        || base.ends_with(".pb.cc")
+        || base.ends_with(".pb.h")
+        || base.ends_with("_pb2.py")
+        || base.ends_with("_pb2.pyi")
+        || base.ends_with(".g.dart")
+        || base.ends_with(".freezed.dart")
+        || base.contains(".generated.")
+        || base.contains(".gen.") {
+        return true
+    }
+
+    // Vendored / generated / snapshot directory segments
+    for s in segs {
+        if s == "vendor"
+            || s == "third_party"
+            || s == "third-party"
+            || s == "node_modules"
+            || s == "dist"
+            || s == "generated"
+            || s == "__snapshots__" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_doc_path(segs: [str], base_lower: str, ext: str) -> bool {
+    if ext == "md"
+        || ext == "markdown"
+        || ext == "mdx"
+        || ext == "rst"
+        || ext == "adoc"
+        || ext == "asciidoc"
+        || ext == "txt"
+        || ext == "org" {
+        return true
+    }
+    if base_lower == "readme"
+        || base_lower == "changelog"
+        || base_lower == "changes"
+        || base_lower == "contributing"
+        || base_lower == "license"
+        || base_lower == "licence"
+        || base_lower == "notice"
+        || base_lower == "authors"
+        || base_lower == "copying"
+        || base_lower == "security"
+        || base_lower == "decisions"
+        || base_lower.starts_with("readme.")
+        || base_lower.starts_with("changelog.")
+        || base_lower.starts_with("license.")
+        || base_lower.starts_with("licence.")
+        || base_lower.starts_with("contributing.") {
+        return true
+    }
+    if segs.len() > 1 {
+        for i in 0..segs.len() - 1 {
+            if segs[i] == "docs" || segs[i] == "doc" || segs[i] == "documentation" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_config_or_build_path(segs: [str], base_lower: str, ext: str) -> bool {
+    if base_lower == "cargo.toml"
+        || base_lower == "package.json"
+        || base_lower == "package.blood"
+        || base_lower == "workspace.blood"
+        || base_lower == "tsconfig.json"
+        || base_lower == "jsconfig.json"
+        || base_lower == "pyproject.toml"
+        || base_lower == "setup.py"
+        || base_lower == "setup.cfg"
+        || base_lower == "makefile"
+        || base_lower == "gnumakefile"
+        || base_lower == "cmakelists.txt"
+        || base_lower == "dockerfile"
+        || base_lower == "docker-compose.yml"
+        || base_lower == "docker-compose.yaml"
+        || base_lower == "compose.yml"
+        || base_lower == "compose.yaml"
+        || base_lower == "justfile"
+        || base_lower == "rakefile"
+        || base_lower == "gemfile"
+        || base_lower == "go.mod"
+        || base_lower == "go.work"
+        || base_lower == "build.gradle"
+        || base_lower == "build.gradle.kts"
+        || base_lower == "settings.gradle"
+        || base_lower == "settings.gradle.kts"
+        || base_lower == "pom.xml"
+        || base_lower == "meson.build"
+        || base_lower == "build.zig"
+        || base_lower == "build.zig.zon"
+        || base_lower == "flake.nix"
+        || base_lower == "default.nix"
+        || base_lower == "shell.nix"
+        || base_lower == "deno.json"
+        || base_lower == "deno.jsonc"
+        || base_lower == "rustfmt.toml"
+        || base_lower == "clippy.toml"
+        || base_lower == "rust-toolchain"
+        || base_lower == "rust-toolchain.toml"
+        || base_lower == "blood-lint.json"
+        || base_lower == ".gitignore"
+        || base_lower == ".gitattributes"
+        || base_lower == ".gitmodules"
+        || base_lower == ".editorconfig"
+        || base_lower == ".env"
+        || base_lower == ".env.example"
+        || base_lower == ".npmrc"
+        || base_lower == ".nvmrc"
+        || base_lower == ".python-version"
+        || base_lower == ".rust-toolchain"
+        || base_lower.starts_with(".eslintrc")
+        || base_lower.starts_with(".prettierrc")
+        || base_lower.starts_with(".babelrc")
+        || base_lower.starts_with("tsconfig.")
+        || base_lower.starts_with("dockerfile.")
+        || base_lower.starts_with("vite.config.")
+        || base_lower.starts_with("webpack.config.")
+        || base_lower.starts_with("next.config.")
+        || base_lower.starts_with("eslint.config.")
+        || base_lower.starts_with("prettier.config.") {
+        return true
+    }
+
+    if segs.len() > 1 {
+        for i in 0..segs.len() - 1 {
+            if segs[i] == ".github"
+                || segs[i] == ".gitlab"
+                || segs[i] == ".circleci"
+                || segs[i] == ".vscode"
+                || segs[i] == ".devcontainer"
+                || segs[i] == ".config" {
+                return true
+            }
+        }
+    }
+
+    ext == "toml"
+        || ext == "yaml"
+        || ext == "yml"
+        || ext == "json"
+        || ext == "jsonc"
+        || ext == "ini"
+        || ext == "cfg"
+        || ext == "conf"
+        || ext == "xml"
+        || ext == "plist"
+        || ext == "mk"
+        || ext == "cmake"
+        || ext == "nix"
+        || ext == "dockerfile"
+        || ext == "properties"
+        || ext == "tfvars"
+        || ext == "hcl"
+}
+
+priv fn is_test_path(segs: [str], orig_base: str, base_lower: str) -> bool {
+    if segs.len() > 1 {
+        for i in 0..segs.len() - 1 {
+            if segs[i] == "test"
+                || segs[i] == "tests"
+                || segs[i] == "__tests__"
+                || segs[i] == "spec"
+                || segs[i] == "specs"
+                || segs[i] == "testing"
+                || segs[i] == "testdata"
+                || segs[i] == "fixtures"
+                || segs[i] == "e2e"
+                || segs[i] == "bench"
+                || segs[i] == "benches" {
+                return true
+            }
+        }
+    }
+    if base_lower.starts_with("test_")
+        || base_lower.contains(".test.")
+        || base_lower.contains(".spec.")
+        || base_lower.contains(".e2e.")
+        || base_lower.contains("_test.")
+        || base_lower.contains("_tests.")
+        || base_lower.contains("_spec.")
+        || orig_base.contains("Test.")
+        || orig_base.contains("Tests.")
+        || orig_base.contains("Spec.")
+        || orig_base.contains("Specs.") {
+        return true
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClassifyFlags {
+    pub is_binary: bool = false
+    pub is_submodule: bool = false
+}
+
+/// Classifies a repository path into its base `TriageBucket` following exact Rust GlintDiff precedence:
+/// submodule -> explicit `.gitattributes` -> binary/generated -> docs -> config & build -> tests -> source.
+pub fn classify_path(
+    path: str,
+    flags: ClassifyFlags,
+    attrs: GitAttributes,
+) -> glintdiff.model.TriageBucket {
+    if flags.is_submodule {
+        return .ConfigAndBuild
+    }
+
+    let ev = eval_gitattributes(attrs, path)
+    if (ev.generated is .Some(true))
+        || (ev.vendored is .Some(true))
+        || (ev.binary is .Some(true)) {
+        return .GeneratedOrBinary
+    }
+    if ev.documentation is .Some(true) {
+        return .Docs
+    }
+
+    let eff_binary = match ev.binary {
+        .Some(v) => v
+        .None => flags.is_binary
+    }
+    let eff_generated = match ev.generated {
+        .Some(v) => v
+        .None => is_generated_or_lockfile(path)
+    }
+    if eff_binary || eff_generated {
+        return .GeneratedOrBinary
+    }
+
+    let segs = split_segments_lower(path)
+    if segs.is_empty() { return .Source }
+    let orig_base = path_basename(path)
+    let base_lower = segs[segs.len() - 1].clone()
+    let ext = path_ext_lower(base_lower)
+
+    let allow_doc = match ev.documentation {
+        .Some(v) => v
+        .None => true
+    }
+    if allow_doc && is_doc_path(segs, base_lower, ext) {
+        return .Docs
+    }
+
+    if is_config_or_build_path(segs, base_lower, ext) {
+        return .ConfigAndBuild
+    }
+
+    if is_test_path(segs, orig_base, base_lower) {
+        return .Tests
+    }
+
+    .Source
+}
+
+/// Elevates a file to `.StaleOrFlagged` if its status needs attention or it has addressed comments;
+/// otherwise returns `stat.base_bucket`.
+pub fn effective_bucket(stat: glintdiff.model.FileChangeStat) -> glintdiff.model.TriageBucket {
+    if stat.status.is_attention_needed() || stat.addressed_comments > 0 {
+        return .StaleOrFlagged
+    }
+    stat.base_bucket
+}
